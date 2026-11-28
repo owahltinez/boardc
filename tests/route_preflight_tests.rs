@@ -1963,3 +1963,187 @@ fn route_prunes_dead_end_grid_snap_stubs_and_respects_guards() {
         "40um bridge into unfilled board.pours must be preserved"
     );
 }
+
+#[test]
+fn route_bridge_circumscribes_roundrect_pads_to_match_exact_drc() {
+    let mut footprints = BTreeMap::new();
+    footprints.insert("TERM".into(), term_fp(mm(0.3), &["F.Cu"]));
+    footprints.insert(
+        "WSON_PAD".into(),
+        custom_fp(vec![PadDef {
+            name: "1".into(),
+            kind: PadKind::Smd,
+            shape: PadShape::RoundRect {
+                width: um(800.0),
+                height: um(500.0),
+                corner_radius: um(125.0),
+            },
+            pos: Pt::new(0, 0),
+            rot_deg: 0.0,
+            drill_nm: None,
+            layers: vec!["F.Cu".into(), "F.Mask".into()],
+            mask_margin_nm: Some(um(80.0)),
+            paste_margin_nm: None,
+        }]),
+    );
+    // Odd near-capsule pad (width = 2*r + 1) with double rotation collapses corners under Nm rounding.
+    footprints.insert(
+        "NEAR_CAP".into(),
+        custom_fp(vec![PadDef {
+            name: "1".into(),
+            kind: PadKind::Smd,
+            shape: PadShape::RoundRect {
+                width: 200_001,
+                height: 400_000,
+                corner_radius: 100_000,
+            },
+            pos: Pt::new(150_000, -100_000),
+            rot_deg: 17.3,
+            drill_nm: None,
+            layers: vec!["F.Cu".into()],
+            mask_margin_nm: None,
+            paste_margin_nm: None,
+        }]),
+    );
+
+    let placements = vec![
+        place_1pin("P1", "TERM", (2.0, 5.0), Side::Top, "SIG"),
+        place_1pin("P2", "TERM", (12.0, 5.0), Side::Top, "SIG"),
+        place_1pin("U0", "WSON_PAD", (5.0, 5.0), Side::Top, "BLK0"),
+        Placement {
+            rot_deg: 37.0,
+            ..place_1pin("U1", "WSON_PAD", (7.5, 5.0), Side::Top, "BLK1")
+        },
+        Placement {
+            rot_deg: 125.0,
+            ..place_1pin("U2", "WSON_PAD", (9.5, 5.0), Side::Bottom, "BLK2")
+        },
+        Placement {
+            rot_deg: 7.13,
+            ..place_1pin("NC1", "NEAR_CAP", (3.0, 8.0), Side::Bottom, "BLK3")
+        },
+        Placement {
+            rot_deg: 28.63,
+            ..place_1pin("NC2", "NEAR_CAP", (6.0, 8.0), Side::Top, "BLK4")
+        },
+    ];
+    let spec = BoardSpec {
+        name: "roundrect_circumscribe".into(),
+        size_nm: Some([mm(14.0), mm(10.0)]),
+        layers: vec![
+            layer_sig("F.Cu", Some(Side::Top)),
+            layer_sig("B.Cu", Some(Side::Bottom)),
+        ],
+        footprints,
+        placements,
+        keepouts: vec![
+            Keepout {
+                kind: KeepoutKind::Track,
+                layers: vec!["B.Cu".into()],
+                poly: rect_pts(0.0, 0.0, 14.0, 10.0),
+            },
+            Keepout {
+                kind: KeepoutKind::Track,
+                layers: vec!["F.Cu".into()],
+                poly: rect_pts(0.0, 0.0, 14.0, 4.9),
+            },
+            Keepout {
+                kind: KeepoutKind::Track,
+                layers: vec!["F.Cu".into()],
+                poly: rect_pts(0.0, 5.7, 14.0, 10.0),
+            },
+        ],
+        rules: DesignRules {
+            track_width_nm: um(100.0),
+            clearance_nm: um(90.0),
+            edge_clearance_nm: um(300.0),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut board = BoardIr::from_spec(&spec).unwrap();
+    let vboard = to_viahop_board(&board, &HashSet::new(), None).unwrap();
+    let sig_id = vboard.net_name_to_id["SIG"];
+
+    // Track ending 89.87 um from U0's corner arc (130 nm short of 90 um DRC) must be rejected by viahop.
+    let sub_clr_a = viahop::geometry::Point::new(5525.0, 5212.5);
+    let sub_clr_b = viahop::geometry::Point::new(6200.0, 5212.5);
+    assert!(
+        !vboard.check_segment_static(sig_id, 0, sub_clr_a, sub_clr_b, 100.0, 0.0),
+        "viahop must reject track 89.87um from RoundRect corner arc (inscribed chord dip bug)"
+    );
+    // Straight edge stays accurate: a track 90.05 um clear of U0's right straight edge must remain legal.
+    let straight_a = viahop::geometry::Point::new(5540.05, 5000.0);
+    let straight_b = viahop::geometry::Point::new(5540.05, 5080.0);
+    assert!(
+        vboard.check_segment_static(sig_id, 0, straight_a, straight_b, 100.0, 0.0),
+        "circumscribing corner arcs must not over-bloat straight edges"
+    );
+
+    // Every polygon edge midpoint must stay outside exact RoundRect and remain convex CCW; collapsed near-capsules degrade cleanly.
+    for refdes in ["U0", "U1", "U2", "NC1", "NC2"] {
+        let pl = board
+            .placements
+            .iter()
+            .find(|p| p.refdes == refdes)
+            .unwrap();
+        let fp = &board.footprints[&pl.footprint];
+        let exact = boardc::geom::pad_to_world_shape(&fp.pads[0], pl, 16);
+        let vpad = vboard.pads.iter().find(|p| p.refdes == refdes).unwrap();
+        match &vpad.layer_shapes[0].1 {
+            viahop::geometry::Shape::Poly { verts, .. } => {
+                assert!(verts.len() >= 16);
+                let n = verts.len();
+                for i in 0..n {
+                    let a = verts[i];
+                    let b = verts[(i + 1) % n];
+                    let c = verts[(i + 2) % n];
+                    let cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+                    assert!(
+                        cross >= -1e-6,
+                        "viahop polygon on {refdes} must stay convex CCW at vertex {i}, cross={cross}"
+                    );
+                    let mid = Pt::new(um((a.x + b.x) * 0.5), um((a.y + b.y) * 0.5));
+                    assert!(
+                        !exact.contains_pt(mid),
+                        "viahop edge {i} midpoint on {refdes} dipped inside exact RoundRect"
+                    );
+                    let vpt = Pt::new(um(a.x), um(a.y));
+                    assert!(
+                        exact.dist_to_point(vpt) < 250.0,
+                        "viahop vertex {i} on {refdes} inflated too far: {} nm",
+                        exact.dist_to_point(vpt)
+                    );
+                }
+            }
+            viahop::geometry::Shape::Capsule { radius, .. }
+            | viahop::geometry::Shape::Circle { radius, .. } => {
+                assert!(refdes == "NC1" || refdes == "NC2");
+                assert!(*radius >= 100.0005);
+            }
+        }
+    }
+
+    // Negative-offset RoundRect mask guard (m2c=60um < clr=110um, mask_margin=80um => delta=-50um, guard r=155um) must stay circumscribed.
+    let mut mask_board = board.clone();
+    mask_board.rules.clearance_nm = um(110.0);
+    mask_board.rules.mask_to_copper_nm = Some(um(60.0));
+    let vboard_mask = to_viahop_board(&mask_board, &HashSet::new(), None).unwrap();
+    let sig_mask_id = vboard_mask.net_name_to_id["SIG"];
+    let sub_m2c_a = viahop::geometry::Point::new(5572.4, 5228.45);
+    let sub_m2c_b = viahop::geometry::Point::new(6200.0, 5228.45);
+    assert!(
+        !vboard_mask.check_segment_static(sig_mask_id, 0, sub_m2c_a, sub_m2c_b, 100.0, 0.0),
+        "viahop must reject track 59.88um from RoundRect mask corner when offset_nm < 0"
+    );
+
+    let summary = route_board_ir(&mut board, &RouteOptions::default()).unwrap();
+    assert_eq!(summary.unconnected_pairs, 0);
+    let drc = check_board_drc(&board);
+    assert!(
+        drc.passed,
+        "routed track past RoundRect pads must pass exact DRC: {:?}",
+        drc.violations
+    );
+}

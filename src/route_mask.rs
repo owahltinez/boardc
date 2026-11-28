@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::f64::consts::{FRAC_1_SQRT_2, PI, SQRT_2};
+use std::f64::consts::{FRAC_1_SQRT_2, SQRT_2};
 
 use clipper2_rust::{EndType, JoinType, inflate_paths_64};
 use viahop::board::{FixedPlane, NetInfo, ResolvedKeepout};
@@ -7,10 +7,10 @@ use viahop::dsn::KeepoutKind as ViahopKeepoutKind;
 use viahop::geometry::Shape;
 
 use crate::fab_gerber::pad_world_shape_with_margin;
-use crate::geom::{ensure_ccw, pad_world_layers, pts_to_path64};
+use crate::geom::{pad_world_layers, pts_to_path64};
 use crate::ir::{BoardIr, Nm, PadDef, PadKind, PadShape, Placement, Pt, nm_to_um, um};
 use crate::route_bridge::{pt_to_viahop, shape_to_viahop};
-use crate::shapes::{ResolvedShape, roundrect_poly, transform_pad_local_pt};
+use crate::shapes::{ResolvedShape, shape_to_world_shape};
 use crate::zone_scene::{ARC_TOLERANCE, inflate_round_outer};
 
 #[derive(Clone, Copy)]
@@ -80,15 +80,7 @@ fn offset_mask_shapes(
                     _ => 0,
                 };
                 let (w, h, r) = if offset_nm > 0 {
-                    // Circumscribe corner arcs by 1/cos(pi/(4*16)) so chord midpoints never dip inside m2c.
-                    let r_exact = rm + offset_nm;
-                    let r_circ = (r_exact as f64 / (PI / 64.0).cos()).ceil() as Nm + 1;
-                    let pad_out = r_circ - r_exact;
-                    (
-                        wm + 2 * (offset_nm + pad_out),
-                        hm + 2 * (offset_nm + pad_out),
-                        r_circ,
-                    )
+                    (wm + 2 * offset_nm, hm + 2 * offset_nm, rm + offset_nm)
                 } else {
                     let shrink_nm = -offset_nm;
                     if rm >= shrink_nm {
@@ -107,14 +99,13 @@ fn offset_mask_shapes(
                         )
                     }
                 };
-                let mut world: Vec<Pt> = roundrect_poly(w, h, r, 16)
-                    .into_iter()
-                    .map(|p| transform_pad_local_pt(p, pad, pl))
-                    .collect();
-                ensure_ccw(&mut world);
-                vec![Shape::polygon(
-                    world.into_iter().map(pt_to_viahop).collect(),
-                )]
+                let guard = PadShape::RoundRect {
+                    width: w,
+                    height: h,
+                    corner_radius: r,
+                };
+                let world = shape_to_world_shape(&guard, pad.pos, pad.rot_deg, pl);
+                vec![shape_to_viahop(&world)]
             }
             _ => {
                 let poly = mask_shape.to_polygon(16);

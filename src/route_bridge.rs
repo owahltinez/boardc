@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::f64::consts::{FRAC_PI_2, TAU};
 
 use viahop::Board as ViahopBoard;
 use viahop::board::{
@@ -7,7 +8,9 @@ use viahop::board::{
 use viahop::dsn::KeepoutKind as ViahopKeepoutKind;
 use viahop::geometry::{BBox, Point, Shape};
 
-use crate::geom::{local_to_board, pad_copper_layers, pad_to_world_shape, remap_layer_for_side};
+use crate::geom::{
+    ensure_ccw, local_to_board, pad_copper_layers, pad_to_world_shape, remap_layer_for_side,
+};
 use crate::ir::{BoardIr, KeepoutKind, LayerKind, Nm, PadKind, Pt, nm_to_um, um};
 use crate::route_mask::collect_mask_guards;
 use crate::shapes::ResolvedShape;
@@ -22,6 +25,65 @@ pub(crate) fn pt_from_viahop(p: Point) -> Pt {
     Pt::new(um(p.x), um(p.y))
 }
 
+fn roundrect_to_viahop(corners: &[Pt; 4], radius: Nm) -> Shape {
+    if radius <= 0 {
+        return Shape::polygon(corners.iter().map(|&p| pt_to_viahop(p)).collect());
+    }
+    // Tangent-circumscribe corner arcs (+1 nm margin for Nm rounding) so chords never dip inside exact DRC arcs.
+    let r_eff = radius as f64 + 1.0;
+    let mut uniq: Vec<Pt> = Vec::with_capacity(4);
+    for &p in corners {
+        if uniq.last() != Some(&p) {
+            uniq.push(p);
+        }
+    }
+    if uniq.len() > 1 && uniq.first() == uniq.last() {
+        uniq.pop();
+    }
+    match uniq.len() {
+        0 => return Shape::polygon(Vec::new()),
+        1 => {
+            return Shape::Circle {
+                center: pt_to_viahop(uniq[0]),
+                radius: r_eff / 1000.0,
+            };
+        }
+        2 => {
+            return Shape::Capsule {
+                a: pt_to_viahop(uniq[0]),
+                b: pt_to_viahop(uniq[1]),
+                radius: r_eff / 1000.0,
+            };
+        }
+        _ => ensure_ccw(&mut uniq),
+    }
+
+    const STEP_RAD: f64 = FRAC_PI_2 / 16.0;
+    let n = uniq.len();
+    let mut pts = Vec::with_capacity(n * 16);
+    for i in 0..n {
+        let prev = uniq[(i + n - 1) % n];
+        let curr = uniq[i];
+        let next = uniq[(i + 1) % n];
+        let a0 = (-(curr.x - prev.x) as f64).atan2((curr.y - prev.y) as f64);
+        let a1 = (-(next.x - curr.x) as f64).atan2((next.y - curr.y) as f64);
+        let sweep = (a1 - a0).rem_euclid(TAU);
+        if !(1e-6..=TAU - 1e-6).contains(&sweep) {
+            continue;
+        }
+        let segs = ((sweep / STEP_RAD).ceil() as usize).max(1);
+        let rf = r_eff / (sweep / (2.0 * segs as f64)).cos();
+        for s in 0..segs {
+            let a = a0 + sweep * (s as f64 + 0.5) / (segs as f64);
+            pts.push(Point::new(
+                (curr.x as f64 + rf * a.cos()) / 1000.0,
+                (curr.y as f64 + rf * a.sin()) / 1000.0,
+            ));
+        }
+    }
+    Shape::polygon(pts)
+}
+
 pub(crate) fn shape_to_viahop(shape: &ResolvedShape) -> Shape {
     match shape {
         ResolvedShape::Circle { center, radius } => Shape::Circle {
@@ -33,9 +95,9 @@ pub(crate) fn shape_to_viahop(shape: &ResolvedShape) -> Shape {
             b: pt_to_viahop(*b),
             radius: nm_to_um(*radius),
         },
-        ResolvedShape::RoundRect { .. } => {
-            Shape::polygon(shape.to_polygon(16).into_iter().map(pt_to_viahop).collect())
-        }
+        ResolvedShape::RoundRect {
+            corners, radius, ..
+        } => roundrect_to_viahop(corners, *radius),
         ResolvedShape::Poly { verts, .. } => {
             Shape::polygon(verts.iter().map(|&p| pt_to_viahop(p)).collect())
         }
