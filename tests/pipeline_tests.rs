@@ -4767,3 +4767,319 @@ fn timeout_reserves_budget_so_repair_fixes_residual_hotspot() {
         rep.route
     );
 }
+
+fn rect_keepout(kind: KeepoutKind, layers: &[&str], lo: (f64, f64), hi: (f64, f64)) -> Keepout {
+    Keepout {
+        kind,
+        layers: layers.iter().map(|&s| s.into()).collect(),
+        poly: vec![
+            Pt::new(mm(lo.0), mm(lo.1)),
+            Pt::new(mm(hi.0), mm(lo.1)),
+            Pt::new(mm(hi.0), mm(hi.1)),
+            Pt::new(mm(lo.0), mm(hi.1)),
+        ],
+    }
+}
+
+fn push_pad_placements(toml: &mut String, pads: &[(&str, &str, f64, f64, &str)]) {
+    for &(refdes, fp, x, y, net) in pads {
+        toml.push_str(&format!(
+            "[[placements]]\nrefdes = \"{refdes}\"\nfootprint = \"{fp}\"\npos = {{ x = {}, y = {} }}\nlocked = true\npin_nets = {{ \"1\" = \"{net}\" }}\n",
+            mm(x),
+            mm(y)
+        ));
+    }
+}
+
+#[test]
+fn repair_caps_stuck_geom_hotspot_so_pour_and_constraints_run() {
+    let mut toml = String::from(
+        r#"name = "stuck_geom_cap"
+size_nm = [36000000, 26000000]
+[[layers]]
+name = "F.Cu"
+kind = "signal"
+side = "top"
+[[layers]]
+name = "In1.Cu"
+kind = "plane"
+[[layers]]
+name = "B.Cu"
+kind = "signal"
+side = "bottom"
+[footprints.PAD_TOP]
+kind = "custom"
+[[footprints.PAD_TOP.pads]]
+name = "1"
+kind = "smd"
+shape = { shape = "circle", diameter = 600000 }
+pos = { x = 0, y = 0 }
+layers = ["F.Cu"]
+[footprints.PAD_BOT]
+kind = "custom"
+[[footprints.PAD_BOT.pads]]
+name = "1"
+kind = "smd"
+shape = { shape = "circle", diameter = 600000 }
+pos = { x = 0, y = 0 }
+layers = ["B.Cu"]
+[footprints.PAD_THT]
+kind = "custom"
+[[footprints.PAD_THT.pads]]
+name = "1"
+kind = "tht"
+shape = { shape = "circle", diameter = 700000 }
+drill_nm = 400000
+pos = { x = 0, y = 0 }
+layers = ["*.Cu"]
+[[pours]]
+name = "VDDCORE_PLANE"
+net = "VDDCORE"
+layer = "In1.Cu"
+outline = [
+  { x = 19000000, y = 6000000 },
+  { x = 25000000, y = 6000000 },
+  { x = 25000000, y = 11400000 },
+  { x = 27000000, y = 11400000 },
+  { x = 27000000, y = 6000000 },
+  { x = 33000000, y = 6000000 },
+  { x = 33000000, y = 18000000 },
+  { x = 27000000, y = 18000000 },
+  { x = 27000000, y = 12600000 },
+  { x = 25000000, y = 12600000 },
+  { x = 25000000, y = 18000000 },
+  { x = 19000000, y = 18000000 },
+]
+priority = 0
+min_width_nm = 200000
+thermal_relief = false
+remove_islands = true
+[rules]
+track_width_nm = 200000
+clearance_nm = 200000
+via_dia_nm = 450000
+via_drill_nm = 200000
+min_annular_ring_nm = 100000
+hole_to_hole_nm = 200000
+edge_clearance_nm = 300000
+via_at_smd = true
+[[constraints.max_lengths]]
+nets = ["SIG_L"]
+max_nm = 13500000
+"#,
+    );
+    push_pad_placements(
+        &mut toml,
+        &[
+            ("ST1", "PAD_TOP", 4.0, 22.0, "SIG_STUCK"),
+            ("ST2", "PAD_TOP", 8.0, 22.0, "SIG_STUCK"),
+            ("V1", "PAD_THT", 21.0, 12.0, "VDDCORE"),
+            ("V2", "PAD_THT", 31.0, 12.0, "VDDCORE"),
+            ("P1", "PAD_TOP", 26.0, 5.0, "SIG_P"),
+            ("P2", "PAD_BOT", 26.0, 19.0, "SIG_P"),
+            ("L1", "PAD_TOP", 4.0, 6.0, "SIG_L"),
+            ("L2", "PAD_TOP", 16.0, 6.0, "SIG_L"),
+            ("N1", "PAD_TOP", 10.0, 9.5, "SIG_N"),
+            ("N2", "PAD_TOP", 10.0, 2.5, "SIG_N"),
+        ],
+    );
+    let spec: BoardSpec = toml::from_str(&toml).unwrap();
+    let mut board = BoardIr::from_spec(&spec).unwrap();
+    // Seal ST1 inside a locked F.Cu cage + via keepout so SIG_STUCK is permanently unfixable.
+    board.keepouts.extend([
+        rect_keepout(
+            KeepoutKind::Via,
+            &["F.Cu", "B.Cu"],
+            (2.5, 20.5),
+            (5.5, 23.5),
+        ),
+        rect_keepout(KeepoutKind::Track, &["B.Cu"], (0.0, 0.0), (18.0, 12.0)),
+    ]);
+    push_tracks(
+        &mut board,
+        &[
+            ("SIG_LOCK", "F.Cu", (3.0, 23.0), (5.0, 23.0), true),
+            ("SIG_LOCK", "F.Cu", (5.0, 23.0), (5.0, 21.0), true),
+            ("SIG_LOCK", "F.Cu", (5.0, 21.0), (3.0, 21.0), true),
+            ("SIG_LOCK", "F.Cu", (3.0, 21.0), (3.0, 23.0), true),
+            ("SIG_P", "F.Cu", (26.0, 5.0), (26.0, 12.0), false),
+            ("SIG_P", "B.Cu", (26.0, 12.0), (26.0, 19.0), false),
+            ("SIG_N", "F.Cu", (10.0, 9.5), (10.0, 2.5), false),
+            ("SIG_L", "F.Cu", (4.0, 6.0), (10.0, 11.5), false),
+            ("SIG_L", "F.Cu", (10.0, 11.5), (16.0, 6.0), false),
+        ],
+    );
+    push_vias(&mut board, &[("SIG_P", (26.0, 12.0), false)]);
+
+    let mut cfg = boxed_cfg(8, false);
+    cfg.route.resume = true;
+    cfg.route.max_passes = 0;
+    cfg.route.optimize = false;
+    let rep = compile_board(board.clone(), &cfg).unwrap();
+    assert!(!rep.ok);
+    assert!(
+        rep.zones.chokes.is_empty(),
+        "stuck geom hotspot must not starve pour repair: chokes={:?}",
+        rep.zones.chokes
+    );
+    assert!(
+        rep.drc.violations.iter().all(|v| v.net_a == "SIG_STUCK"),
+        "only SIG_STUCK should remain after pour and constraint repair: {:?}",
+        rep.drc.violations
+    );
+    assert!(rep.route.repair_passes_run <= 8);
+
+    // With only the stuck geom hotspot (no pours or constraints), geom repair caps at 3 passes.
+    board.pours.clear();
+    board.constraints.max_lengths.clear();
+    cfg.route.ignored_nets.insert("VDDCORE".into());
+    let capped = compile_board(board.clone(), &cfg).unwrap();
+    assert_eq!(capped.route.repair_passes_run, 3);
+    assert!(!capped.route.stopped_early);
+
+    // A distant fixable hotspot on the same net (SIG_STUCK) must not be starved by the stuck cluster cap.
+    board.placements.push(boardc::ir::Placement {
+        refdes: "ST3".into(),
+        footprint: "PAD_TOP".into(),
+        pos: Pt::new(mm(30.0), mm(22.0)),
+        locked: true,
+        pin_nets: [("1".into(), "SIG_STUCK".into())].into_iter().collect(),
+        ..Default::default()
+    });
+    push_tracks(
+        &mut board,
+        &[
+            ("SIG_STUCK", "F.Cu", (8.0, 22.0), (30.0, 22.0), false),
+            ("SIG_BAR", "F.Cu", (20.0, 21.0), (20.0, 23.0), true),
+        ],
+    );
+    let same_net = compile_board(board, &cfg).unwrap();
+    assert!(
+        !same_net
+            .drc
+            .violations
+            .iter()
+            .any(|v| v.kind == ViolationKind::Clearance),
+        "distant clearance hotspot on SIG_STUCK must be repaired despite stuck OpenNet on same net: {:?}",
+        same_net.drc.violations
+    );
+}
+
+#[test]
+fn repair_constraints_multi_sweep_retries_after_sibling_moves() {
+    let mut toml = String::from(
+        r#"name = "multi_sweep_constraints"
+size_nm = [30000000, 26000000]
+[[layers]]
+name = "F.Cu"
+kind = "signal"
+side = "top"
+[footprints.PAD1]
+kind = "custom"
+[[footprints.PAD1.pads]]
+name = "1"
+kind = "smd"
+shape = { shape = "circle", diameter = 600000 }
+pos = { x = 0, y = 0 }
+layers = ["F.Cu"]
+[rules]
+track_width_nm = 200000
+clearance_nm = 200000
+edge_clearance_nm = 300000
+[[constraints.max_lengths]]
+nets = ["SIG_A"]
+max_nm = 11000000
+[[constraints.max_lengths]]
+nets = ["SIG_B"]
+max_nm = 18500000
+"#,
+    );
+    push_pad_placements(
+        &mut toml,
+        &[
+            ("A1", "PAD1", 7.0, 19.0, "SIG_A"),
+            ("A2", "PAD1", 14.8, 19.0, "SIG_A"),
+            ("B1", "PAD1", 6.0, 13.0, "SIG_B"),
+            ("B2", "PAD1", 22.0, 13.0, "SIG_B"),
+            ("N1", "PAD1", 19.0, 17.3, "SIG_N"),
+            ("N2", "PAD1", 19.0, 3.0, "SIG_N"),
+        ],
+    );
+    // 5 closer unconstrained nets fill SIG_B's top-6 corridor neighbors with SIG_N, keeping SIG_A out of SIG_B's sweep-1 pass.
+    let dummies = [
+        (7.5, 9.0, 11.4),
+        (10.5, 12.0, 11.4),
+        (13.5, 15.0, 11.4),
+        (8.5, 10.0, 14.6),
+        (12.5, 14.0, 14.6),
+    ];
+    for (i, &(x0, x1, y)) in dummies.iter().enumerate() {
+        let net = format!("SIG_D{i}");
+        let ra = format!("D{i}A");
+        let rb = format!("D{i}B");
+        push_pad_placements(
+            &mut toml,
+            &[
+                (ra.as_str(), "PAD1", x0, y, net.as_str()),
+                (rb.as_str(), "PAD1", x1, y, net.as_str()),
+            ],
+        );
+    }
+
+    let spec: BoardSpec = toml::from_str(&toml).unwrap();
+    let mut board = BoardIr::from_spec(&spec).unwrap();
+    // 1-track tunnel at y=17.75..18.25: SIG_B occupies it while SIG_N is frozen; top seal stops SIG_B going over roof.
+    board.keepouts.extend([
+        rect_keepout(KeepoutKind::Track, &["F.Cu"], (8.0, 17.0), (18.5, 17.75)),
+        rect_keepout(KeepoutKind::Track, &["F.Cu"], (8.0, 18.25), (14.0, 24.0)),
+        rect_keepout(KeepoutKind::Track, &["F.Cu"], (15.8, 18.25), (16.5, 26.0)),
+        rect_keepout(KeepoutKind::Track, &["F.Cu"], (18.5, 0.0), (19.5, 2.5)),
+    ]);
+    push_tracks(
+        &mut board,
+        &[
+            ("SIG_A", "F.Cu", (7.0, 19.0), (7.0, 24.5), false),
+            ("SIG_A", "F.Cu", (7.0, 24.5), (14.8, 24.5), false),
+            ("SIG_A", "F.Cu", (14.8, 24.5), (14.8, 19.0), false),
+            ("SIG_B", "F.Cu", (6.0, 13.0), (6.0, 16.5), false),
+            ("SIG_B", "F.Cu", (6.0, 16.5), (7.5, 18.0), false),
+            ("SIG_B", "F.Cu", (7.5, 18.0), (19.5, 18.0), false),
+            ("SIG_B", "F.Cu", (19.5, 18.0), (22.0, 15.5), false),
+            ("SIG_B", "F.Cu", (22.0, 15.5), (22.0, 13.0), false),
+            ("SIG_N", "F.Cu", (19.0, 17.3), (19.0, 3.0), false),
+        ],
+    );
+    for (i, &(x0, x1, y)) in dummies.iter().enumerate() {
+        board.tracks.push(Track {
+            net: format!("SIG_D{i}"),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(x0), mm(y)),
+            b: Pt::new(mm(x1), mm(y)),
+            width: mm(0.2),
+            locked: false,
+        });
+    }
+
+    let mut cfg0 = boxed_cfg(0, false);
+    cfg0.route.resume = true;
+    cfg0.route.max_passes = 0;
+    cfg0.route.optimize = false;
+    let r0 = compile_board(board.clone(), &cfg0).unwrap();
+    assert_eq!(r0.route.length_violations, 2);
+
+    let mut cfg = cfg0;
+    cfg.repair_passes = 8;
+    let rep = compile_board(board, &cfg).unwrap();
+    assert!(
+        rep.ok,
+        "expected multi-sweep constraint repair to clear SIG_A after SIG_B vacates tunnel: {:?}",
+        rep.drc
+    );
+    assert_eq!(rep.route.length_violations, 0);
+    assert!(rep.drc.passed);
+    assert!(
+        rep.route.repair_passes_run <= 5,
+        "expected bounded multi-sweep passes without duplicate retries, got {}",
+        rep.route.repair_passes_run
+    );
+}

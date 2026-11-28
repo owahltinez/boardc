@@ -23,6 +23,7 @@ use crate::zones::{ZoneReport, fill_zones};
 const BASE_REROUTE_PAD_MM: f64 = 2.0;
 const REROUTE_PAD_STEP_MM: f64 = 2.0;
 const NEIGHBOR_RADIUS_STEP_NM: Nm = DEFAULT_CLUSTER_RADIUS_NM;
+const MAX_CLUSTER_ATTEMPTS: usize = 3;
 const REPAIR_PASS_MAX_PASSES: usize = 30;
 const REPAIR_PASS_MAX_MULTI_START: usize = 2;
 const MIN_STAGE2_DURATION: Duration = Duration::from_millis(500);
@@ -358,21 +359,27 @@ fn net_can_reroute(board: &BoardIr, net: &str) -> bool {
 struct PriorCluster {
     centroid_nm: Pt,
     radius_nm: Nm,
-    base_nets: HashSet<String>,
     attempts: usize,
 }
 
 impl PriorCluster {
-    fn matches_region(
-        &self,
-        centroid_nm: Pt,
-        radius_nm: Nm,
-        base_nets: Option<&HashSet<String>>,
-    ) -> bool {
+    fn matches_region(&self, centroid_nm: Pt, radius_nm: Nm) -> bool {
         let match_dist = DEFAULT_CLUSTER_RADIUS_NM.max(radius_nm).max(self.radius_nm) as f64;
         centroid_nm.dist(self.centroid_nm) <= match_dist
-            || base_nets.is_some_and(|nets| !nets.is_empty() && &self.base_nets == nets)
     }
+}
+
+fn prior_attempts(history: &[PriorCluster], centroid_nm: Pt, radius_nm: Nm) -> usize {
+    history
+        .iter()
+        .filter(|p| p.matches_region(centroid_nm, radius_nm))
+        .map(|p| p.attempts)
+        .max()
+        .unwrap_or(0)
+}
+
+fn reset_cluster_attempts(history: &mut Vec<PriorCluster>, centroid_nm: Pt, radius_nm: Nm) {
+    history.retain(|p| !p.matches_region(centroid_nm, radius_nm));
 }
 
 fn collect_hotspot_anchors(board: &BoardIr, hotspot: &Hotspot) -> Vec<Pt> {
@@ -458,6 +465,9 @@ impl<'a> RepairState<'a> {
         board: &BoardIr,
         eligible_nets: &HashSet<String>,
         scope_nets: Option<&HashSet<String>>,
+        geom_history: &[PriorCluster],
+        pour_history: &[PriorCluster],
+        constraints_exhausted: bool,
     ) -> bool {
         if !self.cur_eval.repairable.is_empty() {
             let (_, candidates) = collect_geom_candidates(
@@ -465,7 +475,7 @@ impl<'a> RepairState<'a> {
                 &self.cur_eval.repairable,
                 eligible_nets,
                 scope_nets,
-                &[],
+                geom_history,
             );
             if !candidates.is_empty() {
                 return true;
@@ -473,19 +483,23 @@ impl<'a> RepairState<'a> {
         }
         if let Some(rep) = &self.zone_state
             && (!rep.chokes.is_empty() || !self.cur_eval.pour_opens.is_empty())
-            && !collect_pour_hotspots(
+            && collect_pour_hotspots(
                 board,
                 &rep.chokes,
                 &self.cur_eval.pour_opens,
                 eligible_nets,
                 scope_nets,
             )
-            .is_empty()
+            .iter()
+            .any(|h| {
+                prior_attempts(pour_history, h.centroid_nm, h.radius_nm) < MAX_CLUSTER_ATTEMPTS
+            })
         {
             return true;
         }
         let allowed_nets = scope_nets.unwrap_or(eligible_nets);
-        !ordered_constraint_violating_nets(&self.cur_eval, allowed_nets).is_empty()
+        !constraints_exhausted
+            && !ordered_constraint_violating_nets(&self.cur_eval, allowed_nets).is_empty()
     }
 
     fn apply_pass_options(&mut self, timed: Option<(u64, Duration, Duration)>) {
@@ -740,12 +754,10 @@ fn collect_geom_candidates(
             {
                 return None;
             }
-            let prev_attempts = history
-                .iter()
-                .filter(|p| p.matches_region(h.centroid_nm, h.radius_nm, Some(&base_nets)))
-                .map(|p| p.attempts)
-                .max()
-                .unwrap_or(0);
+            let prev_attempts = prior_attempts(history, h.centroid_nm, h.radius_nm);
+            if prev_attempts >= MAX_CLUSTER_ATTEMPTS {
+                return None;
+            }
             Some(GeomCandidate {
                 hotspot_idx,
                 base_nets,
@@ -770,74 +782,136 @@ fn ordered_constraint_violating_nets(
     ordered
 }
 
+fn try_solo_constraint(
+    board: &mut BoardIr,
+    state: &mut RepairState<'_>,
+    net: &str,
+    pad_mm: f64,
+    solo_tried: &mut HashSet<String>,
+    board_rev: &mut usize,
+) -> Result<bool, String> {
+    if solo_tried.contains(net) || !state.can_step() {
+        return Ok(false);
+    }
+    let ok = state.try_candidate(board, HashSet::from([net.to_string()]), pad_mm)?;
+    if ok {
+        *board_rev += 1;
+        solo_tried.clear();
+    }
+    solo_tried.insert(net.to_string());
+    Ok(ok)
+}
+
 fn repair_constraints(
     board: &mut BoardIr,
     state: &mut RepairState<'_>,
     eligible_nets: &HashSet<String>,
     scope_nets: Option<&HashSet<String>>,
     pad_mm: f64,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let allowed_nets = scope_nets.unwrap_or(eligible_nets);
     let initial = ordered_constraint_violating_nets(&state.cur_eval, allowed_nets);
     if initial.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
-    let batch_solo = if initial.len() > 1 || initial[0].1.1 == 0 {
+    let mut board_rev = 0usize;
+    let mut solo_tried: HashSet<String> = HashSet::new();
+    let mut batch_moved_siblings = false;
+    if initial.len() > 1 || initial[0].1.1 == 0 {
         let solo = (initial.len() == 1).then(|| initial[0].0.clone());
         let all_set: HashSet<String> = initial.into_iter().map(|(n, _)| n).collect();
-        state.try_candidate(board, all_set, pad_mm)?;
-        solo
-    } else {
-        None
-    };
+        let improved = state.try_candidate(board, all_set, pad_mm)?;
+        if improved {
+            board_rev += 1;
+        }
+        if let Some(net) = solo {
+            solo_tried.insert(net);
+        } else if improved {
+            batch_moved_siblings = true;
+        }
+    }
 
     let mut tried = HashSet::new();
+    let mut last_full_rev: HashMap<String, usize> = HashMap::new();
+    let mut sweep_start_rev = board_rev;
+    let mut allow_solo_first = false;
     while state.can_step() {
-        let Some((net, (excess_nm, excess_vias))) =
-            ordered_constraint_violating_nets(&state.cur_eval, allowed_nets)
-                .into_iter()
-                .find(|(n, _)| !tried.contains(n))
+        let violating = ordered_constraint_violating_nets(&state.cur_eval, allowed_nets);
+        if violating.is_empty() {
+            return Ok(true);
+        }
+        let Some((net, _)) = violating
+            .into_iter()
+            .find(|(n, _)| !tried.contains(n) && last_full_rev.get(n) != Some(&board_rev))
         else {
-            break;
+            if board_rev == sweep_start_rev {
+                return Ok(true);
+            }
+            tried.clear();
+            sweep_start_rev = board_rev;
+            allow_solo_first = true;
+            continue;
         };
         tried.insert(net.clone());
+
+        if allow_solo_first {
+            try_solo_constraint(board, state, &net, pad_mm, &mut solo_tried, &mut board_rev)?;
+        }
+        let Some(&(excess_nm, excess_vias)) = state.cur_eval.constraint_excess.get(&net) else {
+            continue;
+        };
+        if !state.can_step() {
+            break;
+        }
+
         let neighbors = collect_corridor_neighbors(board, &net, eligible_nets, scope_nets);
-        if !neighbors.is_empty() {
-            let mut improved = false;
+        let has_neighbors = !neighbors.is_empty();
+        let mut improved = false;
+        if has_neighbors {
             if excess_vias > 0 {
                 improved = state.try_prioritized_candidate(board, &net, &neighbors, pad_mm)?;
             }
-            if !improved && (excess_vias == 0 || excess_nm > 0) {
+            if !improved && (excess_vias == 0 || excess_nm > 0) && state.can_step() {
                 let mut targets = neighbors;
                 targets.insert(net.clone());
                 improved = state.try_candidate(board, targets, pad_mm)?;
             }
-            if improved && state.cur_eval.constraint_excess.contains_key(&net) {
-                state.try_candidate(board, HashSet::from([net]), pad_mm)?;
+            if improved {
+                board_rev += 1;
+                solo_tried.clear();
             }
-        } else if batch_solo.as_deref() != Some(net.as_str()) {
-            state.try_candidate(board, HashSet::from([net]), pad_mm)?;
         }
+        if !state.can_step() {
+            break;
+        }
+
+        let post_nbr_rev = board_rev;
+        let want_solo = if improved {
+            state.cur_eval.constraint_excess.contains_key(&net)
+        } else {
+            !allow_solo_first && (!has_neighbors || batch_moved_siblings)
+        };
+        if want_solo {
+            try_solo_constraint(board, state, &net, pad_mm, &mut solo_tried, &mut board_rev)?;
+        }
+        // Record rev before polish solo so partial polish can re-collect fresh neighbors next sweep, while failed solo stays deduped.
+        last_full_rev.insert(net, if improved { post_nbr_rev } else { board_rev });
     }
-    Ok(())
+    Ok(false)
 }
 
 fn record_cluster_attempt(
     history: &mut Vec<PriorCluster>,
     centroid_nm: Pt,
     radius_nm: Nm,
-    base_nets: Option<&HashSet<String>>,
     attempt: usize,
 ) {
     let mut matched = false;
     for prior in history.iter_mut() {
-        if prior.matches_region(centroid_nm, radius_nm, base_nets) {
+        if prior.matches_region(centroid_nm, radius_nm) {
             prior.attempts = prior.attempts.max(attempt);
             prior.centroid_nm = centroid_nm;
             prior.radius_nm = prior.radius_nm.max(radius_nm);
-            if let Some(nets) = base_nets {
-                prior.base_nets.extend(nets.iter().cloned());
-            }
             matched = true;
         }
     }
@@ -845,7 +919,6 @@ fn record_cluster_attempt(
         history.push(PriorCluster {
             centroid_nm,
             radius_nm,
-            base_nets: base_nets.cloned().unwrap_or_default(),
             attempts: attempt,
         });
     }
@@ -857,8 +930,8 @@ fn repair_pours(
     eligible_nets: &HashSet<String>,
     scope_nets: Option<&HashSet<String>>,
     base_pad_mm: f64,
+    history: &mut Vec<PriorCluster>,
 ) -> Result<(), String> {
-    let mut history: Vec<PriorCluster> = Vec::new();
     while state.can_step() {
         let chokes = state
             .zone_state
@@ -881,16 +954,8 @@ fn repair_pours(
         let Some((h_idx, prev_attempts)) = hotspots
             .iter()
             .enumerate()
-            .map(|(idx, h)| {
-                let prev = history
-                    .iter()
-                    .filter(|p| p.matches_region(h.centroid_nm, h.radius_nm, None))
-                    .map(|p| p.attempts)
-                    .max()
-                    .unwrap_or(0);
-                (idx, prev)
-            })
-            .filter(|(_, prev)| *prev < 3)
+            .map(|(idx, h)| (idx, prior_attempts(history, h.centroid_nm, h.radius_nm)))
+            .filter(|(_, prev)| *prev < MAX_CLUSTER_ATTEMPTS)
             .min_by_key(|(idx, prev)| (*prev, *idx))
         else {
             break;
@@ -910,14 +975,15 @@ fn repair_pours(
             Some(hotspot.pour_net.as_str()),
         );
         let keepouts = hotspot.build_keepouts(board, attempt);
-        record_cluster_attempt(
-            &mut history,
-            hotspot.centroid_nm,
-            hotspot.radius_nm,
-            None,
-            attempt,
-        );
-        state.try_candidate_with_keepouts(board, targets, pad_mm, keepouts)?;
+        let passes_before = state.repair_passes_run;
+        let improved = state.try_candidate_with_keepouts(board, targets, pad_mm, keepouts)?;
+        if state.repair_passes_run > passes_before {
+            if improved {
+                reset_cluster_attempts(history, hotspot.centroid_nm, hotspot.radius_nm);
+            } else {
+                record_cluster_attempt(history, hotspot.centroid_nm, hotspot.radius_nm, attempt);
+            }
+        }
     }
     Ok(())
 }
@@ -1032,17 +1098,23 @@ pub(crate) fn route_with_repair_and_zones(
             None,
         );
 
-        record_cluster_attempt(
-            &mut history,
-            hotspot.centroid_nm,
-            hotspot.radius_nm,
-            Some(&cand.base_nets),
-            attempt,
-        );
-
-        state.try_candidate(board, targets, pad_mm)?;
+        let passes_before = state.repair_passes_run;
+        let improved = state.try_candidate(board, targets, pad_mm)?;
+        if state.repair_passes_run > passes_before {
+            if improved {
+                reset_cluster_attempts(&mut history, hotspot.centroid_nm, hotspot.radius_nm);
+            } else {
+                record_cluster_attempt(
+                    &mut history,
+                    hotspot.centroid_nm,
+                    hotspot.radius_nm,
+                    attempt,
+                );
+            }
+        }
     }
 
+    let mut pour_history: Vec<PriorCluster> = Vec::new();
     if !board.pours.is_empty() && state.can_step() {
         let zone_rep = fill_zones(board);
         state.cur_eval = eval_repair_state_with_static(
@@ -1059,11 +1131,13 @@ pub(crate) fn route_with_repair_and_zones(
             &eligible_nets,
             scope_nets.as_ref(),
             base_pad_mm,
+            &mut pour_history,
         )?;
     }
 
+    let mut constraints_exhausted = false;
     if state.can_step() && !state.cur_eval.constraint_excess.is_empty() {
-        repair_constraints(
+        constraints_exhausted = repair_constraints(
             board,
             &mut state,
             &eligible_nets,
@@ -1075,7 +1149,14 @@ pub(crate) fn route_with_repair_and_zones(
     if !state.any_stopped_early
         && !state.can_step()
         && state.repair_passes_run < state.repair_passes
-        && state.has_actionable_work(board, &eligible_nets, scope_nets.as_ref())
+        && state.has_actionable_work(
+            board,
+            &eligible_nets,
+            scope_nets.as_ref(),
+            &history,
+            &pour_history,
+            constraints_exhausted,
+        )
     {
         state.any_stopped_early = true;
     }
