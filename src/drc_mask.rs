@@ -1,6 +1,6 @@
 use crate::drc::{Violation, ViolationKind};
 use crate::drc_scene::{
-    ClearanceHit, DrcInputs, PadItem, PourItem, ViaItem, push_clearance_violation,
+    ClearanceHit, DrcInputs, PadItem, PourItem, ViaItem, collect_vias, push_clearance_violation,
 };
 use crate::fab_gerber::pad_world_shape_with_margin;
 use crate::fab_silk::push_graphic_mask_shapes;
@@ -122,6 +122,67 @@ pub(crate) fn append_via_mask_openings(
                 });
             }
         }
+    }
+}
+
+pub(crate) struct MaskIndex {
+    items: Vec<MaskOpening>,
+    grid: SpatialGrid,
+}
+
+impl MaskIndex {
+    pub(crate) fn build_pair(
+        board: &BoardIr,
+        cu_layers: &[String],
+        pads: &[PadItem],
+        vias_opt: Option<&[ViaItem]>,
+    ) -> (Option<Nm>, Option<Self>, Option<Self>) {
+        let Some(m2c) = board.rules.mask_to_copper_nm.filter(|&v| v >= 0) else {
+            return (None, None, None);
+        };
+        let owned_vias;
+        let vias = match vias_opt {
+            Some(v) => v,
+            None => {
+                owned_vias = collect_vias(board, cu_layers);
+                &owned_vias
+            }
+        };
+        let build = |side: Side| {
+            if !cu_layers.iter().any(|l| l == side.cu_layer()) {
+                return None;
+            }
+            let items = collect_mask_openings(board, cu_layers, pads, vias, side, false);
+            if items.is_empty() {
+                return None;
+            }
+            let grid = SpatialGrid::new(items.iter().map(|m| m.bbox), 2_000_000);
+            Some(Self { items, grid })
+        };
+        (Some(m2c), build(Side::Top), build(Side::Bottom))
+    }
+
+    pub(crate) fn collides(
+        &self,
+        shape: &ResolvedShape,
+        bbox: BBoxNm,
+        m2c: Nm,
+        same_net: impl Fn(&str) -> bool,
+        scratch: &mut GridQueryScratch,
+        cands: &mut Vec<usize>,
+    ) -> bool {
+        let mq = bbox.expand(m2c);
+        self.grid.query_with(mq, scratch, cands);
+        for &mi in cands.iter() {
+            let m = &self.items[mi];
+            if !same_net(&m.net)
+                && m.bbox.intersects(mq)
+                && shape_violates_mask(&m.shape, shape, m2c).is_some()
+            {
+                return true;
+            }
+        }
+        false
     }
 }
 

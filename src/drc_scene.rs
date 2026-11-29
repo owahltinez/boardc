@@ -590,6 +590,9 @@ pub(crate) fn compute_max_clearance(board: &BoardIr, pours: &[PourItem<'_>]) -> 
     for nc in board.net_classes.values() {
         m = m.max(nc.clearance_nm);
     }
+    for dp in &board.constraints.diff_pairs {
+        m = m.max(board.diff_pair_gap_nm(dp));
+    }
     for p in pours {
         if let Some(c) = p.clearance_override {
             m = m.max(c);

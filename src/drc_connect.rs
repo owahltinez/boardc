@@ -1,9 +1,12 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::drc::{Severity, Violation, ViolationKind};
-use crate::drc_scene::{PadItem, PourItem, TrackItem, ViaItem, all_cu_mask};
+use crate::drc_scene::{
+    PadItem, PourItem, TrackItem, ViaItem, all_cu_mask, collect_pads, collect_pours,
+    collect_tracks, collect_vias,
+};
 use crate::geom::{GridQueryScratch, SpatialGrid, UnionFind};
-use crate::ir::{BBoxNm, BoardIr, Nm, PadKind, Pt};
+use crate::ir::{BBoxNm, BoardIr, Nm, PadKind, Pt, Via};
 use crate::poly_index::IndexedPour;
 use crate::shapes::ResolvedShape;
 
@@ -129,7 +132,7 @@ pub(crate) fn check_connectivity(
         });
     }
 
-    for (vi, via) in vias.iter().enumerate() {
+    for via in vias {
         if ignored(&via.net) {
             continue;
         }
@@ -140,7 +143,7 @@ pub(crate) fn check_connectivity(
                 layers: if use_mask {
                     Vec::new()
                 } else {
-                    board.vias[vi].spanned_layers(cu_layers, &board.layers)
+                    Via::spanned_layers_of(&via.layers, cu_layers, &board.layers)
                 },
                 layer_mask: via.layer_mask,
                 bbox: via.bbox,
@@ -289,6 +292,36 @@ pub(crate) fn check_connectivity(
         }
     }
     out
+}
+
+/// Counts open MST edges per disconnected routable net (ignoring pours when `only_locked` is true).
+pub(crate) fn open_net_counts(board: &BoardIr, only_locked: bool) -> HashMap<String, usize> {
+    let cu_layers = board.copper_layer_names();
+    let pads = collect_pads(board, &cu_layers);
+    let tracks: Vec<TrackItem<'_>> = collect_tracks(board, &cu_layers)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, t)| (!only_locked || board.tracks[i].locked).then_some(t))
+        .collect();
+    let vias: Vec<ViaItem> = collect_vias(board, &cu_layers)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, v)| (!only_locked || board.vias[i].locked).then_some(v))
+        .collect();
+    let pours = if only_locked {
+        Vec::new()
+    } else {
+        collect_pours(board)
+    };
+    let mut counts = HashMap::new();
+    for v in check_connectivity(board, &cu_layers, &tracks, &pads, &vias, &pours) {
+        *counts.entry(v.net_a).or_insert(0) += 1;
+    }
+    counts
+}
+
+pub(crate) fn disconnected_nets(board: &BoardIr, only_locked: bool) -> HashSet<String> {
+    open_net_counts(board, only_locked).into_keys().collect()
 }
 
 #[cfg(test)]

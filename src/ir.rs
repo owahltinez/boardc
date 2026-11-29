@@ -745,42 +745,58 @@ pub struct Via {
 }
 
 impl Via {
-    pub fn touches_layer(&self, layer: &str, layers: &[LayerDef]) -> bool {
+    pub(crate) fn layers_touch(
+        via_layers: &(String, String),
+        layer: &str,
+        layers: &[LayerDef],
+    ) -> bool {
         if let Some(idx) = layers.iter().position(|l| l.name == layer) {
-            let i0 = layers.iter().position(|l| l.name == self.layers.0);
-            let i1 = layers.iter().position(|l| l.name == self.layers.1);
+            let i0 = layers.iter().position(|l| l.name == via_layers.0);
+            let i1 = layers.iter().position(|l| l.name == via_layers.1);
             return match (i0, i1) {
                 (Some(a), Some(b)) => idx >= a.min(b) && idx <= a.max(b),
-                _ if (self.layers.0 == "F.Cu" && self.layers.1 == "B.Cu")
-                    || (self.layers.0 == "B.Cu" && self.layers.1 == "F.Cu")
-                    || self.layers.0 == "*.Cu"
-                    || self.layers.1 == "*.Cu" =>
+                _ if (via_layers.0 == "F.Cu" && via_layers.1 == "B.Cu")
+                    || (via_layers.0 == "B.Cu" && via_layers.1 == "F.Cu")
+                    || via_layers.0 == "*.Cu"
+                    || via_layers.1 == "*.Cu" =>
                 {
                     true
                 }
-                _ => layer == self.layers.0 || layer == self.layers.1,
+                _ => layer == via_layers.0 || layer == via_layers.1,
             };
         }
-        layer == self.layers.0
-            || layer == self.layers.1
-            || self.layers.0 == "*.Cu"
-            || self.layers.1 == "*.Cu"
+        layer == via_layers.0
+            || layer == via_layers.1
+            || via_layers.0 == "*.Cu"
+            || via_layers.1 == "*.Cu"
     }
 
-    pub fn spanned_layers(&self, cu_layers: &[String], layers: &[LayerDef]) -> Vec<String> {
+    pub fn touches_layer(&self, layer: &str, layers: &[LayerDef]) -> bool {
+        Self::layers_touch(&self.layers, layer, layers)
+    }
+
+    pub(crate) fn spanned_layers_of(
+        via_layers: &(String, String),
+        cu_layers: &[String],
+        layers: &[LayerDef],
+    ) -> Vec<String> {
         let mut out = Vec::new();
         for l in cu_layers {
-            if self.touches_layer(l, layers) {
+            if Self::layers_touch(via_layers, l, layers) {
                 out.push(l.clone());
             }
         }
         if out.is_empty() {
-            out.push(self.layers.0.clone());
-            if self.layers.1 != self.layers.0 {
-                out.push(self.layers.1.clone());
+            out.push(via_layers.0.clone());
+            if via_layers.1 != via_layers.0 {
+                out.push(via_layers.1.clone());
             }
         }
         out
+    }
+
+    pub fn spanned_layers(&self, cu_layers: &[String], layers: &[LayerDef]) -> Vec<String> {
+        Self::spanned_layers_of(&self.layers, cu_layers, layers)
     }
 
     /// Canonical `(top_layer, bottom_layer)` endpoints ordered by stackup index.
@@ -945,6 +961,29 @@ pub struct BgaShadowRule {
     pub allow_passives: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffPairRule {
+    pub name: String,
+    pub pos_net: String,
+    pub neg_net: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_nm: Option<Nm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_nm: Option<Nm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_skew_nm: Option<Nm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_tolerance_nm: Option<Nm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_uncoupled_nm: Option<Nm>,
+}
+
+impl DiffPairRule {
+    pub(crate) fn effective_max_uncoupled_nm(&self) -> Nm {
+        self.max_uncoupled_nm.unwrap_or(5_000_000)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Constraints {
@@ -954,6 +993,14 @@ pub struct Constraints {
     pub min_vias: Vec<MinViasRule>,
     pub max_vias: Vec<MaxViasRule>,
     pub bga_shadows: Vec<BgaShadowRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diff_pairs: Vec<DiffPairRule>,
+}
+
+impl Constraints {
+    pub(crate) fn has_tune_rules(&self) -> bool {
+        !self.match_groups.is_empty() || self.diff_pairs.iter().any(|r| r.max_skew_nm.is_some())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1139,6 +1186,58 @@ impl BoardIr {
         } else {
             base.max(self.net_clearance(other_net))
         }
+    }
+
+    pub fn diff_pair_width_nm(&self, rule: &DiffPairRule) -> Nm {
+        rule.width_nm
+            .filter(|&v| v > 0)
+            .or_else(|| {
+                self.net_class(&rule.pos_net)
+                    .and_then(|c| c.diff_pair_width_nm.filter(|&v| v > 0))
+            })
+            .or_else(|| {
+                self.net_class(&rule.neg_net)
+                    .and_then(|c| c.diff_pair_width_nm.filter(|&v| v > 0))
+            })
+            .unwrap_or_else(|| self.net_track_width(&rule.pos_net))
+    }
+
+    pub fn diff_pair_gap_nm(&self, rule: &DiffPairRule) -> Nm {
+        rule.gap_nm
+            .filter(|&v| v > 0)
+            .or_else(|| {
+                self.net_class(&rule.pos_net)
+                    .and_then(|c| c.diff_pair_gap_nm.filter(|&v| v > 0))
+            })
+            .or_else(|| {
+                self.net_class(&rule.neg_net)
+                    .and_then(|c| c.diff_pair_gap_nm.filter(|&v| v > 0))
+            })
+            .unwrap_or_else(|| self.pair_clearance(&rule.pos_net, &rule.neg_net, None))
+    }
+
+    pub fn diff_pair_for_nets(&self, net_a: &str, net_b: &str) -> Option<&DiffPairRule> {
+        if net_a.is_empty() || net_b.is_empty() || net_a == net_b {
+            return None;
+        }
+        self.constraints.diff_pairs.iter().find(|r| {
+            (r.pos_net == net_a && r.neg_net == net_b) || (r.pos_net == net_b && r.neg_net == net_a)
+        })
+    }
+
+    pub fn diff_pair_for_net(&self, net: &str) -> Option<&DiffPairRule> {
+        if net.is_empty() {
+            return None;
+        }
+        self.constraints
+            .diff_pairs
+            .iter()
+            .find(|r| r.pos_net == net || r.neg_net == net)
+    }
+
+    pub(crate) fn net_in_filter(&self, net: &str, filter: &HashSet<String>) -> bool {
+        let class_name = self.nets.get(net).map_or("Default", |d| d.class.as_str());
+        filter.contains(net) || filter.contains(class_name)
     }
 
     pub(crate) fn is_net_ignored(&self, net: &str, ignored: &HashSet<String>) -> bool {

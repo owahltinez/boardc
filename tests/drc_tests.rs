@@ -709,6 +709,7 @@ fn constraints_max_length_match_group_cap_proximity_min_vias_bga_shadow() {
                 min_clearance_nm: mm(0.5),
                 allow_passives: true,
             }],
+            diff_pairs: Vec::new(),
         },
         graphics: Vec::new(),
         stackup: Default::default(),

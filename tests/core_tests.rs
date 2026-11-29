@@ -336,6 +336,7 @@ fn json_and_toml_spec_roundtrip_and_board_ir_io() {
                 min_clearance_nm: mm(0.5),
                 allow_passives: true,
             }],
+            diff_pairs: Vec::new(),
         },
         graphics: vec![],
         stackup: Default::default(),

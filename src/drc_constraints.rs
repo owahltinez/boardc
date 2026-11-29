@@ -3,10 +3,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::drc::{Severity, Violation, ViolationKind};
 use crate::drc_scene::PadItem;
 use crate::geom::{
-    EPS_NM, courtyard_world_polygon, point_in_polygon, polygon_to_polygon_dist,
-    polygon_violates_clearance,
+    EPS_NM, courtyard_world_polygon, point_in_polygon, point_to_segment_dist,
+    polygon_to_polygon_dist, polygon_violates_clearance,
 };
-use crate::ir::{BBoxNm, BoardIr, CapProximityRule, MinViasRule, Nm, Pt};
+use crate::ir::{BBoxNm, BoardIr, CapProximityRule, MinViasRule, Nm, Pt, Track};
 
 const NON_PASSIVE_DESIGNATORS: &[&str] = &[
     "D", "J", "Q", "U", "P", "S", "K", "F", "Y", "X", "M", "T", "H", "W", "Z", "SW", "TP", "BT",
@@ -309,6 +309,172 @@ fn check_length_constraints(
             }
         }
     }
+
+    for rule in &board.constraints.diff_pairs {
+        let Some(tol) = rule.max_skew_nm else {
+            continue;
+        };
+        let len_p = net_lengths
+            .get(rule.pos_net.as_str())
+            .copied()
+            .unwrap_or(0.0);
+        let len_n = net_lengths
+            .get(rule.neg_net.as_str())
+            .copied()
+            .unwrap_or(0.0);
+        if len_p <= EPS_NM || len_n <= EPS_NM {
+            continue;
+        }
+        let skew = (len_p - len_n).abs();
+        if skew > tol as f64 + EPS_NM {
+            let (longer, shorter) = if len_p >= len_n {
+                (rule.pos_net.as_str(), rule.neg_net.as_str())
+            } else {
+                (rule.neg_net.as_str(), rule.pos_net.as_str())
+            };
+            let meas = skew.round() as Nm;
+            out.push(Violation {
+                kind: ViolationKind::DiffPairSkew,
+                severity: Severity::Error,
+                layer: String::new(),
+                pos_nm: net_pos.get(longer).copied().unwrap_or_default(),
+                measured_nm: meas,
+                required_nm: tol,
+                item_a: format!("diff_pair:{}", rule.name),
+                item_b: Some(format!("net:{shorter}")),
+                net_a: longer.to_string(),
+                net_b: shorter.to_string(),
+                message: format!("diff pair {} skew {meas} nm > max_skew {tol} nm", rule.name),
+            });
+        }
+    }
+}
+
+pub(crate) fn measure_leg_uncoupled(
+    own: &[&Track],
+    partner: &[&Track],
+    target_gap: Nm,
+    gap_tol: Nm,
+) -> (f64, Pt, String) {
+    let step = ((target_gap / 2).max(50_000)) as f64;
+    let mut uncoupled = 0.0_f64;
+    let mut worst_err = -1.0_f64;
+    let mut worst_pos = Pt::default();
+    let mut worst_layer = String::new();
+    for &tr in own {
+        let seg_len = tr.a.dist(tr.b);
+        if seg_len <= EPS_NM {
+            continue;
+        }
+        let n_samples = ((seg_len / step).ceil() as usize).max(1);
+        let ds = seg_len / n_samples as f64;
+        let half_w = tr.width as f64 * 0.5;
+        for k in 0..n_samples {
+            let t = (k as f64 + 0.5) / n_samples as f64;
+            let p = Pt::new(
+                tr.a.x + ((tr.b.x - tr.a.x) as f64 * t).round() as Nm,
+                tr.a.y + ((tr.b.y - tr.a.y) as f64 * t).round() as Nm,
+            );
+            let mut min_dist = f64::INFINITY;
+            for &pt in partner {
+                if pt.layer == tr.layer {
+                    let d = point_to_segment_dist(p, pt.a, pt.b) - half_w - pt.width as f64 * 0.5;
+                    min_dist = min_dist.min(d);
+                }
+            }
+            let err = if min_dist.is_finite() {
+                (min_dist - target_gap as f64).abs()
+            } else {
+                f64::INFINITY
+            };
+            if err > gap_tol as f64 + EPS_NM {
+                uncoupled += ds;
+                if err > worst_err {
+                    worst_err = err;
+                    worst_pos = p;
+                    worst_layer.clone_from(&tr.layer);
+                }
+            }
+        }
+    }
+    (uncoupled, worst_pos, worst_layer)
+}
+
+fn check_diff_pair_gaps(board: &BoardIr, out: &mut Vec<Violation>) {
+    for rule in &board.constraints.diff_pairs {
+        let target_width = board.diff_pair_width_nm(rule);
+        let target_gap = board.diff_pair_gap_nm(rule);
+        let gap_tol = rule
+            .gap_tolerance_nm
+            .unwrap_or_else(|| (target_gap / 5).max(25_000));
+        let max_uncoupled = rule.effective_max_uncoupled_nm();
+
+        let mut pos_tracks: Vec<&Track> = Vec::new();
+        let mut neg_tracks: Vec<&Track> = Vec::new();
+        for (ti, tr) in board.tracks.iter().enumerate() {
+            let partner = if tr.net == rule.pos_net {
+                pos_tracks.push(tr);
+                Some(rule.neg_net.as_str())
+            } else if tr.net == rule.neg_net {
+                neg_tracks.push(tr);
+                Some(rule.pos_net.as_str())
+            } else {
+                None
+            };
+            if let Some(partner_net) = partner
+                && (tr.width - target_width).abs() > 1_000
+            {
+                out.push(Violation {
+                    kind: ViolationKind::DiffPairGap,
+                    severity: Severity::Error,
+                    layer: tr.layer.clone(),
+                    pos_nm: tr.a.midpoint(tr.b),
+                    measured_nm: tr.width,
+                    required_nm: target_width,
+                    item_a: format!("diff_pair:{}", rule.name),
+                    item_b: Some(format!("track#{ti}")),
+                    net_a: tr.net.clone(),
+                    net_b: partner_net.to_string(),
+                    message: format!(
+                        "diff pair {} track#{ti} width {} nm != target {} nm",
+                        rule.name, tr.width, target_width
+                    ),
+                });
+            }
+        }
+
+        if pos_tracks.is_empty() && neg_tracks.is_empty() {
+            continue;
+        }
+        let (unc_p, pos_p, lay_p) =
+            measure_leg_uncoupled(&pos_tracks, &neg_tracks, target_gap, gap_tol);
+        let (unc_n, pos_n, lay_n) =
+            measure_leg_uncoupled(&neg_tracks, &pos_tracks, target_gap, gap_tol);
+        let (worst_unc, worst_pos, worst_layer, worst_net, other_net) = if unc_p >= unc_n {
+            (unc_p, pos_p, lay_p, &rule.pos_net, &rule.neg_net)
+        } else {
+            (unc_n, pos_n, lay_n, &rule.neg_net, &rule.pos_net)
+        };
+        if worst_unc > max_uncoupled as f64 + EPS_NM {
+            let meas = worst_unc.round() as Nm;
+            out.push(Violation {
+                kind: ViolationKind::DiffPairGap,
+                severity: Severity::Error,
+                layer: worst_layer,
+                pos_nm: worst_pos,
+                measured_nm: meas,
+                required_nm: max_uncoupled,
+                item_a: format!("diff_pair:{}", rule.name),
+                item_b: None,
+                net_a: worst_net.clone(),
+                net_b: other_net.clone(),
+                message: format!(
+                    "diff pair {} uncoupled length {meas} nm > max {max_uncoupled} nm",
+                    rule.name
+                ),
+            });
+        }
+    }
 }
 
 pub(crate) fn count_length_violations(board: &BoardIr) -> usize {
@@ -369,10 +535,20 @@ pub(crate) fn check_repair_constraints(
     pads: &[PadItem],
     out: &mut Vec<Violation>,
 ) {
-    if !board.constraints.max_lengths.is_empty() || !board.constraints.match_groups.is_empty() {
+    if !board.constraints.max_lengths.is_empty()
+        || !board.constraints.match_groups.is_empty()
+        || board
+            .constraints
+            .diff_pairs
+            .iter()
+            .any(|r| r.max_skew_nm.is_some())
+    {
         let net_lengths = collect_net_lengths(board);
         let net_pos = collect_net_positions(board, pads);
         check_length_constraints(board, &net_lengths, &net_pos, out);
+    }
+    if !board.constraints.diff_pairs.is_empty() {
+        check_diff_pair_gaps(board, out);
     }
     if !board.constraints.max_vias.is_empty() {
         let mut vias_by_net: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -388,6 +564,9 @@ pub(crate) fn check_constraints(board: &BoardIr, pads: &[PadItem], out: &mut Vec
     let net_pos = collect_net_positions(board, pads);
 
     check_length_constraints(board, &net_lengths, &net_pos, out);
+    if !board.constraints.diff_pairs.is_empty() {
+        check_diff_pair_gaps(board, out);
+    }
 
     let need_refdes = !board.constraints.cap_proximity.is_empty()
         || board

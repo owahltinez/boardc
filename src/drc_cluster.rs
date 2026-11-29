@@ -15,6 +15,7 @@ fn is_local_item(item: &str) -> bool {
         && !item.starts_with("keepout#")
         && !item.starts_with("net:")
         && !item.starts_with("match_group:")
+        && !item.starts_with("diff_pair:")
         && !item.contains(".keepout")
 }
 
@@ -103,6 +104,14 @@ fn build_action_hint(
         ViolationKind::OpenNet => format!("Route missing connection on {root_item}{net_suffix}"),
         ViolationKind::MaxLength | ViolationKind::MatchGroup => {
             format!("Retune trace length for {root_item}{net_suffix}")
+        }
+        ViolationKind::DiffPairSkew => {
+            format!("Retune differential pair {root_item}{net_suffix} to reduce intra-pair skew")
+        }
+        ViolationKind::DiffPairGap => {
+            format!(
+                "Route differential pair {root_item}{net_suffix} with coupled target width and gap"
+            )
         }
         ViolationKind::CapProximity => {
             format!("Place decoupling capacitor {root_item} closer to target IC")

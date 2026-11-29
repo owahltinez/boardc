@@ -501,7 +501,10 @@ pub fn to_viahop_board(
         let class_name = net_def
             .map(|d| d.class.clone())
             .unwrap_or_else(|| "Default".into());
-        let rules = build_net_rules(board, &class_name, num_layers);
+        let mut rules = build_net_rules(board, &class_name, num_layers);
+        if let Some(dp) = board.diff_pair_for_net(&name) {
+            rules.width = nm_to_um(board.diff_pair_width_nm(dp).max(1));
+        }
         let ignored = is_net_ignored(&name);
         nets.push(NetInfo {
             id,

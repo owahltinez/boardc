@@ -44,6 +44,8 @@ pub enum ViolationKind {
     OpenNet,
     MaxLength,
     MatchGroup,
+    DiffPairSkew,
+    DiffPairGap,
     CapProximity,
     MinVias,
     MaxVias,

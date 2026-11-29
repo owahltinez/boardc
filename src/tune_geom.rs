@@ -161,6 +161,7 @@ pub(crate) fn polyline_self_clear(pts: &[Pt], step: f64) -> bool {
 pub(crate) struct MeanderCandidate {
     pub(crate) pts: Vec<Pt>,
     pub(crate) added_len: f64,
+    pub(crate) base_span: f64,
     pub(crate) lobes: usize,
     pub(crate) height: f64,
 }
@@ -291,6 +292,7 @@ fn build_wave_candidate(
     Some(MeanderCandidate {
         pts,
         added_len,
+        base_span: wave_span,
         lobes,
         height,
     })
@@ -347,7 +349,13 @@ fn search_wave_amplitude(
             lo = mid;
             continue;
         };
-        if cand.added_len > budget.cap || !scene.segments_are_clean(ctx, &cand.pts) {
+        let over_uncoupled = ctx
+            .max_uncoupled_budget
+            .is_some_and(|rem| cand.base_span + cand.added_len > rem + EPS_NM);
+        if cand.added_len > budget.cap
+            || over_uncoupled
+            || !scene.segments_are_clean(ctx, &cand.pts)
+        {
             hi = mid;
             continue;
         }
@@ -474,16 +482,57 @@ pub(crate) fn find_best_meander_for_span(
         (want * 0.45).clamp(ctx.step, 3_500_000.0),
     ];
 
-    for side in [1.0, -1.0] {
-        if let Some(cand) = solve_span_run(scene, ctx, s_lo, s_hi, side, budget)
-            && update_best(&mut best, cand, budget)
-        {
-            return best;
+    let max_win_opt = if let Some(rem) = ctx.max_uncoupled_budget {
+        let total = s_hi - s_lo;
+        let max_win = total.min(rem);
+        if max_win < ctx.step {
+            return None;
         }
+        let raw_widths = [
+            ctx.step,
+            2.0 * ctx.step,
+            3.5 * ctx.step,
+            6.0 * ctx.step,
+            max_win,
+        ];
+        let mut prev_w = 0.0_f64;
+        for &rw in &raw_widths {
+            let w = rw.clamp(ctx.step, max_win);
+            if w <= prev_w + 1.0 {
+                continue;
+            }
+            prev_w = w;
+            for frac in [0.5, 0.25, 0.75] {
+                let center = s_lo + total * frac;
+                let ws = (center - 0.5 * w).clamp(s_lo, s_hi - w);
+                let we = ws + w;
+                for side in [1.0, -1.0] {
+                    if let Some(cand) = solve_span_run(scene, ctx, ws, we, side, budget)
+                        && update_best(&mut best, cand, budget)
+                    {
+                        return best;
+                    }
+                }
+            }
+        }
+        Some(max_win)
+    } else {
+        for side in [1.0, -1.0] {
+            if let Some(cand) = solve_span_run(scene, ctx, s_lo, s_hi, side, budget)
+                && update_best(&mut best, cand, budget)
+            {
+                return best;
+            }
+        }
+        None
+    };
+
+    for side in [1.0, -1.0] {
         // Full span clipped or blocked; probe contiguous clear sub-intervals at shallow then deeper heights.
         for &h_probe in &probe_heights {
             for (rs, re) in probe_clear_runs(scene, ctx, s_lo, s_hi, side, h_probe) {
-                if let Some(cand) = solve_span_run(scene, ctx, rs, re, side, budget)
+                let sub_e = max_win_opt.map_or(re, |mw| (rs + mw).min(re));
+                if let Some(cand) = solve_span_run(scene, ctx, rs, sub_e, side, budget)
                     && update_best(&mut best, cand, budget)
                 {
                     return best;

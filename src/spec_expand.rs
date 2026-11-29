@@ -5,12 +5,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::geom::local_to_board;
 use crate::ir::{
-    BgaShadowRule, CapProximityRule, Constraints, MatchGroupRule, MaxLengthRule, MaxViasRule,
-    MinViasRule, NetDef, Placement, Pt, Side,
+    BgaShadowRule, CapProximityRule, Constraints, DiffPairRule, MatchGroupRule, MaxLengthRule,
+    MaxViasRule, MinViasRule, NetDef, Placement, Pt, Side,
 };
 use crate::spec::BoardSpec;
 use crate::spec_serde::deserialize_nets;
-use crate::spec_validate::validate_net_names;
+use crate::spec_validate::{validate_diff_pairs, validate_net_names};
 
 const MAX_SUBCIRCUIT_DEPTH: usize = 32;
 const MAX_EXPANDED_INSTANCES: usize = 4096;
@@ -243,6 +243,7 @@ fn validate_subcircuits(spec: &BoardSpec) -> Result<(), String> {
             return Err("subcircuit name cannot be empty".into());
         }
         validate_net_names(&sub.nets)?;
+        validate_diff_pairs(&sub.constraints.diff_pairs)?;
         let mut seen_ports = HashSet::with_capacity(sub.ports.len());
         for port in &sub.ports {
             if port.trim().is_empty() || port != port.trim() {
@@ -343,6 +344,21 @@ fn expand_constraints(
             bga_refdes: join_prefix(eff_prefix, &r.bga_refdes),
             min_clearance_nm: r.min_clearance_nm,
             allow_passives: r.allow_passives,
+        });
+    }
+    for r in &sub_constraints.diff_pairs {
+        let dp_name = join_prefix(eff_prefix, &r.name);
+        let pos_net = ctx.nets.resolve(&r.pos_net, eff_prefix, scope_ports)?;
+        let neg_net = ctx.nets.resolve(&r.neg_net, eff_prefix, scope_ports)?;
+        ctx.out.constraints.diff_pairs.push(DiffPairRule {
+            name: dp_name,
+            pos_net,
+            neg_net,
+            width_nm: r.width_nm,
+            gap_nm: r.gap_nm,
+            max_skew_nm: r.max_skew_nm,
+            gap_tolerance_nm: r.gap_tolerance_nm,
+            max_uncoupled_nm: r.max_uncoupled_nm,
         });
     }
     Ok(())

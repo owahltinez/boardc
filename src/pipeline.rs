@@ -12,8 +12,8 @@ use crate::erc::ErcViolation;
 use crate::fab::{FabOptions, export_fab};
 use crate::geom::point_in_polygon;
 use crate::ir::{
-    BgaShadowRule, BoardIr, CapProximityRule, Constraints, DesignRules, FabConfig, FilledPour,
-    FootprintDef, Graphic, Keepout, LayerDef, LayerKind, MatchGroupRule, MaxLengthRule,
+    BgaShadowRule, BoardIr, CapProximityRule, Constraints, DesignRules, DiffPairRule, FabConfig,
+    FilledPour, FootprintDef, Graphic, Keepout, LayerDef, LayerKind, MatchGroupRule, MaxLengthRule,
     MaxViasRule, MinViasRule, NetClass, NetDef, Nm, PadKind, Placement, PourSpec, Pt, Track, Via,
     fnv1a_128, safe_slug, save_board_json,
 };
@@ -288,6 +288,8 @@ struct RouteKeyInput<'a> {
     max_lengths: &'a [MaxLengthRule],
     max_vias: &'a [MaxViasRule],
     match_groups: &'a [MatchGroupRule],
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    diff_pairs: &'a [DiffPairRule],
     filled_pours: &'a [FilledPour],
     cfg: &'a RouteOptions,
     repair_passes: usize,
@@ -376,6 +378,13 @@ fn effective_ignored_nets(
                 .match_groups
                 .iter()
                 .flat_map(|r| r.nets.iter().map(String::as_str)),
+        )
+        .chain(
+            board
+                .constraints
+                .diff_pairs
+                .iter()
+                .flat_map(|r| [r.pos_net.as_str(), r.neg_net.as_str()]),
         )
         .collect();
     let unresolved_nets: HashSet<&str> = pv_report
@@ -549,6 +558,7 @@ pub fn compile_board(mut board: BoardIr, cfg: &BuildOptions) -> Result<BuildRepo
             max_lengths: &board.constraints.max_lengths,
             max_vias: &board.constraints.max_vias,
             match_groups: &board.constraints.match_groups,
+            diff_pairs: &board.constraints.diff_pairs,
             filled_pours: route_filled_pours,
             cfg: route_cfg,
             repair_passes: passes,

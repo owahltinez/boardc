@@ -4,8 +4,8 @@ use std::path::Path;
 
 use crate::geom::polygon_signed_area_2;
 use crate::ir::{
-    BoardIr, DesignRules, FootprintDef, Graphic, Model3d, NetDef, PadDef, PadKind, PinType,
-    Placement, Pt,
+    BoardIr, DesignRules, DiffPairRule, FootprintDef, Graphic, Model3d, NetClass, NetDef, PadDef,
+    PadKind, PinType, Placement, Pt,
 };
 
 pub(crate) fn validate_pads(owner: &str, pads: &[PadDef]) -> Result<(), String> {
@@ -368,8 +368,84 @@ pub(crate) fn validate_optional_rule_clearances(rules: &DesignRules) -> Result<(
     Ok(())
 }
 
+pub(crate) fn validate_net_classes(net_classes: &BTreeMap<String, NetClass>) -> Result<(), String> {
+    for (name, nc) in net_classes {
+        if nc.diff_pair_width_nm.is_some_and(|v| v <= 0) {
+            return Err(format!("net_class '{name}' diff_pair_width_nm must be > 0"));
+        }
+        if nc.diff_pair_gap_nm.is_some_and(|v| v <= 0) {
+            return Err(format!("net_class '{name}' diff_pair_gap_nm must be > 0"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_diff_pairs(rules: &[DiffPairRule]) -> Result<(), String> {
+    let mut seen_names: HashSet<&str> = HashSet::with_capacity(rules.len());
+    let mut seen_nets: HashMap<&str, &str> = HashMap::with_capacity(rules.len() * 2);
+    for r in rules {
+        let name = r.name.trim();
+        if name.is_empty() {
+            return Err("diff_pair rule name cannot be empty".into());
+        }
+        if name != r.name {
+            return Err(format!(
+                "diff_pair rule name '{}' cannot have leading/trailing whitespace",
+                r.name
+            ));
+        }
+        if !seen_names.insert(name) {
+            return Err(format!("duplicate diff_pair name '{name}'"));
+        }
+        let pos = r.pos_net.trim();
+        let neg = r.neg_net.trim();
+        if pos.is_empty() || neg.is_empty() {
+            return Err(format!(
+                "diff_pair '{name}' pos_net and neg_net must be non-empty"
+            ));
+        }
+        if pos != r.pos_net || neg != r.neg_net {
+            return Err(format!(
+                "diff_pair '{name}' pos_net and neg_net cannot have leading/trailing whitespace"
+            ));
+        }
+        if pos == neg {
+            return Err(format!(
+                "diff_pair '{name}' pos_net and neg_net must be distinct ('{pos}')"
+            ));
+        }
+        for net in [pos, neg] {
+            if let Some(prev) = seen_nets.insert(net, name) {
+                return Err(format!(
+                    "net '{net}' appears in multiple diff_pairs ('{prev}' and '{name}')"
+                ));
+            }
+        }
+        if r.width_nm.is_some_and(|v| v <= 0) {
+            return Err(format!("diff_pair '{name}' width_nm must be > 0"));
+        }
+        if r.gap_nm.is_some_and(|v| v <= 0) {
+            return Err(format!("diff_pair '{name}' gap_nm must be > 0"));
+        }
+        for (field, val) in [
+            ("max_skew_nm", r.max_skew_nm),
+            ("gap_tolerance_nm", r.gap_tolerance_nm),
+            ("max_uncoupled_nm", r.max_uncoupled_nm),
+        ] {
+            if val.is_some_and(|v| v < 0) {
+                return Err(format!("diff_pair '{name}' {field} must be >= 0"));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_board_ir_pins(ir: &BoardIr, path: &Path) -> Result<(), String> {
     validate_optional_rule_clearances(&ir.rules)
+        .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
+    validate_net_classes(&ir.net_classes)
+        .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
+    validate_diff_pairs(&ir.constraints.diff_pairs)
         .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
     validate_net_names(&ir.nets).map_err(|e| format!("board IR '{}': {e}", path.display()))?;
     ir.fab

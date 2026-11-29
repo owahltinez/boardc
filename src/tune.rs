@@ -3,9 +3,9 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use crate::drc_constraints::collect_net_lengths;
+use crate::drc_constraints::{collect_net_lengths, measure_leg_uncoupled};
 use crate::geom::EPS_NM;
-use crate::ir::{BoardIr, Nm, Track};
+use crate::ir::{BoardIr, MatchGroupRule, Nm, Track};
 use crate::tune_checks::{SpanContext, TuneScene};
 use crate::tune_geom::{find_best_meander_for_span, split_subspans};
 
@@ -84,10 +84,9 @@ fn net_allowed(board: &BoardIr, net: &str, cfg: &TuneOptions) -> bool {
     if board.is_net_ignored(net, &cfg.ignored_nets) {
         return false;
     }
-    let class_name = board.nets.get(net).map_or("Default", |n| n.class.as_str());
     cfg.only_nets
         .as_ref()
-        .is_none_or(|only| only.contains(net) || only.contains(class_name))
+        .is_none_or(|only| board.net_in_filter(net, only))
 }
 
 fn relative_group_hi(
@@ -103,8 +102,24 @@ fn relative_group_hi(
         .reduce(f64::max)
 }
 
+fn effective_match_groups(board: &BoardIr) -> Vec<MatchGroupRule> {
+    let mut groups = board.constraints.match_groups.clone();
+    for rule in &board.constraints.diff_pairs {
+        if let Some(tol) = rule.max_skew_nm {
+            groups.push(MatchGroupRule {
+                name: format!("diff_pair:{}", rule.name),
+                nets: vec![rule.pos_net.clone(), rule.neg_net.clone()],
+                tolerance_nm: tol,
+                target_nm: None,
+            });
+        }
+    }
+    groups
+}
+
 fn compute_net_targets(
     board: &BoardIr,
+    groups: &[MatchGroupRule],
     lengths: &BTreeMap<String, f64>,
 ) -> BTreeMap<String, NetTarget> {
     let mut upper_bounds: BTreeMap<String, f64> = BTreeMap::new();
@@ -116,7 +131,7 @@ fn compute_net_targets(
                 .or_insert(rule.max_nm as f64);
         }
     }
-    for rule in &board.constraints.match_groups {
+    for rule in groups {
         if let Some(target) = rule.target_nm {
             let upper = (target + rule.tolerance_nm.max(0)) as f64;
             for net in &rule.nets {
@@ -130,9 +145,9 @@ fn compute_net_targets(
 
     let mut min_reqs: BTreeMap<String, f64> = BTreeMap::new();
     let mut desireds: BTreeMap<String, f64> = BTreeMap::new();
-    for _ in 0..=board.constraints.match_groups.len() {
+    for _ in 0..=groups.len() {
         let mut changed = false;
-        for rule in &board.constraints.match_groups {
+        for rule in groups {
             let tol = rule.tolerance_nm.max(0) as f64;
             let (req, desired_val) = if let Some(target) = rule.target_nm {
                 let t = target as f64;
@@ -170,7 +185,7 @@ fn compute_net_targets(
         }
     }
 
-    for rule in &board.constraints.match_groups {
+    for rule in groups {
         if rule.target_nm.is_none()
             && rule.nets.len() >= 2
             && let Some(group_hi) = relative_group_hi(&rule.nets, lengths, &desireds)
@@ -212,9 +227,35 @@ fn tune_single_net(
     let mut meanders_added = 0usize;
     let mut segs_delta = 0usize;
     let same_net_clr = scene.board.net_clearance(net).max(1);
+    let mut rem_uncoupled = scene.board.diff_pair_for_net(net).map(|rule| {
+        let partner_net = if rule.pos_net == net {
+            &rule.neg_net
+        } else {
+            &rule.pos_net
+        };
+        let collect_net_tracks = |n: &str| -> Vec<&Track> {
+            scene
+                .tracks_by_net
+                .get(n)
+                .into_iter()
+                .flatten()
+                .filter_map(|&i| scene.tracks[i].as_ref())
+                .collect()
+        };
+        let own = collect_net_tracks(net);
+        let partner = collect_net_tracks(partner_net);
+        let target_gap = scene.board.diff_pair_gap_nm(rule);
+        let gap_tol = rule
+            .gap_tolerance_nm
+            .unwrap_or_else(|| (target_gap / 5).max(25_000));
+        let (used, _, _) = measure_leg_uncoupled(&own, &partner, target_gap, gap_tol);
+        (rule.effective_max_uncoupled_nm() as f64 - used).max(0.0)
+    });
 
     for _pass in 0..3 {
-        if *cur_len >= target.min_required - EPS_NM {
+        if *cur_len >= target.min_required - EPS_NM
+            || rem_uncoupled.is_some_and(|rem| rem <= 1_000.0)
+        {
             break;
         }
         let mut candidates: Vec<(usize, f64)> = scene
@@ -231,7 +272,9 @@ fn tune_single_net(
 
         let mut progress = 0.0_f64;
         for (orig_idx, _) in candidates {
-            if *cur_len >= target.min_required - EPS_NM {
+            if *cur_len >= target.min_required - EPS_NM
+                || rem_uncoupled.is_some_and(|rem| rem <= 1_000.0)
+            {
                 break;
             }
             let min_needed = (target.min_required - *cur_len).max(0.0);
@@ -275,6 +318,7 @@ fn tune_single_net(
                     span_a,
                     span_b,
                     step,
+                    max_uncoupled_budget: rem_uncoupled,
                 };
                 let Some(cand) =
                     find_best_meander_for_span(scene, &ctx, lead_a, lead_b, min_needed, want, cap)
@@ -307,9 +351,17 @@ fn tune_single_net(
                 if delta <= 0.0 || *cur_len + delta > target.upper_bound + EPS_NM {
                     continue;
                 }
+                if let Some(rem) = rem_uncoupled
+                    && cand.base_span + delta > rem + EPS_NM
+                {
+                    continue;
+                }
                 let added_segs = replacement.len().saturating_sub(1);
                 scene.commit_replacement(orig_idx, replacement);
                 *cur_len += delta;
+                if let Some(ref mut rem) = rem_uncoupled {
+                    *rem = (*rem - (cand.base_span + delta)).max(0.0);
+                }
                 progress += delta;
                 meanders_added += 1;
                 segs_delta += added_segs;
@@ -347,19 +399,21 @@ fn group_skew_nm(rule_nets: &[String], lengths: &BTreeMap<String, f64>, target: 
 /// Lengthens short nets in `constraints.match_groups` using DRC-clean trombone meanders.
 pub fn tune_match_groups(board: &mut BoardIr, cfg: &TuneOptions) -> TuneReport {
     let t0 = Instant::now();
+    let effective_groups = effective_match_groups(board);
     let initial_lengths: BTreeMap<String, f64> = collect_net_lengths(board)
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
         .collect();
-    let mut ordered: Vec<(String, NetTarget, f64)> = compute_net_targets(board, &initial_lengths)
-        .into_iter()
-        .filter(|(net, _)| net_allowed(board, net, cfg))
-        .map(|(net, tgt)| {
-            let cur = initial_lengths.get(&net).copied().unwrap_or(0.0);
-            let deficit = (tgt.desired_target - cur).max(0.0);
-            (net, tgt, deficit)
-        })
-        .collect();
+    let mut ordered: Vec<(String, NetTarget, f64)> =
+        compute_net_targets(board, &effective_groups, &initial_lengths)
+            .into_iter()
+            .filter(|(net, _)| net_allowed(board, net, cfg))
+            .map(|(net, tgt)| {
+                let cur = initial_lengths.get(&net).copied().unwrap_or(0.0);
+                let deficit = (tgt.desired_target - cur).max(0.0);
+                (net, tgt, deficit)
+            })
+            .collect();
     ordered.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
 
     let mut per_net_stats: BTreeMap<String, (usize, usize)> = BTreeMap::new();
@@ -380,11 +434,11 @@ pub fn tune_match_groups(board: &mut BoardIr, cfg: &TuneOptions) -> TuneReport {
         .map(|(k, v)| (k.to_string(), v))
         .collect();
 
-    let mut groups = Vec::with_capacity(board.constraints.match_groups.len());
+    let mut groups = Vec::with_capacity(effective_groups.len());
     let mut all_unmet: BTreeSet<String> = BTreeSet::new();
     let mut all_ok = true;
 
-    for rule in &board.constraints.match_groups {
+    for rule in &effective_groups {
         let skew_before = group_skew_nm(&rule.nets, &initial_lengths, rule.target_nm);
         let skew_after = group_skew_nm(&rule.nets, &final_lengths, rule.target_nm);
         let target_nm = if let Some(t) = rule.target_nm {

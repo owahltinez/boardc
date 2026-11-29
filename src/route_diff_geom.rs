@@ -1,0 +1,636 @@
+use crate::drc_layout::keepout_matches_layer;
+use crate::drc_mask::MaskIndex;
+use crate::drc_scene::{
+    BoardEdgeIndex, KeepoutItem, PadItem, PourItem, collect_keepouts, collect_pads, collect_pours,
+    compute_max_clearance,
+};
+use crate::geom::{
+    EPS_NM, GridQueryScratch, SpatialGrid, pad_query_bbox, point_in_polygon, point_to_segment_dist,
+    segment_to_segment_dist, segments_intersect,
+};
+use crate::ir::{BBoxNm, BoardIr, LayerKind, Nm, PadKind, Pt, Track, Via, same_named_net};
+use crate::poly_index::indexed_shape_edge_clearance;
+use crate::shapes::ResolvedShape;
+
+pub(crate) const DIRS: [(i64, i64); 8] = [
+    (1, 0),
+    (1, 1),
+    (0, 1),
+    (-1, 1),
+    (-1, 0),
+    (-1, -1),
+    (0, -1),
+    (1, -1),
+];
+
+#[inline]
+pub(crate) fn dir_unit(d: usize) -> (f64, f64) {
+    let (dx, dy) = DIRS[d];
+    let len = (dx as f64).hypot(dy as f64);
+    (dx as f64 / len, dy as f64 / len)
+}
+
+#[inline]
+pub(crate) fn left_normal(u: (f64, f64)) -> (f64, f64) {
+    (-u.1, u.0)
+}
+
+#[inline]
+fn track_bbox(t: &Track) -> BBoxNm {
+    BBoxNm::from_pts(&[t.a, t.b]).expand(t.width / 2)
+}
+
+#[inline]
+fn via_bbox(v: &Via) -> BBoxNm {
+    BBoxNm::from_pt(v.pos, v.diameter / 2)
+}
+
+pub(crate) fn via_clears_via(
+    board: &BoardIr,
+    (net_a, pos_a, dia_a, drill_a): (&str, Pt, Nm, Nm),
+    (net_b, pos_b, dia_b, drill_b): (&str, Pt, Nm, Nm),
+    (h2h, hole_clr): (Nm, Nm),
+) -> bool {
+    let dist_c = pos_a.dist(pos_b);
+    if dist_c - ((drill_a + drill_b) as f64 * 0.5) < h2h as f64 - EPS_NM {
+        return false;
+    }
+    if same_named_net(net_a, net_b) {
+        return true;
+    }
+    let req = board.pair_clearance(net_a, net_b, board.rules.via_to_via_nm);
+    let d_req = board.pair_clearance(net_a, net_b, None).max(hole_clr);
+    dist_c - ((dia_a + dia_b) as f64 * 0.5) >= req as f64 - EPS_NM
+        && dist_c - ((drill_a + dia_b) as f64 * 0.5) >= d_req as f64 - EPS_NM
+        && dist_c - ((dia_a + drill_b) as f64 * 0.5) >= d_req as f64 - EPS_NM
+}
+
+pub(crate) fn via_clears_track(
+    board: &BoardIr,
+    (via_net, pos, dia, drill): (&str, Pt, Nm, Nm),
+    (tr_net, a, b, width): (&str, Pt, Pt, Nm),
+    hole_clr: Nm,
+) -> bool {
+    let req = board.pair_clearance(via_net, tr_net, board.rules.via_to_track_nm);
+    let d_req = board.pair_clearance(via_net, tr_net, None).max(hole_clr);
+    let d = point_to_segment_dist(pos, a, b);
+    d - (dia + width) as f64 * 0.5 >= req as f64 - EPS_NM
+        && d - (drill + width) as f64 * 0.5 >= d_req as f64 - EPS_NM
+}
+
+pub(crate) struct DiffScene<'a> {
+    pub board: &'a BoardIr,
+    pub cu_layers: Vec<String>,
+    pub signal_layers: Vec<String>,
+    pub edge_idx: Option<BoardEdgeIndex>,
+    pub pads: Vec<PadItem>,
+    pub pad_grid: SpatialGrid,
+    pub keepouts: Vec<KeepoutItem>,
+    pub keepout_grid: SpatialGrid,
+    pub plane_pours: Vec<PourItem<'a>>,
+    pub tracks: Vec<Track>,
+    pub track_grid: SpatialGrid,
+    pub vias: Vec<Via>,
+    pub via_grid: SpatialGrid,
+    pub mask_to_copper: Option<Nm>,
+    top_masks: Option<MaskIndex>,
+    bot_masks: Option<MaskIndex>,
+    pub max_clr: Nm,
+    scratch: GridQueryScratch,
+    cands: Vec<usize>,
+}
+
+impl<'a> DiffScene<'a> {
+    pub(crate) fn new(board: &'a BoardIr, tracks: Vec<Track>, vias: Vec<Via>) -> Self {
+        let cu_layers = board.copper_layer_names();
+        let eff_layers = board.effective_layers();
+        let mut signal_layers: Vec<String> = eff_layers
+            .iter()
+            .filter(|l| l.kind != LayerKind::Plane)
+            .map(|l| l.name.clone())
+            .collect();
+        if signal_layers.is_empty() {
+            signal_layers = cu_layers.clone();
+        }
+        let pads = collect_pads(board, &cu_layers);
+        let keepouts = collect_keepouts(board);
+        // Only dedicated LayerKind::Plane pours can constrain tracks; signal pours refill around routes.
+        let has_plane_sig = signal_layers.iter().any(|sl| {
+            eff_layers
+                .iter()
+                .any(|l| l.name == *sl && l.kind == LayerKind::Plane)
+        });
+        let plane_pours: Vec<PourItem<'a>> = if has_plane_sig {
+            collect_pours(board)
+                .into_iter()
+                .filter(|p| {
+                    eff_layers
+                        .iter()
+                        .any(|l| l.name == p.layer && l.kind == LayerKind::Plane)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let max_clr = compute_max_clearance(board, &plane_pours);
+        let (mask_to_copper, top_masks, bot_masks) =
+            MaskIndex::build_pair(board, &cu_layers, &pads, None);
+        Self {
+            board,
+            cu_layers,
+            signal_layers,
+            edge_idx: BoardEdgeIndex::new(board),
+            pad_grid: SpatialGrid::new(
+                pads.iter()
+                    .map(|p| pad_query_bbox(p.bbox, p.drill_shape.as_ref())),
+                2_000_000,
+            ),
+            pads,
+            keepout_grid: SpatialGrid::new(keepouts.iter().map(|k| k.bbox), 2_000_000),
+            keepouts,
+            plane_pours,
+            track_grid: SpatialGrid::new(tracks.iter().map(track_bbox), 2_000_000),
+            tracks,
+            via_grid: SpatialGrid::new(vias.iter().map(via_bbox), 2_000_000),
+            vias,
+            mask_to_copper,
+            top_masks,
+            bot_masks,
+            max_clr,
+            scratch: GridQueryScratch::default(),
+            cands: Vec::new(),
+        }
+    }
+
+    pub(crate) fn copper_checkpoint(&self) -> (usize, usize) {
+        (self.tracks.len(), self.vias.len())
+    }
+
+    pub(crate) fn rollback_copper(&mut self, (nt, nv): (usize, usize)) {
+        if self.tracks.len() != nt {
+            self.tracks.truncate(nt);
+            self.track_grid = SpatialGrid::new(self.tracks.iter().map(track_bbox), 2_000_000);
+        }
+        if self.vias.len() != nv {
+            self.vias.truncate(nv);
+            self.via_grid = SpatialGrid::new(self.vias.iter().map(via_bbox), 2_000_000);
+        }
+    }
+
+    pub(crate) fn add_committed_copper(&mut self, tracks: &[Track], vias: &[Via]) {
+        self.tracks.extend_from_slice(tracks);
+        self.vias.extend_from_slice(vias);
+        self.track_grid = SpatialGrid::new(self.tracks.iter().map(track_bbox), 2_000_000);
+        self.via_grid = SpatialGrid::new(self.vias.iter().map(via_bbox), 2_000_000);
+    }
+
+    fn clears_edge(&self, shape: &ResolvedShape) -> bool {
+        let Some(ref edge) = self.edge_idx else {
+            return true;
+        };
+        let ec = self.board.rules.edge_clearance_nm;
+        let (dist, off) = indexed_shape_edge_clearance(shape, &edge.outline, &edge.cutouts, ec);
+        !off && dist >= ec as f64 - EPS_NM
+    }
+
+    pub(crate) fn capsule_clean(
+        &mut self,
+        pos_net: &str,
+        partner_net: Option<&str>,
+        layer_idx: usize,
+        a: Pt,
+        b: Pt,
+        radius: Nm,
+    ) -> bool {
+        let layer = self.signal_layers[layer_idx].as_str();
+        let is_corridor = partner_net.is_some();
+        let shape = ResolvedShape::Capsule { a, b, radius };
+        let seg_bb = shape.bbox();
+        if !self.clears_edge(&shape) {
+            return false;
+        }
+        self.keepout_grid
+            .query_with(seg_bb, &mut self.scratch, &mut self.cands);
+        for &ki in &self.cands {
+            let ko = &self.keepouts[ki];
+            if ko.kind.blocks_tracks()
+                && keepout_matches_layer(&ko.layers, layer)
+                && (point_in_polygon(a, &ko.poly)
+                    || point_in_polygon(b, &ko.poly)
+                    || shape.dist_to_shape(&ko.shape) < -EPS_NM)
+            {
+                return false;
+            }
+        }
+        let pair_clr = partner_net.map_or_else(
+            || self.board.net_clearance(pos_net),
+            |p| {
+                self.board
+                    .net_clearance(pos_net)
+                    .max(self.board.net_clearance(p))
+            },
+        );
+        let hole_clr = self.board.rules.effective_hole_clearance_nm();
+        let q_bb = seg_bb.expand(self.max_clr + self.mask_to_copper.unwrap_or(0));
+        let net_pair_clr = |other: &str, ov: Option<Nm>| match partner_net {
+            Some(p) => self
+                .board
+                .pair_clearance(pos_net, other, ov)
+                .max(self.board.pair_clearance(p, other, ov)),
+            None => self.board.pair_clearance(pos_net, other, ov),
+        };
+
+        self.pad_grid
+            .query_with(q_bb, &mut self.scratch, &mut self.cands);
+        for &pi in &self.cands {
+            let pad = &self.pads[pi];
+            if pad.kind == PadKind::Npth {
+                if let Some(ref dshape) = pad.drill_shape
+                    && dshape.dist_to_shape(&shape) < pair_clr.max(hole_clr) as f64 - EPS_NM
+                {
+                    return false;
+                }
+                continue;
+            }
+            if !is_corridor && same_named_net(pos_net, &pad.net) {
+                continue;
+            }
+            let same_layer = pad.layers.iter().any(|l| l == layer);
+            if !same_layer && pad.kind != PadKind::Tht {
+                continue;
+            }
+            let req = net_pair_clr(&pad.net, None);
+            if same_layer
+                && seg_bb.expand(req).intersects(pad.bbox)
+                && pad.shape.dist_to_shape(&shape) < req as f64 - EPS_NM
+            {
+                return false;
+            }
+            if pad.kind == PadKind::Tht
+                && let Some(ref dshape) = pad.drill_shape
+                && dshape.dist_to_shape(&shape) < req.max(hole_clr) as f64 - EPS_NM
+            {
+                return false;
+            }
+        }
+
+        self.track_grid
+            .query_with(q_bb, &mut self.scratch, &mut self.cands);
+        for &ti in &self.cands {
+            let tr = &self.tracks[ti];
+            if tr.layer != layer || (!is_corridor && same_named_net(pos_net, &tr.net)) {
+                continue;
+            }
+            let req = if !is_corridor
+                && let Some(rule) = self.board.diff_pair_for_nets(pos_net, &tr.net)
+            {
+                self.board.diff_pair_gap_nm(rule)
+            } else {
+                net_pair_clr(&tr.net, None)
+            };
+            if seg_bb.expand(req).intersects(track_bbox(tr))
+                && shape.dist_to_capsule(tr.a, tr.b, tr.width / 2) < req as f64 - EPS_NM
+            {
+                return false;
+            }
+        }
+
+        self.via_grid
+            .query_with(q_bb, &mut self.scratch, &mut self.cands);
+        for &vi in &self.cands {
+            let v = &self.vias[vi];
+            if !is_corridor && same_named_net(pos_net, &v.net) {
+                continue;
+            }
+            let req = net_pair_clr(&v.net, self.board.rules.via_to_track_nm);
+            let d_req = net_pair_clr(&v.net, None).max(hole_clr);
+            if seg_bb.expand(req.max(d_req)).intersects(via_bbox(v))
+                && (shape.dist_to_circle(v.pos, v.diameter / 2) < req as f64 - EPS_NM
+                    || shape.dist_to_circle(v.pos, v.drill / 2) < d_req as f64 - EPS_NM)
+            {
+                return false;
+            }
+        }
+
+        for pour in &self.plane_pours {
+            if pour.layer != layer
+                || same_named_net(pour.net, pos_net)
+                || partner_net.is_some_and(|p| same_named_net(pour.net, p))
+            {
+                continue;
+            }
+            let req = match partner_net {
+                Some(p) => self
+                    .board
+                    .pour_pair_clearance(pour.net, pour.clearance_override, pos_net)
+                    .max(
+                        self.board
+                            .pour_pair_clearance(pour.net, pour.clearance_override, p),
+                    ),
+                None => self
+                    .board
+                    .pour_pair_clearance(pour.net, pour.clearance_override, pos_net),
+            };
+            if seg_bb.expand(req).intersects(pour.bbox)
+                && pour.indexed.dist_to_shape_bounded(&shape, req) < req as f64 - EPS_NM
+            {
+                return false;
+            }
+        }
+
+        if let Some(m2c) = self.mask_to_copper {
+            let masks = match layer {
+                "F.Cu" => self.top_masks.as_ref(),
+                "B.Cu" => self.bot_masks.as_ref(),
+                _ => None,
+            };
+            if let Some(mg) = masks
+                && mg.collides(
+                    &shape,
+                    seg_bb,
+                    m2c,
+                    |m_net| {
+                        same_named_net(pos_net, m_net)
+                            || partner_net.is_some_and(|p| same_named_net(p, m_net))
+                    },
+                    &mut self.scratch,
+                    &mut self.cands,
+                )
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn single_via_clean(&mut self, net: &str, pos: Pt, dia: Nm, drill: Nm) -> bool {
+        let shape = ResolvedShape::Circle {
+            center: pos,
+            radius: dia / 2,
+        };
+        let via_bb = shape.bbox();
+        if !self.clears_edge(&shape) {
+            return false;
+        }
+        self.keepout_grid
+            .query_with(via_bb, &mut self.scratch, &mut self.cands);
+        for &ki in &self.cands {
+            let ko = &self.keepouts[ki];
+            if ko.kind.blocks_vias()
+                && (point_in_polygon(pos, &ko.poly)
+                    || ko.shape.dist_to_circle(pos, dia / 2) < -EPS_NM)
+            {
+                return false;
+            }
+        }
+        let hole_clr = self.board.rules.effective_hole_clearance_nm();
+        let h2h = self.board.rules.hole_to_hole_nm;
+        let q_bb = via_bb.expand(self.max_clr + self.mask_to_copper.unwrap_or(0));
+
+        self.pad_grid
+            .query_with(q_bb, &mut self.scratch, &mut self.cands);
+        for &pi in &self.cands {
+            let pad = &self.pads[pi];
+            if let Some(ref dshape) = pad.drill_shape
+                && dshape.dist_to_circle(pos, drill / 2) < h2h as f64 - EPS_NM
+            {
+                return false;
+            }
+            if pad.kind == PadKind::Npth {
+                if let Some(ref dshape) = pad.drill_shape {
+                    let dc_req = self.board.net_clearance(net).max(hole_clr);
+                    if dshape.dist_to_circle(pos, dia / 2) < dc_req as f64 - EPS_NM {
+                        return false;
+                    }
+                }
+                continue;
+            }
+            if same_named_net(net, &pad.net) {
+                if pad.kind == PadKind::Smd
+                    && !self.board.rules.via_at_smd
+                    && pad.min_dim_nm < 1_500_000
+                    && pad.shape.dist_to_circle(pos, drill / 2) < -EPS_NM
+                {
+                    return false;
+                }
+                continue;
+            }
+            let rule_ov = (pad.kind == PadKind::Smd)
+                .then_some(self.board.rules.via_to_smd_nm)
+                .flatten();
+            let req = self.board.pair_clearance(net, &pad.net, rule_ov);
+            if via_bb.expand(req).intersects(pad.bbox)
+                && pad.shape.dist_to_circle(pos, dia / 2) < req as f64 - EPS_NM
+            {
+                return false;
+            }
+            let d_req = self.board.pair_clearance(net, &pad.net, None).max(hole_clr);
+            if pad.shape.dist_to_circle(pos, drill / 2) < d_req as f64 - EPS_NM {
+                return false;
+            }
+            if pad.kind == PadKind::Tht
+                && let Some(ref dshape) = pad.drill_shape
+                && dshape.dist_to_circle(pos, dia / 2) < d_req as f64 - EPS_NM
+            {
+                return false;
+            }
+        }
+
+        self.track_grid
+            .query_with(q_bb, &mut self.scratch, &mut self.cands);
+        for &ti in &self.cands {
+            let tr = &self.tracks[ti];
+            if same_named_net(net, &tr.net) {
+                continue;
+            }
+            if via_bb.expand(self.max_clr).intersects(track_bbox(tr))
+                && !via_clears_track(
+                    self.board,
+                    (net, pos, dia, drill),
+                    (&tr.net, tr.a, tr.b, tr.width),
+                    hole_clr,
+                )
+            {
+                return false;
+            }
+        }
+
+        self.via_grid
+            .query_with(q_bb, &mut self.scratch, &mut self.cands);
+        for &vi in &self.cands {
+            let v = &self.vias[vi];
+            if !via_clears_via(
+                self.board,
+                (net, pos, dia, drill),
+                (&v.net, v.pos, v.diameter, v.drill),
+                (h2h, hole_clr),
+            ) {
+                return false;
+            }
+        }
+
+        if let Some(m2c) = self.mask_to_copper {
+            for mg in [self.top_masks.as_ref(), self.bot_masks.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                if mg.collides(
+                    &shape,
+                    via_bb,
+                    m2c,
+                    |m_net| same_named_net(net, m_net),
+                    &mut self.scratch,
+                    &mut self.cands,
+                ) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Single-pass centerline offsetting; returns empty if any segment reverses (miter inversion).
+pub(crate) fn offset_centerline(pts: &[Pt], offset: f64) -> Vec<Pt> {
+    let mut out = Vec::with_capacity(pts.len());
+    let mut prev_pt: Option<Pt> = None;
+    let mut prev_u: Option<(f64, f64)> = None;
+    let mut prev_orig: Option<Pt> = None;
+    for &p in pts {
+        let Some(a) = prev_orig else {
+            prev_orig = Some(p);
+            continue;
+        };
+        let dx = (p.x - a.x) as f64;
+        let dy = (p.y - a.y) as f64;
+        let len = dx.hypot(dy);
+        if len <= EPS_NM {
+            continue;
+        }
+        let u = (dx / len, dy / len);
+        let n = left_normal(u);
+        let next_off = if let Some(u0) = prev_u {
+            let n0 = left_normal(u0);
+            let denom = 1.0 + u0.0 * u.0 + u0.1 * u.1;
+            let (ox, oy) = if denom > 0.25 {
+                (offset * (n0.0 + n.0) / denom, offset * (n0.1 + n.1) / denom)
+            } else {
+                (offset * n0.0, offset * n0.1)
+            };
+            Pt::new(a.x + ox.round() as Nm, a.y + oy.round() as Nm)
+        } else {
+            Pt::new(
+                a.x + (n.0 * offset).round() as Nm,
+                a.y + (n.1 * offset).round() as Nm,
+            )
+        };
+        if let (Some(pp), Some(pu)) = (prev_pt, prev_u)
+            && ((next_off.x - pp.x) as f64 * pu.0 + (next_off.y - pp.y) as f64 * pu.1) <= EPS_NM
+        {
+            return Vec::new();
+        }
+        out.push(next_off);
+        prev_pt = Some(next_off);
+        prev_u = Some(u);
+        prev_orig = Some(p);
+    }
+    if let (Some(last), Some(pp), Some(pu)) = (prev_orig, prev_pt, prev_u) {
+        let nl = left_normal(pu);
+        let end_off = Pt::new(
+            last.x + (nl.0 * offset).round() as Nm,
+            last.y + (nl.1 * offset).round() as Nm,
+        );
+        if ((end_off.x - pp.x) as f64 * pu.0 + (end_off.y - pp.y) as f64 * pu.1) <= EPS_NM {
+            return Vec::new();
+        }
+        out.push(end_off);
+    }
+    if out.len() < 2 {
+        return Vec::new();
+    }
+    out
+}
+
+/// Verifies that emitted tracks and vias of one differential pair are clean against scene and each other.
+pub(crate) fn verify_emitted_pair(
+    scene: &mut DiffScene<'_>,
+    pos_net: &str,
+    neg_net: &str,
+    target_gap: Nm,
+    tracks: &[Track],
+    vias: &[Via],
+) -> bool {
+    let mut pos_tracks: Vec<&Track> = Vec::new();
+    let mut neg_tracks: Vec<&Track> = Vec::new();
+    for tr in tracks {
+        if tr.net == pos_net {
+            pos_tracks.push(tr);
+        } else if tr.net == neg_net {
+            neg_tracks.push(tr);
+        }
+        let Some(layer_idx) = scene.signal_layers.iter().position(|l| l == &tr.layer) else {
+            return false;
+        };
+        if !scene.capsule_clean(&tr.net, None, layer_idx, tr.a, tr.b, tr.width / 2) {
+            return false;
+        }
+    }
+    for v in vias {
+        if !scene.single_via_clean(&v.net, v.pos, v.diameter, v.drill) {
+            return false;
+        }
+    }
+    let hole_clr = scene.board.rules.effective_hole_clearance_nm();
+    let h2h = scene.board.rules.hole_to_hole_nm;
+
+    for pt in &pos_tracks {
+        for nt in &neg_tracks {
+            if pt.layer != nt.layer {
+                continue;
+            }
+            let d = segment_to_segment_dist(pt.a, pt.b, nt.a, nt.b)
+                - (pt.width + nt.width) as f64 * 0.5;
+            if d <= 0.0 || d < target_gap as f64 - EPS_NM {
+                return false;
+            }
+        }
+    }
+    for (i, va) in vias.iter().enumerate() {
+        for vb in vias.iter().skip(i + 1) {
+            if !via_clears_via(
+                scene.board,
+                (&va.net, va.pos, va.diameter, va.drill),
+                (&vb.net, vb.pos, vb.diameter, vb.drill),
+                (h2h, hole_clr),
+            ) {
+                return false;
+            }
+        }
+        for tr in tracks {
+            if tr.net != va.net
+                && !via_clears_track(
+                    scene.board,
+                    (&va.net, va.pos, va.diameter, va.drill),
+                    (&tr.net, tr.a, tr.b, tr.width),
+                    hole_clr,
+                )
+            {
+                return false;
+            }
+        }
+    }
+    for leg in [&pos_tracks, &neg_tracks] {
+        for i in 0..leg.len() {
+            for j in (i + 2)..leg.len() {
+                if leg[i].layer == leg[j].layer
+                    && leg[i].b != leg[j].a
+                    && leg[i].a != leg[j].b
+                    && segments_intersect(leg[i].a, leg[i].b, leg[j].a, leg[j].b)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}

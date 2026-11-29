@@ -14,7 +14,7 @@ use crate::drc_scene::{
 };
 use crate::erc::{ErcViolation, check_board_erc};
 use crate::geom::SpatialGrid;
-use crate::ir::{BoardIr, LayerKind, Pt};
+use crate::ir::{BoardIr, LayerKind, Pt, nm_to_um};
 use crate::route::{point_from_viahop as pt_from_viahop, to_viahop_board};
 use crate::zones::{ZoneChoke, analyze_zone_chokes, fill_zones};
 
@@ -197,6 +197,15 @@ pub fn run_preflight(
         .fixed_violations
         .into_iter()
         .filter(|v| {
+            // Coupled diff-pair traces use diff_pair_gap_nm rather than base clearance_nm.
+            if v.kind == "fixed_seg_static"
+                && v.blocker.starts_with("fixed_wire (")
+                && let (Some(na), Some(nb)) = (v.net_a.as_deref(), v.net_b.as_deref())
+                && let Some(rule) = board.diff_pair_for_nets(na, nb)
+                && v.gap_um >= nm_to_um(board.diff_pair_gap_nm(rule)) - 1e-3
+            {
+                return false;
+            }
             // Synthetic mask-guard FixedPlanes live only on non-Plane outer layers; ignore phantom hits against them.
             if !mask_active || !v.blocker.starts_with("plane (") {
                 return true;

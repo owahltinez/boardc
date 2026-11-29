@@ -155,6 +155,8 @@ fn is_repairable_kind(kind: ViolationKind) -> bool {
             | ViolationKind::MinTraceWidth
             | ViolationKind::MaxLength
             | ViolationKind::MaxVias
+            | ViolationKind::DiffPairGap
+            | ViolationKind::DiffPairSkew
     )
 }
 
@@ -174,7 +176,7 @@ fn is_unlocked_routed_item(board: &BoardIr, item: &str) -> bool {
     false
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct RepairScore {
     unconnected_pairs: usize,
     geom_viols: usize,
@@ -183,8 +185,10 @@ struct RepairScore {
     zone_chokes: usize,
     max_length_viols: usize,
     max_vias_viols: usize,
+    diff_pair_skew_viols: usize,
     total_excess_nm: Nm,
     total_excess_vias: Nm,
+    diff_pair_skew_excess_nm: Nm,
 }
 
 impl RepairScore {
@@ -206,16 +210,19 @@ impl RepairScore {
         if geom_self != geom_cur {
             return geom_self < geom_cur;
         }
-        let cnt_self = self.max_length_viols + self.max_vias_viols;
-        let cnt_cur = cur.max_length_viols + cur.max_vias_viols;
+        let cnt_self = self.max_length_viols + self.max_vias_viols + self.diff_pair_skew_viols;
+        let cnt_cur = cur.max_length_viols + cur.max_vias_viols + cur.diff_pair_skew_viols;
         if cnt_self != cnt_cur {
             return cnt_self < cnt_cur;
         }
         self.max_length_viols == cur.max_length_viols
+            && self.diff_pair_skew_viols == cur.diff_pair_skew_viols
             && self.total_excess_nm <= cur.total_excess_nm
             && self.total_excess_vias <= cur.total_excess_vias
+            && self.diff_pair_skew_excess_nm <= cur.diff_pair_skew_excess_nm
             && (self.total_excess_nm < cur.total_excess_nm
-                || self.total_excess_vias < cur.total_excess_vias)
+                || self.total_excess_vias < cur.total_excess_vias
+                || self.diff_pair_skew_excess_nm < cur.diff_pair_skew_excess_nm)
     }
 }
 
@@ -245,13 +252,33 @@ fn eval_repair_violations(
     let mut constraint_excess: HashMap<String, (Nm, Nm)> = HashMap::new();
     let mut max_length_viols = 0usize;
     let mut max_vias_viols = 0usize;
+    let mut diff_pair_skew_viols = 0usize;
     let mut total_excess_nm: Nm = 0;
     let mut total_excess_vias: Nm = 0;
+    let mut diff_pair_skew_excess_nm: Nm = 0;
     for v in violations {
         if v.severity != Severity::Error || !is_repairable_kind(v.kind) {
             continue;
         }
         let net_ignored = v.net_a.is_empty() || board.is_net_ignored(&v.net_a, ignored);
+        if v.kind == ViolationKind::DiffPairSkew {
+            if !net_ignored && (v.net_b.is_empty() || !board.is_net_ignored(&v.net_b, ignored)) {
+                diff_pair_skew_viols += 1;
+                diff_pair_skew_excess_nm =
+                    diff_pair_skew_excess_nm.saturating_add((v.measured_nm - v.required_nm).max(0));
+            }
+            continue;
+        }
+        if v.kind == ViolationKind::DiffPairGap {
+            if !net_ignored
+                && (v.net_b.is_empty() || !board.is_net_ignored(&v.net_b, ignored))
+                && (net_can_reroute(board, &v.net_a)
+                    || (!v.net_b.is_empty() && net_can_reroute(board, &v.net_b)))
+            {
+                repairable.push(v);
+            }
+            continue;
+        }
         if v.kind == ViolationKind::MaxLength {
             if !net_ignored && net_can_reroute(board, &v.net_a) {
                 let excess = (v.measured_nm - v.required_nm).max(0);
@@ -311,8 +338,10 @@ fn eval_repair_violations(
         zone_chokes,
         max_length_viols,
         max_vias_viols,
+        diff_pair_skew_viols,
         total_excess_nm,
         total_excess_vias,
+        diff_pair_skew_excess_nm,
     };
     RepairEval {
         repairable,
@@ -654,7 +683,19 @@ impl<'a> RepairState<'a> {
         neighbors: &HashSet<String>,
         pad_mm: f64,
     ) -> Result<bool, String> {
-        if neighbors.is_empty() {
+        let partner = board.diff_pair_for_net(primary_net).map(|r| {
+            if r.pos_net == primary_net {
+                r.neg_net.as_str()
+            } else {
+                r.pos_net.as_str()
+            }
+        });
+        let stage2_neighbors: HashSet<String> = neighbors
+            .iter()
+            .filter(|n| partner != Some(n.as_str()))
+            .cloned()
+            .collect();
+        if stage2_neighbors.is_empty() {
             return Ok(false);
         }
         let Some(pass_deadline) = self.configure_pass_budget() else {
@@ -666,10 +707,10 @@ impl<'a> RepairState<'a> {
 
         board
             .tracks
-            .retain(|t| t.locked || !neighbors.contains(&t.net));
+            .retain(|t| t.locked || !stage2_neighbors.contains(&t.net));
         board
             .vias
-            .retain(|v| v.locked || !neighbors.contains(&v.net));
+            .retain(|v| v.locked || !stage2_neighbors.contains(&v.net));
 
         self.pass_cfg.reroute_nets = Some(HashSet::from([primary_net.to_string()]));
         self.pass_cfg.reroute_pad_mm = Some(pad_mm);
@@ -685,7 +726,9 @@ impl<'a> RepairState<'a> {
         let vias_after = board.vias.iter().filter(|v| v.net == primary_net).count();
         let bad_unconnected = net_unconnected.contains(primary_net)
             || (self.cur_eval.score.unconnected_pairs == 0
-                && net_unconnected.iter().any(|n| !neighbors.contains(n)));
+                && net_unconnected
+                    .iter()
+                    .any(|n| !stage2_neighbors.contains(n)));
         if bad_unconnected
             || net_summary.stopped_early
             || net_timed_out
@@ -702,7 +745,7 @@ impl<'a> RepairState<'a> {
             return Ok(false);
         }
 
-        self.pass_cfg.reroute_nets = Some(neighbors.clone());
+        self.pass_cfg.reroute_nets = Some(stage2_neighbors.clone());
         self.pass_cfg.reroute_pad_mm = Some(pad_mm);
         let nbr_summary = match self.route_with_keepouts(board, &[], pass_deadline) {
             Ok((s, _, _)) => s,
@@ -712,7 +755,8 @@ impl<'a> RepairState<'a> {
             }
         };
 
-        let targets = std::iter::once(primary_net.to_string()).chain(neighbors.iter().cloned());
+        let targets =
+            std::iter::once(primary_net.to_string()).chain(stage2_neighbors.iter().cloned());
         self.finish_candidate(board, snap, nbr_summary, targets, Vec::new())
     }
 }
@@ -1020,13 +1064,7 @@ pub(crate) fn route_with_repair_and_zones(
     let scope_nets: Option<HashSet<String>> = cfg.reroute_nets.as_ref().map(|scope| {
         eligible_nets
             .iter()
-            .filter(|net| {
-                let class_name = board
-                    .nets
-                    .get(net.as_str())
-                    .map_or("Default", |d| d.class.as_str());
-                scope.contains(net.as_str()) || scope.contains(class_name)
-            })
+            .filter(|net| board.net_in_filter(net.as_str(), scope))
             .cloned()
             .collect()
     });
@@ -1173,6 +1211,7 @@ pub(crate) fn route_with_repair_and_zones(
     }
     let repaired_nets = state.repaired_nets;
     let can_tune = cfg.tune_match_groups && hard_deadline.is_none_or(|dl| Instant::now() < dl);
+    let has_tune_rules = board.constraints.has_tune_rules();
     let tuned_tracks = if can_tune {
         let only_nets = cfg.reroute_nets.clone().map(|mut s| {
             s.extend(repaired_nets.iter().cloned());
@@ -1185,10 +1224,10 @@ pub(crate) fn route_with_repair_and_zones(
         });
         apply_match_group_tuning(board, &mut summary, only_nets, &cfg.ignored_nets)
     } else {
-        if cfg.tune_match_groups && !board.constraints.match_groups.is_empty() {
+        if cfg.tune_match_groups && has_tune_rules {
             state.any_stopped_early = true;
         }
-        if !board.constraints.match_groups.is_empty() || !board.constraints.max_lengths.is_empty() {
+        if has_tune_rules || !board.constraints.max_lengths.is_empty() {
             summary.length_violations = count_length_violations(board);
         }
         false
@@ -1381,26 +1420,14 @@ edge_clearance_nm = 300000
 
         // Never blindly trade a MaxLength violation for a MaxVias violation (or vice versa).
         let trade_len = RepairScore {
-            unconnected_pairs: 0,
-            geom_viols: 0,
-            pour_opens: 0,
-            unconnected_pour_terminals: 0,
-            zone_chokes: 0,
             max_length_viols: 1,
-            max_vias_viols: 0,
             total_excess_nm: mm(2.0),
-            total_excess_vias: 0,
+            ..Default::default()
         };
         let trade_vias = RepairScore {
-            unconnected_pairs: 0,
-            geom_viols: 0,
-            pour_opens: 0,
-            unconnected_pour_terminals: 0,
-            zone_chokes: 0,
-            max_length_viols: 0,
             max_vias_viols: 1,
-            total_excess_nm: 0,
             total_excess_vias: 1,
+            ..Default::default()
         };
         assert!(!trade_vias.is_better_than(&trade_len));
         assert!(!trade_len.is_better_than(&trade_vias));
@@ -1440,15 +1467,8 @@ edge_clearance_nm = 300000
     #[test]
     fn repair_score_rejects_pour_open_and_island_destruction_trades() {
         let narrow_neck = RepairScore {
-            unconnected_pairs: 0,
-            geom_viols: 0,
-            pour_opens: 0,
-            unconnected_pour_terminals: 0,
             zone_chokes: 1,
-            max_length_viols: 0,
-            max_vias_viols: 0,
-            total_excess_nm: 0,
-            total_excess_vias: 0,
+            ..Default::default()
         };
         let severed_pour = RepairScore {
             pour_opens: 1,
@@ -1459,15 +1479,9 @@ edge_clearance_nm = 300000
         assert!(narrow_neck.is_better_than(&severed_pour));
 
         let split_pour = RepairScore {
-            unconnected_pairs: 0,
-            geom_viols: 0,
             pour_opens: 1,
-            unconnected_pour_terminals: 0,
             zone_chokes: 1,
-            max_length_viols: 0,
-            max_vias_viols: 0,
-            total_excess_nm: 0,
-            total_excess_vias: 0,
+            ..Default::default()
         };
         let destroyed_island = RepairScore {
             unconnected_pour_terminals: 1,

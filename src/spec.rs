@@ -23,8 +23,8 @@ pub use crate::spec_validate::validate_board_ir_pins;
 use crate::spec_validate::{
     backfill_net_names, check_subcircuit_pin_net_conflicts, finalize_footprint_pins,
     lower_nets_pin_aliases, lower_pin_types, lower_placement_pin_nets, validate_courtyard,
-    validate_graphics, validate_models, validate_optional_rule_clearances, validate_pads,
-    validate_pin_types_for_footprint,
+    validate_diff_pairs, validate_graphics, validate_models, validate_net_classes,
+    validate_optional_rule_clearances, validate_pads, validate_pin_types_for_footprint,
 };
 
 fn default_one() -> usize {
@@ -432,6 +432,8 @@ impl BoardIr {
         };
 
         let expanded = expand_subcircuits(spec)?;
+        validate_net_classes(&spec.net_classes)?;
+        validate_diff_pairs(&expanded.constraints.diff_pairs)?;
         let resolved_libs = resolve_footprint_libs(&spec.footprint_libs, base_dir)?;
         let netlist = match spec.netlist.as_deref() {
             Some(raw_net) => Some(load_kicad_net(&resolve_spec_path(

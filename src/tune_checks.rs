@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::drc_layout::keepout_matches_layer;
-use crate::drc_mask::{collect_mask_openings, shape_violates_mask};
+use crate::drc_mask::MaskIndex;
 use crate::drc_scene::{
     DrillItem, KeepoutItem, PadItem, PourItem, ViaItem, collect_drills, collect_keepouts,
     collect_pads, collect_pours, collect_vias, compute_max_clearance,
@@ -10,7 +10,7 @@ use crate::geom::{
     EPS_NM, GridQueryScratch, SpatialGrid, pad_query_bbox, point_in_polygon, point_to_segment_dist,
     segment_to_segment_dist,
 };
-use crate::ir::{BBoxNm, BoardIr, Nm, PadKind, Pt, Side, Track, same_named_net};
+use crate::ir::{BBoxNm, BoardIr, Nm, PadKind, Pt, Track, same_named_net};
 use crate::poly_index::{IndexedRing, indexed_shape_edge_clearance};
 use crate::shapes::ResolvedShape;
 use crate::tune_geom::{
@@ -26,33 +26,7 @@ pub(crate) struct SpanContext<'a> {
     pub(crate) span_a: Pt,
     pub(crate) span_b: Pt,
     pub(crate) step: f64,
-}
-
-struct MaskLayerIndex {
-    items: Vec<(String, ResolvedShape, BBoxNm)>,
-    grid: SpatialGrid,
-}
-
-fn build_mask_layer_index(
-    board: &BoardIr,
-    cu_layers: &[String],
-    pads: &[PadItem],
-    vias: &[ViaItem],
-    side: Side,
-) -> Option<MaskLayerIndex> {
-    if !cu_layers.iter().any(|l| l == side.cu_layer()) {
-        return None;
-    }
-    let items: Vec<(String, ResolvedShape, BBoxNm)> =
-        collect_mask_openings(board, cu_layers, pads, vias, side, false)
-            .into_iter()
-            .map(|op| (op.net.to_string(), op.shape, op.bbox))
-            .collect();
-    if items.is_empty() {
-        return None;
-    }
-    let grid = SpatialGrid::new(items.iter().map(|(_, _, bb)| *bb), 2_000_000);
-    Some(MaskLayerIndex { items, grid })
+    pub(crate) max_uncoupled_budget: Option<f64>,
 }
 
 pub(crate) struct TuneScene<'a> {
@@ -73,8 +47,8 @@ pub(crate) struct TuneScene<'a> {
     track_grid: SpatialGrid,
     extra_tracks: Vec<usize>,
     mask_to_copper: Option<Nm>,
-    top_masks: Option<MaskLayerIndex>,
-    bot_masks: Option<MaskLayerIndex>,
+    top_masks: Option<MaskIndex>,
+    bot_masks: Option<MaskIndex>,
     max_clr: Nm,
     scratch: GridQueryScratch,
     candidates: Vec<usize>,
@@ -113,15 +87,8 @@ impl<'a> TuneScene<'a> {
         let pours = collect_pours(board);
         let keepouts = collect_keepouts(board);
         let max_clr = compute_max_clearance(board, &pours);
-        let mask_to_copper = board.rules.mask_to_copper_nm.filter(|&v| v >= 0);
-        let (top_masks, bot_masks) = if mask_to_copper.is_some() {
-            (
-                build_mask_layer_index(board, &cu_layers, &pads, &vias, Side::Top),
-                build_mask_layer_index(board, &cu_layers, &pads, &vias, Side::Bottom),
-            )
-        } else {
-            (None, None)
-        };
+        let (mask_to_copper, top_masks, bot_masks) =
+            MaskIndex::build_pair(board, &cu_layers, &pads, Some(&vias));
 
         let mut tracks_by_net: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, t) in board.tracks.iter().enumerate() {
@@ -408,6 +375,8 @@ impl<'a> TuneScene<'a> {
             }
             let req = if same {
                 same_net_clr
+            } else if let Some(rule) = self.board.diff_pair_for_nets(net, &o.net) {
+                self.board.diff_pair_gap_nm(rule)
             } else {
                 self.board.pair_clearance(net, &o.net, None)
             };
@@ -517,20 +486,17 @@ impl<'a> TuneScene<'a> {
                 "B.Cu" => self.bot_masks.as_ref(),
                 _ => None,
             };
-            if let Some(masks) = masks {
-                let mq = seg_bbox.expand(m2c);
-                masks
-                    .grid
-                    .query_with(mq, &mut self.scratch, &mut self.candidates);
-                for &mi in &self.candidates {
-                    let (m_net, m_shape, m_bbox) = &masks.items[mi];
-                    if !same_named_net(net, m_net)
-                        && m_bbox.intersects(mq)
-                        && shape_violates_mask(m_shape, &shape, m2c).is_some()
-                    {
-                        return false;
-                    }
-                }
+            if let Some(masks) = masks
+                && masks.collides(
+                    &shape,
+                    seg_bbox,
+                    m2c,
+                    |m_net| same_named_net(net, m_net),
+                    &mut self.scratch,
+                    &mut self.candidates,
+                )
+            {
+                return false;
             }
         }
         true

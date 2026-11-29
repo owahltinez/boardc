@@ -70,7 +70,11 @@ pub(crate) fn check_track_rules_and_clearances(
                 if same_named_net(ti.net, tj.net) || !tj.bbox.intersects(ti_exp) {
                     continue;
                 }
-                let req = ti.clr.pair(tj.clr, base_clr, None);
+                let req = if let Some(rule) = board.diff_pair_for_nets(ti.net, tj.net) {
+                    board.diff_pair_gap_nm(rule)
+                } else {
+                    ti.clr.pair(tj.clr, base_clr, None)
+                };
                 let dist = ti.shape.dist_to_shape(&tj.shape);
                 if dist < req as f64 - EPS_NM {
                     push_clearance_violation(
