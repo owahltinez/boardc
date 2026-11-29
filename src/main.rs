@@ -75,7 +75,7 @@ struct RouteArgs {
     timeout: Option<u64>,
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     via_at_smd: Option<bool>,
-    /// Skip automatic trombone length-matching for constraints.match_groups.
+    /// Skip automatic trombone length-matching for constraints.match_groups and constraints.diff_pairs.
     #[arg(long)]
     no_tune: bool,
 }
@@ -166,7 +166,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Insert DRC-clean trombone meanders for constraints.match_groups.
+    /// Insert DRC-clean trombone meanders for constraints.match_groups and constraints.diff_pairs.
     Tune {
         input: PathBuf,
         #[arg(short, long)]
