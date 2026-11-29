@@ -9,7 +9,8 @@ use viahop::dsn::KeepoutKind as ViahopKeepoutKind;
 use viahop::geometry::{BBox, Point, Shape};
 
 use crate::geom::{
-    ensure_ccw, local_to_board, pad_copper_layers, pad_to_world_shape, remap_layer_for_side,
+    ensure_ccw, local_to_board, pad_copper_layers, pad_drill_world_shape, pad_to_world_shape,
+    remap_layer_for_side,
 };
 use crate::ir::{BoardIr, KeepoutKind, LayerKind, Nm, PadKind, Pt, nm_to_um, um};
 use crate::route_mask::collect_mask_guards;
@@ -101,6 +102,21 @@ pub(crate) fn shape_to_viahop(shape: &ResolvedShape) -> Shape {
         ResolvedShape::Poly { verts, .. } => {
             Shape::polygon(verts.iter().map(|&p| pt_to_viahop(p)).collect())
         }
+    }
+}
+
+fn drill_to_viahop(shape: &ResolvedShape, extra_um: f64) -> Shape {
+    match shape_to_viahop(shape) {
+        Shape::Circle { center, radius } => Shape::Circle {
+            center,
+            radius: radius + extra_um,
+        },
+        Shape::Capsule { a, b, radius } => Shape::Capsule {
+            a,
+            b,
+            radius: radius + extra_um,
+        },
+        other => other,
     }
 }
 
@@ -282,6 +298,33 @@ pub fn to_viahop_board(
         }
     }
 
+    let mut min_routable_clr = board.rules.clearance_nm.max(0);
+    let mut saw_active_net = false;
+    for name in &net_names {
+        if is_net_ignored(name) {
+            continue;
+        }
+        let class_name = board.nets.get(name).map_or("Default", |d| d.class.as_str());
+        let nc = board.net_classes.get(class_name);
+        let clr = nc
+            .map_or(board.rules.clearance_nm, |c| c.clearance_nm)
+            .max(0);
+        let via_clr = match board.rules.via_to_via_nm {
+            Some(ov) if class_name == "Default" => ov.max(0),
+            Some(ov) => ov.max(0).max(clr),
+            None => clr,
+        };
+        let net_min = clr.min(via_clr);
+        min_routable_clr = if saw_active_net {
+            min_routable_clr.min(net_min)
+        } else {
+            saw_active_net = true;
+            net_min
+        };
+    }
+    let hole_extra_um =
+        nm_to_um((board.rules.effective_hole_clearance_nm().max(0) - min_routable_clr).max(0));
+
     let mut pads = Vec::new();
     let mut net_pad_ids = vec![Vec::new(); net_names.len()];
     let mut keepouts = Vec::new();
@@ -345,25 +388,35 @@ pub fn to_viahop_board(
 
             let mut layer_shapes = Vec::new();
             let mut bbox: Option<BBox> = None;
-            if mapped_layers.is_empty() && pad.kind == PadKind::Npth {
-                if let Some(drill) = pad.drill_nm
-                    && drill > 0
-                {
-                    let hole = Shape::Circle {
-                        center,
-                        radius: nm_to_um(drill) * 0.5,
-                    };
+            if pad.kind == PadKind::Npth {
+                if let Some(drill_shape) = pad_drill_world_shape(pad, pl) {
+                    let hole = drill_to_viahop(&drill_shape, hole_extra_um);
                     bbox = Some(hole.bbox());
                     for l in 0..num_layers {
                         layer_shapes.push((l, hole.clone()));
                     }
                 }
             } else {
-                let sb = viahop_shape.bbox();
-                bbox = Some(sb);
-                for l in mapped_layers {
+                let mut bb = viahop_shape.bbox();
+                for &l in &mapped_layers {
                     layer_shapes.push((l, viahop_shape.clone()));
                 }
+                if pad.kind == PadKind::Tht
+                    && let Some(drill_shape) = pad_drill_world_shape(pad, pl)
+                {
+                    let hole = drill_to_viahop(&drill_shape, hole_extra_um);
+                    let mut added_barrel = false;
+                    for l in 0..num_layers {
+                        if !mapped_layers.contains(&l) {
+                            layer_shapes.push((l, hole.clone()));
+                            added_barrel = true;
+                        }
+                    }
+                    if added_barrel {
+                        bb = bb.union(hole.bbox());
+                    }
+                }
+                bbox = Some(bb);
             }
             if layer_shapes.is_empty() {
                 continue;

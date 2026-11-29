@@ -7,7 +7,7 @@ use crate::drc_scene::{
     collect_pads, collect_pours, collect_vias, compute_max_clearance,
 };
 use crate::geom::{
-    EPS_NM, GridQueryScratch, SpatialGrid, point_in_polygon, point_to_segment_dist,
+    EPS_NM, GridQueryScratch, SpatialGrid, pad_query_bbox, point_in_polygon, point_to_segment_dist,
     segment_to_segment_dist,
 };
 use crate::ir::{BBoxNm, BoardIr, Nm, PadKind, Pt, Side, Track, same_named_net};
@@ -80,6 +80,19 @@ pub(crate) struct TuneScene<'a> {
     candidates: Vec<usize>,
 }
 
+fn pad_contact_shape<'a>(pad: &'a PadItem, layer: &str) -> Option<&'a ResolvedShape> {
+    if pad.kind == PadKind::Npth {
+        return None;
+    }
+    if pad.layers.iter().any(|l| l == layer) {
+        Some(&pad.shape)
+    } else if pad.kind == PadKind::Tht {
+        pad.drill_shape.as_ref()
+    } else {
+        None
+    }
+}
+
 fn track_bbox(t: &Track) -> BBoxNm {
     BBoxNm::from_pts(&[t.a, t.b]).expand(t.width / 2)
 }
@@ -119,7 +132,11 @@ impl<'a> TuneScene<'a> {
             board,
             outline_idx,
             cutout_idxs,
-            pad_grid: SpatialGrid::new(pads.iter().map(|p| p.bbox), 2_000_000),
+            pad_grid: SpatialGrid::new(
+                pads.iter()
+                    .map(|p| pad_query_bbox(p.bbox, p.drill_shape.as_ref())),
+                2_000_000,
+            ),
             pads,
             via_grid: SpatialGrid::new(vias.iter().map(|v| v.bbox), 2_000_000),
             vias,
@@ -166,14 +183,15 @@ impl<'a> TuneScene<'a> {
             .query_with(q, &mut self.scratch, &mut self.candidates);
         for &pi in &self.candidates {
             let pad = &self.pads[pi];
-            if pad.kind != PadKind::Npth
-                && pad.bbox.intersects(q)
-                && same_named_net(net, &pad.net)
-                && pad.layers.iter().any(|l| l == layer)
-                && pad.shape.dist_to_point(ep) <= TOUCH_TOL_NM
-            {
-                let half_diag = ((pad.bbox.width() as f64).hypot(pad.bbox.height() as f64)) * 0.5;
-                lead = lead.max(ep.dist(pad.center) + half_diag + pad_margin);
+            if !same_named_net(net, &pad.net) {
+                continue;
+            }
+            if let Some(contact) = pad_contact_shape(pad, layer) {
+                let cb = contact.bbox();
+                if cb.intersects(q) && contact.dist_to_point(ep) <= TOUCH_TOL_NM {
+                    let half_diag = ((cb.width() as f64).hypot(cb.height() as f64)) * 0.5;
+                    lead = lead.max(ep.dist(pad.center) + half_diag + pad_margin);
+                }
             }
         }
         self.via_grid
@@ -264,28 +282,22 @@ impl<'a> TuneScene<'a> {
             .query_with(q, &mut self.scratch, &mut self.candidates);
         for &pi in &self.candidates {
             let p = &self.pads[pi];
-            if p.kind == PadKind::Npth || !same_named_net(net, &p.net) {
+            if !same_named_net(net, &p.net) {
                 continue;
             }
-            if p.layers.iter().any(|l| l == layer) {
-                if p.shape.dist_to_capsule(a, b, r) <= TOUCH_TOL_NM {
-                    let end_tol = r as f64 + TOUCH_TOL_NM;
-                    let (lo, hi) = project_shape_interval(&p.shape, a, ux, uy, r);
-                    push_contact(
-                        &mut intervals,
-                        len,
-                        p.shape.dist_to_point(a) <= end_tol,
-                        p.shape.dist_to_point(b) <= end_tol,
-                        lo,
-                        hi,
-                    );
-                }
-            } else if p.kind == PadKind::Tht
-                && let Some(drill) = p.drill_nm
-                && drill > 0
+            if let Some(contact_shape) = pad_contact_shape(p, layer)
+                && contact_shape.dist_to_capsule(a, b, r) <= TOUCH_TOL_NM
             {
-                let reach = (r + drill / 2) as f64 + TOUCH_TOL_NM;
-                push_circle_contact(&mut intervals, (a, b), (ux, uy, len), p.center, reach);
+                let end_tol = r as f64 + TOUCH_TOL_NM;
+                let (lo, hi) = project_shape_interval(contact_shape, a, ux, uy, r);
+                push_contact(
+                    &mut intervals,
+                    len,
+                    contact_shape.dist_to_point(a) <= end_tol,
+                    contact_shape.dist_to_point(b) <= end_tol,
+                    lo,
+                    hi,
+                );
             }
         }
 
@@ -479,7 +491,7 @@ impl<'a> TuneScene<'a> {
             if !seg_bbox.expand(req).intersects(d.bbox) {
                 continue;
             }
-            if shape.dist_to_circle(d.pos, d.radius) < req as f64 - EPS_NM {
+            if shape.dist_to_shape(&d.shape) < req as f64 - EPS_NM {
                 return false;
             }
         }

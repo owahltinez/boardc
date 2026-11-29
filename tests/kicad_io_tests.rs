@@ -56,7 +56,8 @@ fn parse_kicad_mod_covers_pads_drills_courtyard_and_silkscreen() {
     );
 
     assert_eq!(fp.pads[2].kind, PadKind::Tht);
-    assert_eq!(fp.pads[2].drill_nm, Some(mm(0.7)));
+    assert_eq!(fp.pads[2].drill_nm, None);
+    assert_eq!(fp.pads[2].drill_size_nm, Some([mm(0.7), mm(1.8)]));
     assert_eq!(
         fp.pads[2].shape,
         PadShape::Oval {
@@ -687,6 +688,7 @@ fn export_and_import_kicad_pcb_roundtrips_title_revision_and_graphic_text() {
                 pos: Pt::new(0, 0),
                 rot_deg: 0.0,
                 drill_nm: None,
+                drill_size_nm: None,
                 layers: vec!["F.Cu".into(), "F.Mask".into()],
                 mask_margin_nm: None,
                 paste_margin_nm: None,
@@ -1044,6 +1046,7 @@ fn kicad_roundtrip_preserves_disambiguated_fp_ids_locked_fp_text_keepouts_and_no
         pos: Pt::new(mm(0.2), mm(1.0)),
         rot_deg: 0.0,
         drill_nm: None,
+        drill_size_nm: None,
         layers: vec!["F.Cu".into(), "F.Mask".into()],
         mask_margin_nm: None,
         paste_margin_nm: None,

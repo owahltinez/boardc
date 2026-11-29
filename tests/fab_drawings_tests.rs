@@ -68,6 +68,7 @@ fn make_two_sided_4layer_board() -> BoardIr {
                 pos: Pt::new(0, 0),
                 rot_deg: 0.0,
                 drill_nm: Some(mm(3.0)),
+                drill_size_nm: None,
                 layers: vec!["*.Mask".into()],
                 mask_margin_nm: Some(mm(0.1)),
                 paste_margin_nm: None,
@@ -778,6 +779,7 @@ fn roast_regressions_tools_bounds_asymmetric_mirror_and_edge_cases() {
                 pos: Pt::new(0, 0),
                 rot_deg: 0.0,
                 drill_nm: Some(mm(0.5)), // Bogus drill on SMD pad must be ignored in assembly.
+                drill_size_nm: None,
                 layers: vec!["F.Cu".into()],
                 mask_margin_nm: None,
                 paste_margin_nm: None,
@@ -815,6 +817,7 @@ fn roast_regressions_tools_bounds_asymmetric_mirror_and_edge_cases() {
                 pos: Pt::new(0, 0),
                 rot_deg: 0.0,
                 drill_nm: Some(mm(3.0)),
+                drill_size_nm: None,
                 layers: vec!["*.Mask".into()],
                 mask_margin_nm: None,
                 paste_margin_nm: None,

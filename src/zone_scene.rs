@@ -7,8 +7,9 @@ use clipper2_rust::{
 
 use crate::fab_gerber::pad_world_shape_with_margin;
 use crate::geom::{
-    ensure_ccw, local_to_board, pad_copper_layers, pad_to_world_shape, pad_world_layers,
-    path64_to_pts, polygon_area, polygon_signed_area_2, pts_to_path64, remap_layer_for_side,
+    ensure_ccw, local_to_board, pad_copper_layers, pad_drill_world_shape, pad_to_world_shape,
+    pad_world_layers, path64_to_pts, polygon_area, polygon_signed_area_2, pts_to_path64,
+    remap_layer_for_side,
 };
 use crate::ir::{
     BBoxNm, BoardIr, FilledPour, KeepoutKind, Nm, PadKind, PourPoly, PourSpec, Pt, Side,
@@ -285,8 +286,7 @@ pub(crate) fn collect_layer_scene(
             }
 
             // Drills for THT/NPTH penetrate all copper layers, so clear non-same-net drills everywhere.
-            if let Some(drill) = pad.drill_nm
-                && drill > 0
+            if let Some(drill_shape) = pad_drill_world_shape(pad, pl)
                 && (!is_same_net || pad.kind == PadKind::Npth)
             {
                 let clr = board
@@ -300,10 +300,8 @@ pub(crate) fn collect_layer_scene(
                         },
                     )
                     .max(board.rules.effective_hole_clearance_nm());
-                let rad = drill / 2 + clr;
-                let pad_r = (rad as f64 / (PI / CLEARANCE_CIRCLE_SEGS as f64).cos()).ceil() as Nm;
-                if outline_bbox.is_none_or(|ob| BBoxNm::from_pt(center, pad_r).intersects(ob)) {
-                    let pts = circle_poly_outer(center, rad);
+                if outline_bbox.is_none_or(|ob| inflated_shape_intersects(&drill_shape, clr, ob)) {
+                    let pts = shape_inflated_poly(&drill_shape, clr);
                     if pts.len() >= 3 {
                         let cleared_bbox = BBoxNm::from_pts(&pts);
                         obstacles.push(Obstacle {
@@ -676,6 +674,7 @@ mod tests {
                     pos: Pt::new(0, 0),
                     rot_deg: 0.0,
                     drill_nm: None,
+                    drill_size_nm: None,
                     layers: vec!["F.Cu".into()],
                     mask_margin_nm: None,
                     paste_margin_nm: None,

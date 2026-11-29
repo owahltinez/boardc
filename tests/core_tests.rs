@@ -70,6 +70,7 @@ fn top_and_bottom_placement_transforms_0_90_180_270() {
         pos: local,
         rot_deg: 0.0,
         drill_nm: None,
+        drill_size_nm: None,
         layers: vec!["F.Cu".into(), "F.Mask".into(), "F.Paste".into()],
         mask_margin_nm: None,
         paste_margin_nm: None,

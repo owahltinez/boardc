@@ -4,8 +4,8 @@ use clipper2_rust::{FillRule, Paths64, intersect_64};
 
 pub use crate::shapes::{
     ResolvedShape, capsule_poly, circle_poly, courtyard_world_polygon, oval_poly,
-    pad_to_world_shape, pad_world_polygon, path64_to_pts, paths64_to_polys, polys_to_paths64,
-    pts_to_path64, rect_poly, roundrect_poly, shape_to_path64,
+    pad_drill_world_shape, pad_to_world_shape, pad_world_polygon, path64_to_pts, paths64_to_polys,
+    polys_to_paths64, pts_to_path64, rect_poly, roundrect_poly, shape_to_path64,
 };
 
 use crate::ir::{BBoxNm, Nm, PadDef, PourPoly, Pt, Side};
@@ -299,11 +299,9 @@ pub fn polygon_to_polygon_dist(a: &[Pt], b: &[Pt]) -> f64 {
     min_d
 }
 
-pub(crate) fn pad_query_bbox(shape_bbox: BBoxNm, center: Pt, drill_nm: Option<Nm>) -> BBoxNm {
-    if let Some(d) = drill_nm
-        && d > 0
-    {
-        shape_bbox.union(BBoxNm::from_pt(center, d / 2))
+pub(crate) fn pad_query_bbox(shape_bbox: BBoxNm, drill_shape: Option<&ResolvedShape>) -> BBoxNm {
+    if let Some(ds) = drill_shape {
+        shape_bbox.union(ds.bbox())
     } else {
         shape_bbox
     }

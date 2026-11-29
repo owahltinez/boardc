@@ -40,14 +40,10 @@ impl<'a> CopperContext<'a> {
         let mut barrel_exceeds_pad = false;
         for pad in pads {
             if pad.kind == PadKind::Tht
-                && let Some(drill) = pad.drill_nm
-                && drill > 0
+                && let Some(drill_shape) = &pad.drill_shape
                 && pad.layers.len() < cu_layers.len()
             {
-                let barrel = ResolvedShape::Circle {
-                    center: pad.center,
-                    radius: drill / 2,
-                };
+                let barrel = drill_shape.clone();
                 if barrel.bbox().union(pad.bbox) != pad.bbox {
                     barrel_exceeds_pad = true;
                 }

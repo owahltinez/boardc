@@ -7,7 +7,7 @@ use crate::drc_layout::{keepout_matches_layer, keepout_matches_side};
 use crate::drc_scene::{BoardEdgeIndex, KeepoutItem, collect_pads, compute_max_clearance};
 use crate::geom::{
     EPS_NM, GridQueryScratch, SpatialGrid, courtyard_world_polygon, local_to_board,
-    pad_copper_layers, pad_query_bbox, pad_to_world_shape, point_in_polygon, point_to_segment_dist,
+    pad_copper_layers, pad_drill_world_shape, pad_query_bbox, pad_to_world_shape, point_in_polygon,
     polygon_signed_area_2, polygon_violates_clearance, polys_overlap_area, remap_layer_for_side,
 };
 use crate::ir::{
@@ -23,7 +23,7 @@ struct LocalPadTemplate {
     net: String,
     kind: PadKind,
     layers: Vec<String>,
-    drill_nm: Option<Nm>,
+    drill_shape: Option<ResolvedShape>,
     local_center: Pt,
     local_shape: ResolvedShape,
     local_query_bbox: BBoxNm,
@@ -50,7 +50,7 @@ struct PlacedPad {
     net: String,
     kind: PadKind,
     layers: Vec<String>,
-    drill_nm: Option<Nm>,
+    drill_shape: Option<ResolvedShape>,
     center: Pt,
     shape: ResolvedShape,
     bbox: BBoxNm,
@@ -135,12 +135,13 @@ fn build_placed_entry(
                     let shape = pad_to_world_shape(pad, pl, 16);
                     let bbox = shape.bbox();
                     let center = local_to_board(pad.pos, pl.pos.x, pl.pos.y, pl.rot_deg, pl.side);
-                    let query_bbox = pad_query_bbox(bbox, center, pad.drill_nm);
+                    let drill_shape = pad_drill_world_shape(pad, pl);
+                    let query_bbox = pad_query_bbox(bbox, drill_shape.as_ref());
                     PlacedPad {
                         net: pl.pin_nets.get(&pad.name).cloned().unwrap_or_default(),
                         kind: pad.kind,
                         layers: pad_copper_layers(pad, pl.side, cu_layers),
-                        drill_nm: pad.drill_nm,
+                        drill_shape,
                         center,
                         shape,
                         bbox,
@@ -201,24 +202,20 @@ fn build_rot_templates(
                     let local_center = local_to_board(pad.pos, 0, 0, rot_deg, pl.side);
                     let local_shape = pad_to_world_shape(pad, &tmp, 16);
                     let shape_bb = local_shape.bbox();
-                    let local_query_bbox = pad_query_bbox(shape_bb, local_center, pad.drill_nm);
+                    let drill_shape = pad_drill_world_shape(pad, &tmp);
+                    let local_query_bbox = pad_query_bbox(shape_bb, drill_shape.as_ref());
                     union_bbox(&mut local_pads_bbox, local_query_bbox);
                     if pad.kind != PadKind::Npth && !layers.is_empty() {
                         union_bbox(&mut local_edge_pads_bbox, shape_bb);
                     }
-                    if let Some(d) = pad.drill_nm
-                        && d > 0
-                    {
-                        union_bbox(
-                            &mut local_edge_pads_bbox,
-                            BBoxNm::from_pt(local_center, d / 2),
-                        );
+                    if let Some(ds) = &drill_shape {
+                        union_bbox(&mut local_edge_pads_bbox, ds.bbox());
                     }
                     LocalPadTemplate {
                         net: pl.pin_nets.get(&pad.name).cloned().unwrap_or_default(),
                         kind: pad.kind,
                         layers,
-                        drill_nm: pad.drill_nm,
+                        drill_shape,
                         local_center,
                         local_shape,
                         local_query_bbox,
@@ -686,19 +683,26 @@ impl LegalizeCtx<'_> {
 
         let hole_clr = self.board.rules.effective_hole_clearance_nm();
         let h2h = self.board.rules.hole_to_hole_nm;
-        let world_pads: Vec<(ResolvedShape, BBoxNm, Pt, &LocalPadTemplate)> = tmpl
+        let world_pads: Vec<(
+            ResolvedShape,
+            Option<ResolvedShape>,
+            BBoxNm,
+            Pt,
+            &LocalPadTemplate,
+        )> = tmpl
             .local_pads
             .iter()
             .map(|lp| {
                 let ws = translate_shape(&lp.local_shape, pos);
+                let wd = lp.drill_shape.as_ref().map(|ds| translate_shape(ds, pos));
                 let wb = translate_bbox(lp.local_query_bbox, pos);
                 let wc = Pt::new(lp.local_center.x + pos.x, lp.local_center.y + pos.y);
-                (ws, wb, wc, lp)
+                (ws, wd, wb, wc, lp)
             })
             .collect();
 
         if let Some(edge) = self.edge_idx {
-            for (ws, _, wc, lp) in &world_pads {
+            for (ws, wd, _, _, lp) in &world_pads {
                 if lp.kind != PadKind::Npth && !lp.layers.is_empty() {
                     let (dist, off_board) =
                         indexed_shape_edge_clearance(ws, &edge.outline, &edge.cutouts, edge_clr);
@@ -706,15 +710,9 @@ impl LegalizeCtx<'_> {
                         return false;
                     }
                 }
-                if let Some(d) = lp.drill_nm
-                    && d > 0
-                {
-                    let drill_shape = ResolvedShape::Circle {
-                        center: *wc,
-                        radius: d / 2,
-                    };
+                if let Some(drill_shape) = wd {
                     let (dist, off_board) = indexed_shape_edge_clearance(
-                        &drill_shape,
+                        drill_shape,
                         &edge.outline,
                         &edge.cutouts,
                         edge_clr,
@@ -742,7 +740,7 @@ impl LegalizeCtx<'_> {
                 {
                     continue;
                 }
-                for (ws, wb, wc, lp) in &world_pads {
+                for (ws, _, wb, wc, lp) in &world_pads {
                     if lp.kind == PadKind::Npth || !wb.intersects(ko.bbox) {
                         continue;
                     }
@@ -825,41 +823,37 @@ impl LegalizeCtx<'_> {
         let board = self.board;
         let max_clr = self.max_clr;
         let check_pad_pair = |ws: &ResolvedShape,
+                              wd: Option<&ResolvedShape>,
                               wb: BBoxNm,
-                              wc: Pt,
                               lp: &LocalPadTemplate,
                               op: &PlacedPad|
          -> bool {
             if !wb.expand(max_clr).intersects(op.query_bbox) {
                 return true;
             }
-            if let (Some(d1), Some(d2)) = (lp.drill_nm, op.drill_nm)
-                && d1 > 0
-                && d2 > 0
-                && wc.dist(op.center) - ((d1 + d2) as f64) * 0.5 < h2h as f64 - EPS_NM
+            if let (Some(ds1), Some(ds2)) = (wd, op.drill_shape.as_ref())
+                && ds1.dist_to_shape(ds2) < h2h as f64 - EPS_NM
             {
                 return false;
             }
             if lp.kind == PadKind::Npth {
-                if let Some(d1) = lp.drill_nm
-                    && d1 > 0
+                if let Some(ds1) = wd
                     && op.kind != PadKind::Npth
                     && !op.layers.is_empty()
                 {
                     let req = board.pair_clearance("", &op.net, None).max(hole_clr);
-                    if op.shape.dist_to_circle(wc, d1 / 2) < req as f64 - EPS_NM {
+                    if op.shape.dist_to_shape(ds1) < req as f64 - EPS_NM {
                         return false;
                     }
                 }
                 return true;
             }
             if op.kind == PadKind::Npth {
-                if let Some(d2) = op.drill_nm
-                    && d2 > 0
+                if let Some(ds2) = op.drill_shape.as_ref()
                     && !lp.layers.is_empty()
                 {
                     let req = board.pair_clearance(&lp.net, "", None).max(hole_clr);
-                    if ws.dist_to_circle(op.center, d2 / 2) < req as f64 - EPS_NM {
+                    if ws.dist_to_shape(ds2) < req as f64 - EPS_NM {
                         return false;
                     }
                 }
@@ -868,21 +862,19 @@ impl LegalizeCtx<'_> {
             if same_named_net(&lp.net, &op.net) {
                 return true;
             }
-            if let Some(d1) = lp.drill_nm
-                && d1 > 0
+            if let Some(ds1) = wd
                 && !op.layers.is_empty()
             {
                 let req = board.pair_clearance(&lp.net, &op.net, None).max(hole_clr);
-                if op.shape.dist_to_circle(wc, d1 / 2) < req as f64 - EPS_NM {
+                if op.shape.dist_to_shape(ds1) < req as f64 - EPS_NM {
                     return false;
                 }
             }
-            if let Some(d2) = op.drill_nm
-                && d2 > 0
+            if let Some(ds2) = op.drill_shape.as_ref()
                 && !lp.layers.is_empty()
             {
                 let req = board.pair_clearance(&lp.net, &op.net, None).max(hole_clr);
-                if ws.dist_to_circle(op.center, d2 / 2) < req as f64 - EPS_NM {
+                if ws.dist_to_shape(ds2) < req as f64 - EPS_NM {
                     return false;
                 }
             }
@@ -909,14 +901,14 @@ impl LegalizeCtx<'_> {
                     if !q.intersects(op.query_bbox) {
                         continue;
                     }
-                    for (ws, wb, wc, lp) in &world_pads {
-                        if !check_pad_pair(ws, *wb, *wc, lp, op) {
+                    for (ws, wd, wb, _, lp) in &world_pads {
+                        if !check_pad_pair(ws, wd.as_ref(), *wb, lp, op) {
                             return false;
                         }
                     }
                 }
             } else {
-                for (ws, wb, wc, lp) in &world_pads {
+                for (ws, wd, wb, _, lp) in &world_pads {
                     let q = wb.expand(max_clr);
                     self.index
                         .placed_pad_grid
@@ -924,7 +916,7 @@ impl LegalizeCtx<'_> {
                     for &pp_idx in self.cands.iter() {
                         let (pi, pad_i) = self.index.placed_pads[pp_idx];
                         let op = &self.index.placed[pi].pads[pad_i];
-                        if !check_pad_pair(ws, *wb, *wc, lp, op) {
+                        if !check_pad_pair(ws, wd.as_ref(), *wb, lp, op) {
                             return false;
                         }
                     }
@@ -934,7 +926,7 @@ impl LegalizeCtx<'_> {
 
         // Check candidate pads and drills against pre-existing tracks and vias.
         if !self.board.tracks.is_empty() || !self.board.vias.is_empty() {
-            for (ws, wb, wc, lp) in &world_pads {
+            for (ws, wd, wb, _, lp) in &world_pads {
                 let q = wb.expand(self.max_clr);
                 if !self.board.tracks.is_empty() {
                     self.track_grid.query_with(q, self.scratch, self.cands);
@@ -943,8 +935,7 @@ impl LegalizeCtx<'_> {
                             continue;
                         }
                         let t = &self.board.tracks[ti];
-                        if let Some(d1) = lp.drill_nm
-                            && d1 > 0
+                        if let Some(ds1) = wd
                             && (lp.kind == PadKind::Npth || !same_named_net(&lp.net, &t.net))
                         {
                             let d_net = if lp.kind == PadKind::Npth {
@@ -953,9 +944,7 @@ impl LegalizeCtx<'_> {
                                 &lp.net
                             };
                             let req = self.board.pair_clearance(d_net, &t.net, None).max(hole_clr);
-                            let d = point_to_segment_dist(*wc, t.a, t.b)
-                                - (d1 / 2 + t.width / 2) as f64;
-                            if d < req as f64 - EPS_NM {
+                            if ds1.dist_to_capsule(t.a, t.b, t.width / 2) < req as f64 - EPS_NM {
                                 return false;
                             }
                         }
@@ -978,11 +967,8 @@ impl LegalizeCtx<'_> {
                             continue;
                         }
                         let v = &self.board.vias[vi];
-                        if let Some(d1) = lp.drill_nm
-                            && d1 > 0
-                        {
-                            if wc.dist(v.pos) - ((d1 + v.drill) as f64) * 0.5 < h2h as f64 - EPS_NM
-                            {
+                        if let Some(ds1) = wd {
+                            if ds1.dist_to_circle(v.pos, v.drill / 2) < h2h as f64 - EPS_NM {
                                 return false;
                             }
                             if lp.kind == PadKind::Npth || !same_named_net(&lp.net, &v.net) {
@@ -993,9 +979,7 @@ impl LegalizeCtx<'_> {
                                 };
                                 let req =
                                     self.board.pair_clearance(d_net, &v.net, None).max(hole_clr);
-                                if wc.dist(v.pos) - ((d1 + v.diameter) as f64) * 0.5
-                                    < req as f64 - EPS_NM
-                                {
+                                if ds1.dist_to_circle(v.pos, v.diameter / 2) < req as f64 - EPS_NM {
                                     return false;
                                 }
                             }
@@ -1431,6 +1415,7 @@ courtyard_clearance_nm = 150000
                     pos: Pt::new(0, 0),
                     rot_deg: 0.0,
                     drill_nm: Some(mm(3.2)),
+                    drill_size_nm: None,
                     layers: Vec::new(),
                     mask_margin_nm: None,
                     paste_margin_nm: None,
@@ -1461,6 +1446,7 @@ courtyard_clearance_nm = 150000
                     pos: Pt::new(0, 0),
                     rot_deg: 0.0,
                     drill_nm: None,
+                    drill_size_nm: None,
                     layers: vec!["F.Cu".into()],
                     mask_margin_nm: None,
                     paste_margin_nm: None,
@@ -1488,6 +1474,7 @@ courtyard_clearance_nm = 150000
                     pos: Pt::new(0, 0),
                     rot_deg: 0.0,
                     drill_nm: None,
+                    drill_size_nm: None,
                     layers: vec!["F.Cu".into()],
                     mask_margin_nm: None,
                     paste_margin_nm: None,

@@ -1,6 +1,7 @@
 use crate::drc::{Severity, Violation, ViolationKind};
 use crate::geom::{
-    SpatialGrid, local_to_board, pad_copper_layers, pad_to_world_shape, remap_layer_for_side,
+    SpatialGrid, local_to_board, pad_copper_layers, pad_drill_world_shape, pad_to_world_shape,
+    point_in_polygon, point_to_polygon_dist, remap_layer_for_side,
 };
 use crate::ir::{BBoxNm, BoardIr, KeepoutKind, Nm, PadKind, PadShape, PourPoly, Pt};
 use crate::poly_index::{IndexedPour, IndexedRing};
@@ -88,7 +89,8 @@ pub(crate) struct PadItem {
     pub bbox: BBoxNm,
     pub layers: Vec<String>,
     pub layer_mask: u64,
-    pub drill_nm: Option<Nm>,
+    pub drill_shape: Option<ResolvedShape>,
+    pub annular_ring_nm: Option<Nm>,
     pub min_dim_nm: Nm,
     pub clr: NetClearance,
 }
@@ -124,7 +126,7 @@ pub(crate) struct DrillItem {
     pub label: String,
     pub net: String,
     pub pos: Pt,
-    pub radius: Nm,
+    pub shape: ResolvedShape,
     pub is_npth: bool,
     pub layers: Vec<String>,
     pub layer_mask: u64,
@@ -249,6 +251,44 @@ pub(crate) fn push_clearance_violation(out: &mut Vec<Violation>, hit: ClearanceH
     });
 }
 
+pub(crate) fn pad_annular_ring_nm(
+    pad_shape: &PadShape,
+    world_shape: &ResolvedShape,
+    drill_size_nm: [Nm; 2],
+    drill_shape: &ResolvedShape,
+) -> Nm {
+    let [dw, dh] = drill_size_nm;
+    match pad_shape {
+        PadShape::Circle { diameter } => (*diameter - dw.max(dh)) / 2,
+        PadShape::Rect { width, height }
+        | PadShape::Oval { width, height }
+        | PadShape::RoundRect { width, height, .. } => ((*width - dw) / 2).min((*height - dh) / 2),
+        PadShape::Poly { .. } => {
+            let ResolvedShape::Poly { verts, .. } = world_shape else {
+                return 0;
+            };
+            let wall = match drill_shape {
+                ResolvedShape::Circle { center, radius } => {
+                    if point_in_polygon(*center, verts) {
+                        drill_shape.dist_to_polygon_edge(verts)
+                    } else {
+                        -(*radius as f64) - point_to_polygon_dist(*center, verts)
+                    }
+                }
+                ResolvedShape::Capsule { a, b, radius } => {
+                    if point_in_polygon(*a, verts) && point_in_polygon(*b, verts) {
+                        drill_shape.dist_to_polygon_edge(verts)
+                    } else {
+                        -(*radius as f64)
+                    }
+                }
+                _ => 0.0,
+            };
+            wall.round() as Nm
+        }
+    }
+}
+
 pub(crate) fn collect_pads(board: &BoardIr, cu_layers: &[String]) -> Vec<PadItem> {
     let mut pads = Vec::new();
     for (pl_idx, pl) in board.placements.iter().enumerate() {
@@ -263,6 +303,14 @@ pub(crate) fn collect_pads(board: &BoardIr, cu_layers: &[String]) -> Vec<PadItem
             let layers = pad_copper_layers(pad, pl.side, cu_layers);
             let layer_mask = layer_mask_for_list(&layers, cu_layers);
             let min_dim_nm = pad_min_dim(&pad.shape, &shape);
+            let drill_size_nm = pad.effective_drill_size();
+            let drill_shape = pad_drill_world_shape(pad, pl);
+            let annular_ring_nm = match (pad.kind, drill_size_nm, &drill_shape) {
+                (PadKind::Tht, Some(ds), Some(dshape)) => {
+                    Some(pad_annular_ring_nm(&pad.shape, &shape, ds, dshape))
+                }
+                _ => None,
+            };
             let clr = NetClearance::of(board, &net);
             pads.push(PadItem {
                 label: format!("{}.{}", pl.refdes, pad.name),
@@ -274,7 +322,8 @@ pub(crate) fn collect_pads(board: &BoardIr, cu_layers: &[String]) -> Vec<PadItem
                 bbox,
                 layers,
                 layer_mask,
-                drill_nm: pad.drill_nm,
+                drill_shape,
+                annular_ring_nm,
                 min_dim_nm,
                 clr,
             });
@@ -349,20 +398,17 @@ pub(crate) fn collect_drills(
     let mut drills = Vec::new();
     let full_cu_mask = all_cu_mask(cu_layers);
     for (i, pad) in pads.iter().enumerate() {
-        if let Some(d) = pad.drill_nm
-            && d > 0
-        {
-            let r = d / 2;
+        if let Some(shape) = &pad.drill_shape {
             let is_npth = pad.kind == PadKind::Npth;
             drills.push(DrillItem {
                 label: pad.label.clone(),
                 net: pad.net.clone(),
                 pos: pad.center,
-                radius: r,
+                shape: shape.clone(),
                 is_npth,
                 layers: cu_layers.to_vec(),
                 layer_mask: full_cu_mask,
-                bbox: BBoxNm::from_pt(pad.center, r),
+                bbox: shape.bbox(),
                 pad_idx: Some(i),
                 via_idx: None,
                 clr: if is_npth {
@@ -378,15 +424,19 @@ pub(crate) fn collect_drills(
             let r = via.drill / 2;
             let raw_via = &board.vias[i];
             let layers = raw_via.spanned_layers(cu_layers, &board.layers);
+            let shape = ResolvedShape::Circle {
+                center: via.pos,
+                radius: r,
+            };
             drills.push(DrillItem {
                 label: via.label.clone(),
                 net: via.net.clone(),
                 pos: via.pos,
-                radius: r,
+                bbox: shape.bbox(),
+                shape,
                 is_npth: false,
                 layer_mask: via.layer_mask,
                 layers,
-                bbox: BBoxNm::from_pt(via.pos, r),
                 pad_idx: None,
                 via_idx: Some(i),
                 clr: via.clr,

@@ -3,7 +3,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use clipper2_rust::{Path64, Paths64, Point64};
 
 use crate::geom::{
-    ensure_ccw, local_to_board, point_in_polygon, point_to_polygon_dist,
+    ensure_ccw, local_to_board, pad_query_bbox, point_in_polygon, point_to_polygon_dist,
     point_to_polygon_edge_dist, point_to_segment_dist, point_to_segment_dist_sq,
     polygon_to_polygon_dist, rotate_pt, segment_to_polygon_dist, segment_to_polygon_edge_dist,
     segment_to_segment_dist,
@@ -401,16 +401,17 @@ pub(crate) fn shape_to_world_shape(
             center: local_to_board(pad_pos, pl.pos.x, pl.pos.y, pl.rot_deg, pl.side),
             radius: diameter / 2,
         },
-        PadShape::Oval { width, height } if width == height => ResolvedShape::Circle {
-            center: local_to_board(pad_pos, pl.pos.x, pl.pos.y, pl.rot_deg, pl.side),
-            radius: width / 2,
-        },
         PadShape::Oval { width, height } => {
+            let half = (*width - *height).abs() / 2;
+            if half == 0 {
+                return ResolvedShape::Circle {
+                    center: local_to_board(pad_pos, pl.pos.x, pl.pos.y, pl.rot_deg, pl.side),
+                    radius: (*width).min(*height) / 2,
+                };
+            }
             let (a_loc, b_loc, r) = if width > height {
-                let half = (width - height) / 2;
                 (Pt::new(-half, 0), Pt::new(half, 0), height / 2)
             } else {
-                let half = (height - width) / 2;
                 (Pt::new(0, -half), Pt::new(0, half), width / 2)
             };
             ResolvedShape::Capsule {
@@ -484,6 +485,17 @@ pub fn pad_to_world_shape(pad: &PadDef, pl: &Placement, _arc_segs: usize) -> Res
     shape_to_world_shape(&pad.shape, pad.pos, pad.rot_deg, pl)
 }
 
+/// Resolves a pad's round or slotted drill into its exact world-space `ResolvedShape`.
+pub fn pad_drill_world_shape(pad: &PadDef, pl: &Placement) -> Option<ResolvedShape> {
+    let [width, height] = pad.effective_drill_size()?;
+    Some(shape_to_world_shape(
+        &PadShape::Oval { width, height },
+        pad.pos,
+        pad.rot_deg,
+        pl,
+    ))
+}
+
 /// Resolves a footprint pad directly to a world-space CCW polygon.
 pub fn pad_world_polygon(pad: &PadDef, pl: &Placement, arc_segs: usize) -> Vec<Pt> {
     let segs = if arc_segs == 0 {
@@ -502,7 +514,10 @@ pub fn courtyard_world_polygon(fp: &FootprintDef, pl: &Placement) -> Vec<Pt> {
         let mut pts = Vec::new();
         let identity = Placement::default();
         for pad in &fp.pads {
-            let b = pad_to_world_shape(pad, &identity, 8).bbox();
+            let b = pad_query_bbox(
+                pad_to_world_shape(pad, &identity, 8).bbox(),
+                pad_drill_world_shape(pad, &identity).as_ref(),
+            );
             pts.push(Pt::new(b.min_x, b.min_y));
             pts.push(Pt::new(b.max_x, b.max_y));
         }
@@ -568,6 +583,7 @@ mod tests {
                 pos: Pt::new(150_000, -100_000),
                 rot_deg: 15.0,
                 drill_nm: None,
+                drill_size_nm: None,
                 layers: vec!["F.Cu".into()],
                 mask_margin_nm: None,
                 paste_margin_nm: None,

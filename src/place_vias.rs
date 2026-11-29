@@ -541,19 +541,16 @@ impl<'a> PowerViaSolver<'a> {
                 continue;
             }
             let pad = &self.pads[pi];
-            if let Some(d_pad) = pad.drill_nm
-                && d_pad > 0
-                && pos.dist(pad.center) - ((drill / 2 + d_pad / 2) as f64)
+            if let Some(ds) = &pad.drill_shape
+                && ds.dist_to_circle(pos, drill / 2)
                     < self.board.rules.hole_to_hole_nm as f64 - EPS_NM
             {
                 return false;
             }
             if pad.kind == PadKind::Npth {
-                if let Some(d_pad) = pad.drill_nm
-                    && d_pad > 0
-                {
+                if let Some(ds) = &pad.drill_shape {
                     let req = self.board.pair_clearance(net, "", None).max(hole_clr);
-                    if pos.dist(pad.center) - ((dia / 2 + d_pad / 2) as f64) < req as f64 - EPS_NM {
+                    if ds.dist_to_circle(pos, dia / 2) < req as f64 - EPS_NM {
                         return false;
                     }
                 }
@@ -579,11 +576,9 @@ impl<'a> PowerViaSolver<'a> {
                     return false;
                 }
             }
-            if let Some(d_pad) = pad.drill_nm
-                && d_pad > 0
-            {
+            if let Some(ds) = &pad.drill_shape {
                 let req = self.board.pair_clearance(net, &pad.net, None).max(hole_clr);
-                if pos.dist(pad.center) - ((dia / 2 + d_pad / 2) as f64) < req as f64 - EPS_NM {
+                if ds.dist_to_circle(pos, dia / 2) < req as f64 - EPS_NM {
                     return false;
                 }
             }
@@ -684,11 +679,9 @@ impl<'a> PowerViaSolver<'a> {
             }
             let pad = &self.pads[pi];
             if pad.kind == PadKind::Npth {
-                if let Some(d_pad) = pad.drill_nm
-                    && d_pad > 0
-                {
+                if let Some(ds) = &pad.drill_shape {
                     let req = self.board.pair_clearance(net, "", None).max(hole_clr);
-                    if seg.dist_to_circle(pad.center, d_pad / 2) < req as f64 - EPS_NM {
+                    if seg.dist_to_shape(ds) < req as f64 - EPS_NM {
                         return false;
                     }
                 }
@@ -697,11 +690,9 @@ impl<'a> PowerViaSolver<'a> {
             if same_named_net(net, &pad.net) {
                 continue;
             }
-            if let Some(d_pad) = pad.drill_nm
-                && d_pad > 0
-            {
+            if let Some(ds) = &pad.drill_shape {
                 let req = self.board.pair_clearance(net, &pad.net, None).max(hole_clr);
-                if seg.dist_to_circle(pad.center, d_pad / 2) < req as f64 - EPS_NM {
+                if seg.dist_to_shape(ds) < req as f64 - EPS_NM {
                     return false;
                 }
             }
@@ -1428,7 +1419,7 @@ pub(crate) fn solve_power_vias(
     let pads = collect_pads(board, &cu_layers);
     let pad_bboxes: Vec<BBoxNm> = pads
         .iter()
-        .map(|p| pad_query_bbox(p.bbox, p.center, p.drill_nm))
+        .map(|p| pad_query_bbox(p.bbox, p.drill_shape.as_ref()))
         .collect();
     let pad_grid = SpatialGrid::new(pad_bboxes.iter().copied(), 2_000_000);
     let keepouts = collect_keepouts(board);
@@ -1735,6 +1726,7 @@ via_drill_nm = 200000
                     pos: Pt::new(0, 0),
                     rot_deg: 0.0,
                     drill_nm: None,
+                    drill_size_nm: None,
                     layers: vec!["F.Cu".into()],
                     mask_margin_nm: None,
                     paste_margin_nm: None,
@@ -1832,6 +1824,7 @@ via_drill_nm = 200000
                     pos: Pt::new(0, 0),
                     rot_deg: 0.0,
                     drill_nm: Some(mm(3.2)),
+                    drill_size_nm: None,
                     layers: Vec::new(),
                     mask_margin_nm: None,
                     paste_margin_nm: None,
@@ -1937,7 +1930,7 @@ via_drill_nm = 200000
         let pads = collect_pads(&board, &cu_layers);
         let pad_bboxes: Vec<BBoxNm> = pads
             .iter()
-            .map(|p| pad_query_bbox(p.bbox, p.center, p.drill_nm))
+            .map(|p| pad_query_bbox(p.bbox, p.drill_shape.as_ref()))
             .collect();
         let mut probe = make_probe_board(&board);
         let base_rep = fill_zones(&mut probe);

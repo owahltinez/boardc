@@ -42,6 +42,7 @@ fn single_pad_fp(size_mm: f64, kind: PadKind, layers: Vec<&str>) -> FootprintSpe
             } else {
                 None
             },
+            drill_size_nm: None,
             layers: layers.into_iter().map(String::from).collect(),
             mask_margin_nm: None,
             paste_margin_nm: None,

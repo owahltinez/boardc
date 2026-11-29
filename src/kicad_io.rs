@@ -229,19 +229,34 @@ fn parse_pad(
         other => return Err(format!("unsupported pad shape '{other}'")),
     };
 
-    let drill_nm = node.find_child("drill").and_then(|d| {
-        let nums: Vec<f64> = d
-            .as_list()?
-            .iter()
-            .skip(1)
-            .filter_map(SExp::as_f64)
-            .collect();
-        match nums.as_slice() {
-            [dia] => Some(mm(*dia)),
-            [d1, d2, ..] => Some(mm(d1.min(*d2))),
-            _ => None,
-        }
-    });
+    let (drill_nm, drill_size_nm) = node
+        .find_child("drill")
+        .and_then(|d| {
+            let nums: Vec<f64> = d
+                .as_list()?
+                .iter()
+                .skip(1)
+                .filter_map(SExp::as_f64)
+                .collect();
+            match nums.as_slice() {
+                [dia] => Some((Some(mm(*dia)), None)),
+                [d1, d2, ..] => {
+                    let w = mm(*d1);
+                    let h = mm(*d2);
+                    if w > 0 && h > 0 {
+                        if w != h {
+                            Some((None, Some([w, h])))
+                        } else {
+                            Some((Some(w), None))
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        })
+        .unwrap_or((None, None));
     let layers = parse_layers_list(node, unflip_bottom.then_some(Side::Bottom));
     let net = parse_net_ref(node, net_id_map);
     let mask_margin_nm = node
@@ -260,6 +275,7 @@ fn parse_pad(
             pos,
             rot_deg,
             drill_nm,
+            drill_size_nm,
             layers,
             mask_margin_nm,
             paste_margin_nm,

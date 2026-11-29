@@ -4,8 +4,43 @@ use std::path::Path;
 
 use crate::geom::polygon_signed_area_2;
 use crate::ir::{
-    BoardIr, DesignRules, FootprintDef, Graphic, Model3d, NetDef, PadKind, PinType, Placement, Pt,
+    BoardIr, DesignRules, FootprintDef, Graphic, Model3d, NetDef, PadDef, PadKind, PinType,
+    Placement, Pt,
 };
+
+pub(crate) fn validate_pads(owner: &str, pads: &[PadDef]) -> Result<(), String> {
+    for (i, pad) in pads.iter().enumerate() {
+        if pad.kind == PadKind::Smd && pad.drill_size_nm.is_some() {
+            return Err(format!(
+                "{owner} SMD pad '{}' (#{i}) cannot set drill_size_nm",
+                pad.name
+            ));
+        }
+        if pad.drill_nm.is_some() && pad.drill_size_nm.is_some() {
+            return Err(format!(
+                "{owner} pad '{}' (#{i}) sets both drill_nm and drill_size_nm",
+                pad.name
+            ));
+        }
+        if let Some(d) = pad.drill_nm
+            && d <= 0
+        {
+            return Err(format!(
+                "{owner} pad '{}' (#{i}) drill_nm must be > 0 (got {d})",
+                pad.name
+            ));
+        }
+        if let Some([w, h]) = pad.drill_size_nm
+            && (w <= 0 || h <= 0)
+        {
+            return Err(format!(
+                "{owner} pad '{}' (#{i}) drill_size_nm dimensions must be > 0 (got [{w}, {h}])",
+                pad.name
+            ));
+        }
+    }
+    Ok(())
+}
 
 pub(crate) fn validate_courtyard(owner: &str, pts: &[Pt]) -> Result<(), String> {
     if pts.len() < 3 {
@@ -344,6 +379,8 @@ pub fn validate_board_ir_pins(ir: &BoardIr, path: &Path) -> Result<(), String> {
         .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
     for (name, fp) in &ir.footprints {
         let owner = format!("footprint '{name}'");
+        validate_pads(&owner, &fp.pads)
+            .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
         if !fp.courtyard.is_empty() {
             validate_courtyard(&owner, &fp.courtyard)
                 .map_err(|e| format!("board IR '{}': {e}", path.display()))?;

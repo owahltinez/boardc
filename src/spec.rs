@@ -23,7 +23,7 @@ pub use crate::spec_validate::validate_board_ir_pins;
 use crate::spec_validate::{
     backfill_net_names, check_subcircuit_pin_net_conflicts, finalize_footprint_pins,
     lower_nets_pin_aliases, lower_pin_types, lower_placement_pin_nets, validate_courtyard,
-    validate_graphics, validate_models, validate_optional_rule_clearances,
+    validate_graphics, validate_models, validate_optional_rule_clearances, validate_pads,
     validate_pin_types_for_footprint,
 };
 
@@ -188,6 +188,7 @@ impl FootprintSpec {
                 ..
             } => {
                 let owner = format!("footprint '{name}'");
+                validate_pads(&owner, pads)?;
                 if !courtyard.is_empty() {
                     validate_courtyard(&owner, courtyard)?;
                 }
@@ -415,6 +416,7 @@ impl BoardIr {
         }
 
         for fp in footprints.values() {
+            validate_pads(&format!("footprint '{}'", fp.name), &fp.pads)?;
             validate_graphics(&format!("footprint '{}'", fp.name), &fp.graphics)?;
         }
         validate_graphics("board", &spec.graphics)?;

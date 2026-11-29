@@ -11,7 +11,7 @@ use crate::ir::{
     BBoxNm, BoardIr, DEFAULT_REFDES_STROKE_NM, Graphic, MIN_REFDES_STROKE_NM, PadKind, Pt, Side,
     mm, nm_to_mm, safe_slug,
 };
-use crate::shapes::{ResolvedShape, pad_to_world_shape};
+use crate::shapes::{ResolvedShape, capsule_poly, pad_drill_world_shape, pad_to_world_shape};
 use crate::stroke_text::text_graphic_segments;
 
 pub(crate) const DEFAULT_SVG_MARGIN_MM: f64 = 2.0;
@@ -85,6 +85,35 @@ fn layer_color(layer: &str, idx: usize) -> &'static str {
             2 => "#a855f7",
             _ => "#06b6d4",
         }
+    }
+}
+
+pub(crate) fn render_drill_svg(
+    out: &mut String,
+    shape: &ResolvedShape,
+    fill: &str,
+    stroke: &str,
+    stroke_width: &str,
+    mirror_x: bool,
+) {
+    match *shape {
+        ResolvedShape::Circle { center, radius } => {
+            let (cx, cy) = svg_pt(center, mirror_x);
+            let _ = writeln!(
+                out,
+                r#"  <circle cx="{cx:.4}" cy="{cy:.4}" r="{:.4}" fill="{fill}" stroke="{stroke}" stroke-width="{stroke_width}" />"#,
+                nm_to_mm(radius)
+            );
+        }
+        ResolvedShape::Capsule { a, b, radius } => {
+            let verts = capsule_poly(a, b, radius, 16);
+            let d = poly_path_d(&verts, mirror_x);
+            let _ = writeln!(
+                out,
+                r#"  <path d="{d}" fill="{fill}" stroke="{stroke}" stroke-width="{stroke_width}" />"#
+            );
+        }
+        _ => {}
     }
 }
 
@@ -448,15 +477,14 @@ fn render_board_svg_with_pads(
                 continue;
             };
             for pad in &fp.pads {
-                if let Some(drill) = pad.drill_nm
-                    && drill > 0
-                {
-                    let pos = local_to_board(pad.pos, pl.pos.x, pl.pos.y, pl.rot_deg, pl.side);
-                    let (cx, cy) = svg_pt(pos, mirror_x);
-                    let _ = writeln!(
-                        out,
-                        r##"  <circle cx="{cx:.4}" cy="{cy:.4}" r="{:.4}" fill="#0b0f14" stroke="#cbd5e1" stroke-width="0.03" />"##,
-                        nm_to_mm(drill / 2)
+                if let Some(drill_shape) = pad_drill_world_shape(pad, pl) {
+                    render_drill_svg(
+                        &mut out,
+                        &drill_shape,
+                        "#0b0f14",
+                        "#cbd5e1",
+                        "0.03",
+                        mirror_x,
                     );
                 }
             }

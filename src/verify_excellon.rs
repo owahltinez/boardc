@@ -15,7 +15,11 @@ pub(crate) struct GerberIsland {
     pub(crate) indexed: IndexedPour,
 }
 
-pub(crate) type DrillHits = Vec<(Nm, Pt)>;
+#[derive(Debug, Default, Clone)]
+pub(crate) struct DrillHits {
+    pub(crate) holes: Vec<(Nm, Pt)>,
+    pub(crate) slots: Vec<(Nm, Pt, Pt)>,
+}
 
 fn parse_excellon_coord(token: &str, metric: bool) -> Result<Nm, String> {
     let scale = if metric { 1_000_000.0 } else { 25_400_000.0 };
@@ -23,12 +27,20 @@ fn parse_excellon_coord(token: &str, metric: bool) -> Result<Nm, String> {
         let val: f64 = token
             .parse()
             .map_err(|e| format!("invalid Excellon coord '{token}': {e}"))?;
+        if !val.is_finite() {
+            return Err(format!("non-finite Excellon coord '{token}'"));
+        }
         return Ok((val * scale).round() as Nm);
     }
-    let sign = if token.starts_with('-') { -1 } else { 1 };
-    let digits = token.trim_start_matches(['+', '-']);
-    if digits.is_empty() {
-        return Err("empty Excellon coordinate".into());
+    let (sign, digits) = if let Some(rest) = token.strip_prefix('-') {
+        (-1, rest)
+    } else if let Some(rest) = token.strip_prefix('+') {
+        (1, rest)
+    } else {
+        (1, token)
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid Excellon digits '{token}'"));
     }
     let raw: i64 = digits
         .parse()
@@ -37,17 +49,44 @@ fn parse_excellon_coord(token: &str, metric: bool) -> Result<Nm, String> {
     Ok(sign * (val * scale).round() as Nm)
 }
 
+fn parse_xy(token: &str, metric: bool, def_x: Nm, def_y: Nm) -> Result<(Nm, Nm), String> {
+    let mut s = token.trim();
+    if s.is_empty() {
+        return Err("missing X/Y coordinates".into());
+    }
+    let (mut x, mut y) = (None, None);
+    while !s.is_empty() {
+        let axis = s.as_bytes()[0];
+        if axis != b'X' && axis != b'Y' {
+            return Err(format!("unexpected coordinate token '{token}'"));
+        }
+        s = &s[1..];
+        let next = s.find(['X', 'Y']).unwrap_or(s.len());
+        let val = parse_excellon_coord(&s[..next], metric)?;
+        match axis {
+            b'X' if x.is_none() => x = Some(val),
+            b'Y' if y.is_none() => y = Some(val),
+            _ => return Err(format!("duplicate axis in '{token}'")),
+        }
+        s = &s[next..];
+    }
+    Ok((x.unwrap_or(def_x), y.unwrap_or(def_y)))
+}
+
 pub(crate) fn parse_excellon_file(path: &Path) -> Result<DrillHits, String> {
     let text = fs::read_to_string(path)
         .map_err(|e| format!("failed to read Excellon '{}': {e}", path.display()))?;
     let mut metric = true;
     let mut in_body = false;
+    let mut in_drill_mode = true;
+    let mut cur_x: Nm = 0;
+    let mut cur_y: Nm = 0;
     let mut tools: HashMap<u32, Nm> = HashMap::new();
     let mut cur_tool: Option<u32> = None;
-    let mut hits = Vec::new();
+    let mut hits = DrillHits::default();
 
     for raw_line in text.lines() {
-        let line = raw_line.trim();
+        let mut line = raw_line.trim();
         if line.is_empty() || line.starts_with(';') {
             continue;
         }
@@ -95,10 +134,14 @@ pub(crate) fn parse_excellon_file(path: &Path) -> Result<DrillHits, String> {
             }
             continue;
         }
-        if in_body
-            && line.starts_with('X')
-            && let Some(y_pos) = line.find('Y')
-        {
+        if let Some(rest) = line.strip_prefix("G05") {
+            in_drill_mode = true;
+            line = rest.trim();
+            if line.is_empty() {
+                continue;
+            }
+        }
+        if in_body && (line.starts_with('X') || line.starts_with('Y') || line.contains("G85")) {
             let tid = cur_tool.ok_or_else(|| {
                 format!(
                     "drill hit '{line}' before tool selection in '{}'",
@@ -106,43 +149,67 @@ pub(crate) fn parse_excellon_file(path: &Path) -> Result<DrillHits, String> {
                 )
             })?;
             let dia = tools[&tid];
-            let x = parse_excellon_coord(&line[1..y_pos], metric)?;
-            let y = parse_excellon_coord(&line[y_pos + 1..], metric)?;
-            hits.push((dia, Pt::new(x, y)));
+            if let Some(g85_pos) = line.find("G85") {
+                let prefix = line[..g85_pos].trim();
+                let suffix = line[g85_pos + 3..].trim();
+                let (x1, y1) = if prefix.is_empty() {
+                    (cur_x, cur_y)
+                } else {
+                    parse_xy(prefix, metric, cur_x, cur_y)?
+                };
+                let (x2, y2) = parse_xy(suffix, metric, x1, y1)?;
+                if (x1, y1) == (x2, y2) {
+                    return Err(format!(
+                        "zero-length G85 slot '{line}' in '{}'",
+                        path.display()
+                    ));
+                }
+                cur_x = x2;
+                cur_y = y2;
+                in_drill_mode = false;
+                hits.slots.push((dia, Pt::new(x1, y1), Pt::new(x2, y2)));
+            } else {
+                if !in_drill_mode {
+                    return Err(format!(
+                        "round drill hit '{line}' after G85 without G05 in '{}'",
+                        path.display()
+                    ));
+                }
+                let (x, y) = parse_xy(line, metric, cur_x, cur_y)?;
+                cur_x = x;
+                cur_y = y;
+                hits.holes.push((dia, Pt::new(x, y)));
+            }
         }
     }
     Ok(hits)
 }
 
-pub(crate) fn match_drill_lists(
-    expected: &[(Nm, Pt)],
-    parsed: &[(Nm, Pt)],
+fn match_hits<T>(
+    expected: &[T],
+    parsed: &[T],
     tol_nm: Nm,
+    bbox_fn: impl Fn(&T) -> BBoxNm,
+    dist_fn: impl Fn(&T, &T) -> Option<f64>,
 ) -> (usize, usize) {
     if tol_nm < 0 {
         return (0, expected.len() + parsed.len());
     }
-    let grid = SpatialGrid::new(
-        parsed.iter().map(|&(_, p)| BBoxNm::from_pt(p, 0)),
-        tol_nm.max(500_000),
-    );
+    let grid = SpatialGrid::new(parsed.iter().map(&bbox_fn), tol_nm.max(500_000));
     let mut scratch = GridQueryScratch::default();
     let mut cands = Vec::new();
     let mut used = vec![false; parsed.len()];
     let mut matched = 0usize;
     let mut mismatches = 0usize;
-    for &(ed, ep) in expected {
-        grid.query_with(BBoxNm::from_pt(ep, tol_nm), &mut scratch, &mut cands);
+    for exp in expected {
+        grid.query_with(bbox_fn(exp).expand(tol_nm), &mut scratch, &mut cands);
         let best = cands
             .iter()
             .copied()
             .filter_map(|idx| {
-                let (pd, pp) = parsed[idx];
-                if used[idx] || (pd - ed).abs() > tol_nm {
-                    return None;
-                }
-                let d = ep.dist(pp);
-                (d <= tol_nm as f64).then_some((d, idx))
+                (!used[idx])
+                    .then(|| dist_fn(exp, &parsed[idx]).map(|d| (d, idx)))
+                    .flatten()
             })
             .min_by(|&(da, ia), &(db, ib)| da.total_cmp(&db).then(ia.cmp(&ib)));
         if let Some((_, idx)) = best {
@@ -154,6 +221,46 @@ pub(crate) fn match_drill_lists(
     }
     let extra = used.iter().filter(|u| !**u).count();
     (matched, mismatches + extra)
+}
+
+pub(crate) fn match_drill_lists(
+    expected: &[(Nm, Pt)],
+    parsed: &[(Nm, Pt)],
+    tol_nm: Nm,
+) -> (usize, usize) {
+    match_hits(
+        expected,
+        parsed,
+        tol_nm,
+        |&(_, p)| BBoxNm::from_pt(p, 0),
+        |&(ed, ep), &(pd, pp)| {
+            ((pd - ed).abs() <= tol_nm)
+                .then(|| ep.dist(pp))
+                .filter(|&d| d <= tol_nm as f64)
+        },
+    )
+}
+
+pub(crate) fn match_slot_lists(
+    expected: &[(Nm, Pt, Pt)],
+    parsed: &[(Nm, Pt, Pt)],
+    tol_nm: Nm,
+) -> (usize, usize) {
+    match_hits(
+        expected,
+        parsed,
+        tol_nm,
+        |&(_, a, b)| BBoxNm::from_pts(&[a, b]),
+        |&(ed, ea, eb), &(pd, pa, pb)| {
+            ((pd - ed).abs() <= tol_nm)
+                .then(|| {
+                    ea.dist(pa)
+                        .max(eb.dist(pb))
+                        .min(ea.dist(pb).max(eb.dist(pa)))
+                })
+                .filter(|&d| d <= tol_nm as f64)
+        },
+    )
 }
 
 fn island_near_shape(shape: &ResolvedShape, island: &GerberIsland, tol_nm: f64) -> bool {
@@ -200,10 +307,24 @@ pub(crate) fn check_gerber_connectivity(
 
     let mut uf = UnionFind::new(islands.len());
     for (span_layers, hits) in pth_groups {
-        for &(dia, pos) in hits {
-            let reach = (dia as f64 * 0.5) + 2_000.0;
-            let reach_i = reach.ceil() as Nm;
-            let qbb = BBoxNm::from_pt(pos, reach_i);
+        let barrels = hits
+            .holes
+            .iter()
+            .map(|&(dia, center)| ResolvedShape::Circle {
+                center,
+                radius: dia / 2,
+            })
+            .chain(
+                hits.slots
+                    .iter()
+                    .map(|&(dia, a, b)| ResolvedShape::Capsule {
+                        a,
+                        b,
+                        radius: dia / 2,
+                    }),
+            );
+        for barrel_shape in barrels {
+            let qbb = barrel_shape.bbox().expand(2_000);
             let mut first: Option<usize> = None;
             for layer in span_layers {
                 let Some((idxs, grid)) = by_layer.get(layer.as_str()) else {
@@ -213,8 +334,8 @@ pub(crate) fn check_gerber_connectivity(
                 for &li in &cands {
                     let idx = idxs[li];
                     let isl = &islands[idx];
-                    if isl.indexed.outer.bbox.expand(reach_i).contains_pt(pos)
-                        && island_contains_or_near(pos, isl, reach)
+                    if isl.indexed.outer.bbox.intersects(qbb)
+                        && island_near_shape(&barrel_shape, isl, 2_000.0)
                     {
                         match first {
                             Some(f) => uf.union(f, idx),

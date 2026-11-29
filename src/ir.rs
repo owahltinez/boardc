@@ -383,11 +383,29 @@ pub struct PadDef {
     pub rot_deg: f64,
     #[serde(default)]
     pub drill_nm: Option<Nm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drill_size_nm: Option<[Nm; 2]>,
     pub layers: Vec<String>,
     #[serde(default)]
     pub mask_margin_nm: Option<Nm>,
     #[serde(default)]
     pub paste_margin_nm: Option<Nm>,
+}
+
+impl PadDef {
+    pub fn effective_drill_size(&self) -> Option<[Nm; 2]> {
+        if self.kind == PadKind::Smd {
+            return None;
+        }
+        if let Some([w, h]) = self.drill_size_nm
+            && w > 0
+            && h > 0
+        {
+            Some([w, h])
+        } else {
+            self.drill_nm.filter(|&d| d > 0).map(|d| [d, d])
+        }
+    }
 }
 
 pub const DEFAULT_TEXT_HEIGHT_NM: Nm = 1_000_000;

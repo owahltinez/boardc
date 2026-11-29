@@ -1,12 +1,12 @@
 use std::fmt::Write as _;
 
-use crate::geom::{local_to_board, pad_copper_layers, remap_layer_for_side};
-use crate::ir::{BBoxNm, BoardIr, FootprintDef, Graphic, PadKind, Placement, Pt, Side, nm_to_mm};
-use crate::shapes::pad_to_world_shape;
+use crate::geom::{local_to_board, pad_copper_layers, pad_query_bbox, remap_layer_for_side};
+use crate::ir::{BBoxNm, BoardIr, FootprintDef, Graphic, PadKind, Placement, Pt, Side};
+use crate::shapes::{pad_drill_world_shape, pad_to_world_shape};
 use crate::stroke_text::text_graphic_segments;
 use crate::svg::{
-    begin_svg, board_svg_bounds, poly_path_d, render_graphic_svg, render_shape_svg,
-    sanitize_margin_mm, svg_pt, write_board_outline, xml_escape,
+    begin_svg, board_svg_bounds, poly_path_d, render_drill_svg, render_graphic_svg,
+    render_shape_svg, sanitize_margin_mm, svg_pt, write_board_outline, xml_escape,
 };
 
 const FALLBACK_FP_BBOX: BBoxNm = BBoxNm::new(-500_000, -500_000, 500_000, 500_000);
@@ -81,10 +81,12 @@ fn fp_courtyard_local_bbox(fp: &FootprintDef, pl_side: Side, crtyd_layer: &str) 
 
 fn fp_pads_local_bbox(fp: &FootprintDef) -> Option<BBoxNm> {
     let origin = Placement::default();
-    let mut iter = fp
-        .pads
-        .iter()
-        .map(|p| pad_to_world_shape(p, &origin, 8).bbox());
+    let mut iter = fp.pads.iter().map(|p| {
+        pad_query_bbox(
+            pad_to_world_shape(p, &origin, 8).bbox(),
+            pad_drill_world_shape(p, &origin).as_ref(),
+        )
+    });
     let first = iter.next()?;
     Some(iter.fold(first, BBoxNm::union))
 }
@@ -176,16 +178,14 @@ pub(crate) fn render_assembly_svg(board: &BoardIr, side: Side, margin_mm: f64) -
                 let shape = pad_to_world_shape(pad, pl, 16);
                 render_shape_svg(&mut out, &shape, "#e2e8f0", mirror_x);
             }
-            if pad.kind != PadKind::Smd
-                && let Some(drill) = pad.drill_nm
-                && drill > 0
-            {
-                let pos = local_to_board(pad.pos, pl.pos.x, pl.pos.y, pl.rot_deg, pl.side);
-                let (cx, cy) = svg_pt(pos, mirror_x);
-                let _ = writeln!(
-                    out,
-                    r##"  <circle cx="{cx:.4}" cy="{cy:.4}" r="{:.4}" fill="#ffffff" stroke="#94a3b8" stroke-width="0.04" />"##,
-                    nm_to_mm(drill / 2)
+            if let Some(drill_shape) = pad_drill_world_shape(pad, pl) {
+                render_drill_svg(
+                    &mut out,
+                    &drill_shape,
+                    "#ffffff",
+                    "#94a3b8",
+                    "0.04",
+                    mirror_x,
                 );
             }
         }

@@ -548,6 +548,7 @@ mod tests {
                     pos: Pt::new(0, 0),
                     rot_deg: 0.0,
                     drill_nm: None,
+                    drill_size_nm: None,
                     layers: vec!["F.Cu".into()],
                     mask_margin_nm: None,
                     paste_margin_nm: None,

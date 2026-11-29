@@ -30,6 +30,7 @@ fn smd(name: &str, x_mm: f64, y_mm: f64) -> PadDef {
         pos: Pt::new(mm(x_mm), mm(y_mm)),
         rot_deg: 0.0,
         drill_nm: None,
+        drill_size_nm: None,
         layers: vec!["F.Cu".into(), "F.Mask".into()],
         mask_margin_nm: None,
         paste_margin_nm: None,

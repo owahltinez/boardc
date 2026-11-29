@@ -18,7 +18,8 @@ use crate::poly_index::IndexedPour;
 use crate::shapes::{capsule_poly, circle_poly, oval_poly, rect_poly};
 use crate::verify::{ConnectivityCheck, DrillCheck, GerberFileCheck};
 use crate::verify_excellon::{
-    GerberIsland, check_gerber_connectivity, match_drill_lists, parse_excellon_file,
+    GerberIsland, check_gerber_connectivity, match_drill_lists, match_slot_lists,
+    parse_excellon_file,
 };
 use crate::zone_scene::{boolean_op_to_pour_polys, paths_to_pour_polys};
 
@@ -573,11 +574,17 @@ pub(crate) fn verify_fab_outputs_impl(
 
     for sec in &drill_sections {
         let parsed = parse_excellon_file(&fab_dir.join(&sec.filename))?;
-        let exp_hits = sec.flat_hits();
-        let (matched, mismatches) = match_drill_lists(&exp_hits, &parsed, 2_000);
+        let exp_holes = sec.flat_holes();
+        let exp_slots = sec.flat_slots();
+        let (h_matched, h_mismatches) = match_drill_lists(&exp_holes, &parsed.holes, 2_000);
+        let (s_matched, s_mismatches) = match_slot_lists(&exp_slots, &parsed.slots, 2_000);
+        let exp_total = exp_holes.len() + exp_slots.len();
+        let parsed_total = parsed.holes.len() + parsed.slots.len();
+        let matched = h_matched + s_matched;
+        let mismatches = h_mismatches + s_mismatches;
         if sec.plated {
-            pth_expected += exp_hits.len();
-            pth_parsed += parsed.len();
+            pth_expected += exp_total;
+            pth_parsed += parsed_total;
             pth_matched += matched;
             pth_mismatches += mismatches;
             let span_layers = match &sec.span {
@@ -593,8 +600,8 @@ pub(crate) fn verify_fab_outputs_impl(
             };
             pth_groups.push((span_layers, parsed));
         } else {
-            npth_expected += exp_hits.len();
-            npth_parsed += parsed.len();
+            npth_expected += exp_total;
+            npth_parsed += parsed_total;
             npth_matched += matched;
             npth_mismatches += mismatches;
         }

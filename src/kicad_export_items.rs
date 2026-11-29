@@ -367,10 +367,17 @@ fn write_pad(
         nm_to_mm(w_nm.max(1_000)),
         nm_to_mm(h_nm.max(1_000))
     );
-    if let Some(drill) = pad.drill_nm
-        && drill > 0
-    {
-        let _ = writeln!(out, "\t\t\t(drill {:.6})", nm_to_mm(drill));
+    if let Some([w, h]) = pad.effective_drill_size() {
+        if w != h {
+            let _ = writeln!(
+                out,
+                "\t\t\t(drill oval {:.6} {:.6})",
+                nm_to_mm(w),
+                nm_to_mm(h)
+            );
+        } else {
+            let _ = writeln!(out, "\t\t\t(drill {:.6})", nm_to_mm(w));
+        }
     }
     let mut layers: Vec<String> = if pad.layers.is_empty() {
         match pad.kind {

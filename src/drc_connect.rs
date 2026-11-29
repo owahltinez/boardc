@@ -96,14 +96,10 @@ pub(crate) fn check_connectivity(
         });
         // Plated THT barrels bridge all copper layers even when pad copper is only on F.Cu/B.Cu.
         if pad.kind == PadKind::Tht
-            && let Some(drill) = pad.drill_nm
-            && drill > 0
+            && let Some(drill_shape) = &pad.drill_shape
             && pad.layers.len() < cu_layers.len()
         {
-            let barrel = ResolvedShape::Circle {
-                center: pad.center,
-                radius: drill / 2,
-            };
+            let barrel = drill_shape.clone();
             entry.push(ConnNode {
                 layers: if use_mask {
                     Vec::new()
@@ -318,6 +314,7 @@ mod tests {
                     pos: Pt::new(0, 0),
                     rot_deg: 0.0,
                     drill_nm: None,
+                    drill_size_nm: None,
                     layers: vec!["F.Cu".into()],
                     mask_margin_nm: None,
                     paste_margin_nm: None,
