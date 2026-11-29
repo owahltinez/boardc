@@ -46,6 +46,8 @@ fn build_2layer_top_bottom_board() -> BoardIr {
         FootprintSpec::PinHeader {
             pins: 2,
             pitch_nm: mm(2.54),
+            rows: 1,
+            row_pitch_nm: None,
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
         },

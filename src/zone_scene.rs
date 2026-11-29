@@ -79,13 +79,16 @@ pub(crate) fn match_pour_specs<'a>(
     matched
 }
 
-// Circumscribe circles by 1/cos(pi/n) so chord midpoints never dip inside clearance radius.
+// Circumscribe circles by 1/cos(pi/n) + 2nm so chord midpoints and integer clipping stay >= radius.
+fn circle_outer_radius(radius: Nm) -> Nm {
+    (radius as f64 / (PI / CLEARANCE_CIRCLE_SEGS as f64).cos()).ceil() as Nm + 2
+}
+
 pub(crate) fn circle_poly_outer(center: Pt, radius: Nm) -> Vec<Pt> {
     if radius <= 0 {
         return Vec::new();
     }
-    let pad_r = (radius as f64 / (PI / CLEARANCE_CIRCLE_SEGS as f64).cos()).ceil() as Nm;
-    circle_poly(center, pad_r, CLEARANCE_CIRCLE_SEGS)
+    circle_poly(center, circle_outer_radius(radius), CLEARANCE_CIRCLE_SEGS)
 }
 
 pub(crate) fn inflate_round_outer(paths: &Paths64, delta: Nm) -> Paths64 {
@@ -185,15 +188,34 @@ fn push_keepout_obstacle(obstacles: &mut Vec<Obstacle>, label: String, raw_pts: 
     }
     let mut pts = raw_pts.to_vec();
     ensure_ccw(&mut pts);
-    let cleared_bbox = BBoxNm::from_pts(&pts);
-    obstacles.push(Obstacle {
-        kind: BlockerKind::Keepout,
-        net: String::new(),
-        label,
-        pos: cleared_bbox.center(),
-        cleared_poly: pts_to_path64(&pts),
-        cleared_bbox,
-    });
+    let raw = vec![pts_to_path64(&pts)];
+    // Offset by 2nm so morphological_open intersection rounding on diagonal edges never intrudes on ko.poly.
+    let mut cleared = inflate_paths_64(
+        &raw,
+        2.0,
+        JoinType::Miter,
+        EndType::Polygon,
+        2.0,
+        ARC_TOLERANCE,
+    );
+    if cleared.is_empty() {
+        cleared = raw;
+    }
+    for cleared_poly in cleared {
+        let cleared_pts = path64_to_pts(&cleared_poly);
+        if cleared_pts.len() < 3 {
+            continue;
+        }
+        let cleared_bbox = BBoxNm::from_pts(&cleared_pts);
+        obstacles.push(Obstacle {
+            kind: BlockerKind::Keepout,
+            net: String::new(),
+            label: label.clone(),
+            pos: cleared_bbox.center(),
+            cleared_poly,
+            cleared_bbox,
+        });
+    }
 }
 
 pub(crate) fn collect_layer_scene(
@@ -423,7 +445,7 @@ pub(crate) fn collect_layer_scene(
                     radius = radius.max(mask_dia / 2 + m2c);
                 }
             }
-            let pad_r = (radius as f64 / (PI / CLEARANCE_CIRCLE_SEGS as f64).cos()).ceil() as Nm;
+            let pad_r = circle_outer_radius(radius);
             if outline_bbox.is_some_and(|ob| !BBoxNm::from_pt(via.pos, pad_r).intersects(ob)) {
                 continue;
             }
@@ -698,5 +720,100 @@ mod tests {
         board.rules.clearance_nm = 0;
         let scene = collect_layer_scene(&board, "F.Cu", "GND", Some(0), Some(ob));
         assert_eq!(scene.obstacles.len(), 1);
+    }
+
+    #[test]
+    fn push_keepout_obstacle_keeps_all_contours_after_2nm_inflation() {
+        // C-shape with a 2 nm mouth gap closes under 2 nm inflation into outer + inner hole paths.
+        let c_poly = vec![
+            Pt::new(0, 0),
+            Pt::new(10_000, 0),
+            Pt::new(10_000, 10_000),
+            Pt::new(0, 10_000),
+            Pt::new(0, 5_001),
+            Pt::new(2_000, 5_001),
+            Pt::new(2_000, 8_000),
+            Pt::new(8_000, 8_000),
+            Pt::new(8_000, 2_000),
+            Pt::new(2_000, 2_000),
+            Pt::new(2_000, 4_999),
+            Pt::new(0, 4_999),
+        ];
+        let mut obstacles = Vec::new();
+        push_keepout_obstacle(&mut obstacles, "c_keepout".into(), &c_poly);
+        assert_eq!(obstacles.len(), 2);
+        let subj = vec![pts_to_path64(&[
+            Pt::new(0, 0),
+            Pt::new(10_000, 0),
+            Pt::new(10_000, 10_000),
+            Pt::new(0, 10_000),
+        ])];
+        let clips: Paths64 = obstacles.into_iter().map(|o| o.cleared_poly).collect();
+        let rem = paths_to_pour_polys(&difference_64(&subj, &clips, FillRule::NonZero));
+        assert_eq!(rem.len(), 1, "interior cavity must remain fillable");
+        assert!(crate::geom::point_in_polygon(
+            Pt::new(5_000, 5_000),
+            &rem[0].outer
+        ));
+    }
+
+    #[test]
+    fn collect_layer_scene_drill_and_via_include_2nm_prefilter_margin() {
+        let mut board: BoardIr = serde_json::from_str(
+            r#"{"name":"t","outline":[],"layers":[{"name":"F.Cu","kind":"signal","side":"top"}],"footprints":{},"placements":[]}"#,
+        )
+        .unwrap();
+        board.rules.clearance_nm = 0;
+        board.rules.hole_clearance_nm = Some(0);
+        // 1 mm drill/via radius = 500_000; 32-gon ceil(500_000 / cos(pi/32)) = 502_420, +2 = 502_422.
+        let ob = BBoxNm::new(502_421, -10_000, 1_000_000, 10_000);
+
+        board.footprints.insert(
+            "NPTH".into(),
+            FootprintDef {
+                name: "NPTH".into(),
+                pads: vec![PadDef {
+                    name: String::new(),
+                    kind: PadKind::Npth,
+                    shape: PadShape::Circle {
+                        diameter: 1_000_000,
+                    },
+                    pos: Pt::new(0, 0),
+                    rot_deg: 0.0,
+                    drill_nm: Some(1_000_000),
+                    drill_size_nm: None,
+                    layers: vec!["*.Mask".into()],
+                    mask_margin_nm: None,
+                    paste_margin_nm: None,
+                }],
+                courtyard: Vec::new(),
+                graphics: Vec::new(),
+                keepouts: Vec::new(),
+                models: Vec::new(),
+                pin_types: Default::default(),
+            },
+        );
+        board.placements.push(Placement {
+            refdes: "H1".into(),
+            footprint: "NPTH".into(),
+            pos: Pt::new(0, 0),
+            side: Side::Top,
+            ..Default::default()
+        });
+        let drill_scene = collect_layer_scene(&board, "F.Cu", "GND", Some(0), Some(ob));
+        assert_eq!(drill_scene.obstacles.len(), 1);
+
+        board.placements.clear();
+        board.vias.push(crate::ir::Via {
+            net: "SIG".into(),
+            pos: Pt::new(0, 0),
+            diameter: 1_000_000,
+            drill: 500_000,
+            layers: ("F.Cu".into(), "F.Cu".into()),
+            locked: false,
+            tented: true,
+        });
+        let via_scene = collect_layer_scene(&board, "F.Cu", "GND", Some(0), Some(ob));
+        assert_eq!(via_scene.obstacles.len(), 1);
     }
 }

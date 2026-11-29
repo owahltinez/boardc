@@ -117,12 +117,14 @@ fn pad_world_shape_and_courtyard_transform() {
 
 #[test]
 fn parametric_ipc7351_footprints() {
-    for pkg in ["0201", "0402", "0603", "0805"] {
+    for pkg in [
+        "0201", "0402", "0603", "0805", "1206", "1210", "2010", "2512",
+    ] {
         let fp = chip_2pin(pkg).unwrap();
         assert_eq!(fp.pads.len(), 2);
         assert_eq!(fp.courtyard.len(), 4);
     }
-    assert!(chip_2pin("1206").is_err());
+    assert!(chip_2pin("9999").is_err());
 
     let fp_bga = bga(4, 4, mm(0.8), mm(0.4)).unwrap();
     assert_eq!(fp_bga.pads.len(), 16);
@@ -199,6 +201,8 @@ fn json_and_toml_spec_roundtrip_and_board_ir_io() {
         FootprintSpec::PinHeader {
             pins: 3,
             pitch_nm: mm(2.54),
+            rows: 1,
+            row_pitch_nm: None,
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
         },

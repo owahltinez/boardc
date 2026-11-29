@@ -27,6 +27,22 @@ use crate::spec_validate::{
     validate_pin_types_for_footprint,
 };
 
+fn default_one() -> usize {
+    1
+}
+
+fn is_one(v: &usize) -> bool {
+    *v == 1
+}
+
+fn default_fiducial_pad_nm() -> Nm {
+    1_000_000
+}
+
+fn default_fiducial_mask_nm() -> Nm {
+    2_000_000
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FootprintSpec {
@@ -70,6 +86,40 @@ pub enum FootprintSpec {
         )]
         pin_names: BTreeMap<String, Vec<String>>,
     },
+    Soic {
+        pins: usize,
+        pitch_nm: Nm,
+        body_width_nm: Nm,
+        lead_span_nm: Nm,
+        #[serde(default)]
+        ep_width_nm: Nm,
+        #[serde(default)]
+        ep_height_nm: Nm,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        pin_types: BTreeMap<String, PinType>,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_pin_names",
+            skip_serializing_if = "BTreeMap::is_empty"
+        )]
+        pin_names: BTreeMap<String, Vec<String>>,
+    },
+    Lqfp {
+        pins_per_side: usize,
+        pitch_nm: Nm,
+        body_nm: Nm,
+        lead_span_nm: Nm,
+        #[serde(default)]
+        ep_nm: Nm,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        pin_types: BTreeMap<String, PinType>,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_pin_names",
+            skip_serializing_if = "BTreeMap::is_empty"
+        )]
+        pin_names: BTreeMap<String, Vec<String>>,
+    },
     Sot23 {
         pin_count: usize,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -84,6 +134,10 @@ pub enum FootprintSpec {
     PinHeader {
         pins: usize,
         pitch_nm: Nm,
+        #[serde(default = "default_one", skip_serializing_if = "is_one")]
+        rows: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        row_pitch_nm: Option<Nm>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         pin_types: BTreeMap<String, PinType>,
         #[serde(
@@ -92,6 +146,27 @@ pub enum FootprintSpec {
             skip_serializing_if = "BTreeMap::is_empty"
         )]
         pin_names: BTreeMap<String, Vec<String>>,
+    },
+    MountingHole {
+        drill_nm: Nm,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pad_dia_nm: Option<Nm>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keepout_dia_nm: Option<Nm>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        pin_types: BTreeMap<String, PinType>,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_pin_names",
+            skip_serializing_if = "BTreeMap::is_empty"
+        )]
+        pin_names: BTreeMap<String, Vec<String>>,
+    },
+    Fiducial {
+        #[serde(default = "default_fiducial_pad_nm")]
+        pad_dia_nm: Nm,
+        #[serde(default = "default_fiducial_mask_nm")]
+        mask_dia_nm: Nm,
     },
     Custom {
         pads: Vec<PadDef>,
@@ -129,18 +204,24 @@ pub enum FootprintSpec {
 
 impl FootprintSpec {
     pub fn pin_names(&self) -> &BTreeMap<String, Vec<String>> {
+        static EMPTY_PIN_NAMES: BTreeMap<String, Vec<String>> = BTreeMap::new();
         match self {
             Self::Chip2Pin { pin_names, .. }
             | Self::Bga { pin_names, .. }
             | Self::Qfn { pin_names, .. }
+            | Self::Soic { pin_names, .. }
+            | Self::Lqfp { pin_names, .. }
             | Self::Sot23 { pin_names, .. }
             | Self::PinHeader { pin_names, .. }
+            | Self::MountingHole { pin_names, .. }
             | Self::Custom { pin_names, .. }
             | Self::Lib { pin_names, .. } => pin_names,
+            Self::Fiducial { .. } => &EMPTY_PIN_NAMES,
         }
     }
 
     pub fn resolve(&self, name: &str) -> Result<FootprintDef, String> {
+        static EMPTY_PIN_TYPES: BTreeMap<String, PinType> = BTreeMap::new();
         let (mut fp, pin_types) = match self {
             Self::Chip2Pin {
                 package, pin_types, ..
@@ -167,6 +248,38 @@ impl FootprintSpec {
                 footprints::qfn(*pins_per_side, *pitch_nm, *body_nm, *ep_nm)?,
                 pin_types,
             ),
+            Self::Soic {
+                pins,
+                pitch_nm,
+                body_width_nm,
+                lead_span_nm,
+                ep_width_nm,
+                ep_height_nm,
+                pin_types,
+                ..
+            } => (
+                footprints::soic(
+                    *pins,
+                    *pitch_nm,
+                    *body_width_nm,
+                    *lead_span_nm,
+                    *ep_width_nm,
+                    *ep_height_nm,
+                )?,
+                pin_types,
+            ),
+            Self::Lqfp {
+                pins_per_side,
+                pitch_nm,
+                body_nm,
+                lead_span_nm,
+                ep_nm,
+                pin_types,
+                ..
+            } => (
+                footprints::lqfp(*pins_per_side, *pitch_nm, *body_nm, *lead_span_nm, *ep_nm)?,
+                pin_types,
+            ),
             Self::Sot23 {
                 pin_count,
                 pin_types,
@@ -175,9 +288,31 @@ impl FootprintSpec {
             Self::PinHeader {
                 pins,
                 pitch_nm,
+                rows,
+                row_pitch_nm,
                 pin_types,
                 ..
-            } => (footprints::pin_header(*pins, *pitch_nm)?, pin_types),
+            } => (
+                footprints::pin_header_grid(*rows, *pins, *pitch_nm, *row_pitch_nm)?,
+                pin_types,
+            ),
+            Self::MountingHole {
+                drill_nm,
+                pad_dia_nm,
+                keepout_dia_nm,
+                pin_types,
+                ..
+            } => (
+                footprints::mounting_hole(*drill_nm, *pad_dia_nm, *keepout_dia_nm)?,
+                pin_types,
+            ),
+            Self::Fiducial {
+                pad_dia_nm,
+                mask_dia_nm,
+            } => (
+                footprints::fiducial(*pad_dia_nm, *mask_dia_nm)?,
+                &EMPTY_PIN_TYPES,
+            ),
             Self::Custom {
                 pads,
                 courtyard,

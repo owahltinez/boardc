@@ -54,6 +54,8 @@ fn make_two_sided_4layer_board() -> BoardIr {
         FootprintSpec::PinHeader {
             pins: 2,
             pitch_nm: mm(2.54),
+            rows: 1,
+            row_pitch_nm: None,
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
         },
@@ -762,6 +764,8 @@ fn roast_regressions_tools_bounds_asymmetric_mirror_and_edge_cases() {
         FootprintSpec::PinHeader {
             pins: 2,
             pitch_nm: mm(2.54),
+            rows: 1,
+            row_pitch_nm: None,
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
         },

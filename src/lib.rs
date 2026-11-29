@@ -19,6 +19,7 @@ mod fab_gerber;
 mod fab_job;
 mod fab_silk;
 pub mod footprints;
+mod footprints_extra;
 pub mod geom;
 pub mod ir;
 pub mod kicad_export;

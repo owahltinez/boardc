@@ -1,19 +1,21 @@
 use std::collections::BTreeMap;
 
-use crate::ir::{BBoxNm, FootprintDef, Graphic, MM, Nm, PadDef, PadKind, PadShape, Pt};
+use crate::footprints_extra::{QuadIcPads, quad_ic_pads};
+pub use crate::footprints_extra::{fiducial, lqfp, mounting_hole, soic};
+use crate::ir::{FootprintDef, Graphic, MM, Nm, PadDef, PadKind, PadShape, Pt};
 
 const BGA_ROW_LETTERS: &[u8] = b"ABCDEFGHJKLMNPRTUVWY";
-const MAX_GENERATED_PADS: usize = 65_536;
+pub(crate) const MAX_GENERATED_PADS: usize = 65_536;
 
 fn smd_layers() -> Vec<String> {
     vec!["F.Cu".into(), "F.Mask".into(), "F.Paste".into()]
 }
 
-fn tht_layers() -> Vec<String> {
+pub(crate) fn tht_layers() -> Vec<String> {
     vec!["*.Cu".into(), "*.Mask".into()]
 }
 
-fn smd_pad(name: impl Into<String>, shape: PadShape, pos: Pt) -> PadDef {
+pub(crate) fn smd_pad(name: impl Into<String>, shape: PadShape, pos: Pt) -> PadDef {
     PadDef {
         name: name.into(),
         kind: PadKind::Smd,
@@ -28,13 +30,43 @@ fn smd_pad(name: impl Into<String>, shape: PadShape, pos: Pt) -> PadDef {
     }
 }
 
-fn rect_courtyard(half_w: Nm, half_h: Nm) -> Vec<Pt> {
+pub(crate) fn rect_courtyard(half_w: Nm, half_h: Nm) -> Vec<Pt> {
     vec![
         Pt::new(-half_w, -half_h),
         Pt::new(half_w, -half_h),
         Pt::new(half_w, half_h),
         Pt::new(-half_w, half_h),
     ]
+}
+
+pub(crate) fn fab_rect(half_w: Nm, half_h: Nm) -> Graphic {
+    Graphic::Rect {
+        layer: "F.Fab".into(),
+        min: Pt::new(-half_w, -half_h),
+        max: Pt::new(half_w, half_h),
+        width: 100_000,
+        fill: false,
+    }
+}
+
+pub(crate) fn fab_circle(radius: Nm) -> Graphic {
+    Graphic::Circle {
+        layer: "F.Fab".into(),
+        center: Pt::new(0, 0),
+        radius,
+        width: 100_000,
+        fill: false,
+    }
+}
+
+pub(crate) fn silk_pin1_dot(center: Pt, radius: Nm) -> Graphic {
+    Graphic::Circle {
+        layer: "F.Silk".into(),
+        center,
+        radius,
+        width: 120_000,
+        fill: true,
+    }
 }
 
 fn bga_row_name(row: usize) -> String {
@@ -51,13 +83,25 @@ fn bga_row_name(row: usize) -> String {
     )
 }
 
-/// Parametric IPC-7351B two-terminal chip footprint (`0201`, `0402`, `0603`, `0805`).
+/// Parametric IPC-7351B two-terminal chip footprint (`0201`, `0402`, `0603`, `0805`, `1206`, `1210`, `2010`, `2512`).
 pub fn chip_2pin(package: &str) -> Result<FootprintDef, String> {
     let (pad_w, pad_h, center_x, body_w, body_h, crtyd_margin) = match package {
         "0201" => (300_000, 320_000, 280_000, 600_000, 300_000, 150_000),
         "0402" => (500_000, 560_000, 480_000, 1_000_000, 500_000, 150_000),
         "0603" => (800_000, 900_000, 750_000, 1_600_000, 800_000, 250_000),
         "0805" => (1_000_000, 1_300_000, 950_000, 2_000_000, 1_250_000, 250_000),
+        "1206" => (
+            1_100_000, 1_750_000, 1_450_000, 3_200_000, 1_600_000, 250_000,
+        ),
+        "1210" => (
+            1_100_000, 2_650_000, 1_450_000, 3_200_000, 2_500_000, 250_000,
+        ),
+        "2010" => (
+            1_300_000, 2_650_000, 2_250_000, 5_000_000, 2_500_000, 250_000,
+        ),
+        "2512" => (
+            1_400_000, 3_350_000, 2_850_000, 6_300_000, 3_200_000, 250_000,
+        ),
         other => return Err(format!("unsupported 2-pin chip package '{other}'")),
     };
     let corner_r = (pad_w.min(pad_h) / 8).min(100_000);
@@ -73,28 +117,19 @@ pub fn chip_2pin(package: &str) -> Result<FootprintDef, String> {
     let half_cx = (center_x + pad_w / 2).max(body_w / 2) + crtyd_margin;
     let half_cy = (pad_h / 2).max(body_h / 2) + crtyd_margin;
     let silk_y = pad_h / 2 + 180_000;
-    let silk_x = (body_w / 2).min(center_x - pad_w / 2 + 50_000).max(100_000);
-    let graphics = vec![
-        Graphic::Rect {
-            layer: "F.Fab".into(),
-            min: Pt::new(-body_w / 2, -body_h / 2),
-            max: Pt::new(body_w / 2, body_h / 2),
-            width: 100_000,
-            fill: false,
-        },
-        Graphic::Line {
-            layer: "F.Silk".into(),
-            a: Pt::new(-silk_x, silk_y),
-            b: Pt::new(silk_x, silk_y),
-            width: 120_000,
-        },
-        Graphic::Line {
-            layer: "F.Silk".into(),
-            a: Pt::new(-silk_x, -silk_y),
-            b: Pt::new(silk_x, -silk_y),
-            width: 120_000,
-        },
-    ];
+    let silk_x = center_x - pad_w / 2 - 300_000;
+    let mut graphics = vec![fab_rect(body_w / 2, body_h / 2)];
+    if silk_x >= 50_000 && silk_y + 60_000 <= half_cy {
+        let sx = silk_x.max(100_000);
+        for sy in [silk_y, -silk_y] {
+            graphics.push(Graphic::Line {
+                layer: "F.Silk".into(),
+                a: Pt::new(-sx, sy),
+                b: Pt::new(sx, sy),
+                width: 120_000,
+            });
+        }
+    }
     Ok(FootprintDef {
         name: format!("C_{package}"),
         pads,
@@ -150,20 +185,11 @@ pub fn bga(
     let body_half_h = (rows as i64 * pitch_nm) / 2 + pitch_nm / 2;
     let crtyd_margin = 500_000;
     let graphics = vec![
-        Graphic::Rect {
-            layer: "F.Fab".into(),
-            min: Pt::new(-body_half_w, -body_half_h),
-            max: Pt::new(body_half_w, body_half_h),
-            width: 100_000,
-            fill: false,
-        },
-        Graphic::Circle {
-            layer: "F.Silk".into(),
-            center: Pt::new(-body_half_w - 250_000, body_half_h + 250_000),
-            radius: 125_000,
-            width: 120_000,
-            fill: true,
-        },
+        fab_rect(body_half_w, body_half_h),
+        silk_pin1_dot(
+            Pt::new(-body_half_w - 250_000, body_half_h + 250_000),
+            125_000,
+        ),
     ];
     Ok(FootprintDef {
         name: format!("BGA_{rows}x{cols}_P{:.2}", pitch_nm as f64 / MM as f64),
@@ -186,7 +212,7 @@ pub fn qfn(
     if pins_per_side == 0 {
         return Err("QFN pins_per_side must be >= 1".into());
     }
-    let total_pads = pins_per_side
+    let _total_pads = pins_per_side
         .checked_mul(4)
         .and_then(|n| n.checked_add(usize::from(ep_nm > 0)))
         .filter(|&n| n <= MAX_GENERATED_PADS)
@@ -194,72 +220,47 @@ pub fn qfn(
     if pitch_nm <= 0 || body_nm <= 0 || ep_nm < 0 {
         return Err("QFN dimensions invalid".into());
     }
-    let pad_w = (pitch_nm * 55 / 100)
-        .min((pitch_nm - 120_000).max(1))
-        .max(150_000.min(pitch_nm - 1).max(1));
-    let pad_len = (pitch_nm * 16 / 10).clamp(550_000, 900_000);
+    let pad_w = pitch_nm
+        .checked_mul(55)
+        .map(|v| {
+            (v / 100)
+                .min((pitch_nm - 120_000).max(1))
+                .max(150_000.min(pitch_nm - 1).max(1))
+        })
+        .ok_or_else(|| "QFN pitch_nm overflows i64".to_string())?;
+    let pad_len = pitch_nm
+        .checked_mul(16)
+        .map(|v| (v / 10).clamp(550_000, 900_000))
+        .ok_or_else(|| "QFN pitch_nm overflows i64".to_string())?;
     let corner_r = (pad_w.min(pad_len) / 8).min(80_000);
-    let span = (pins_per_side as i64 - 1) * pitch_nm;
+    let span = (pins_per_side as i64 - 1)
+        .checked_mul(pitch_nm)
+        .ok_or_else(|| "QFN span overflows i64".to_string())?;
     let edge_offset = body_nm / 2;
     if ep_nm > 0 && ep_nm / 2 + 150_000 > edge_offset - pad_len / 2 {
         return Err("QFN exposed pad overlaps perimeter pads".into());
     }
-    let mut pads = Vec::with_capacity(total_pads);
-    let mut pin_num = 1usize;
-    let horiz = PadShape::RoundRect {
-        width: pad_len,
-        height: pad_w,
-        corner_radius: corner_r,
-    };
-    let vert = PadShape::RoundRect {
-        width: pad_w,
-        height: pad_len,
-        corner_radius: corner_r,
-    };
-    // Sides in standard CCW pin-1 order: Left (top->bot), Bottom (L->R), Right (bot->top), Top (R->L).
-    let sides = [
-        (&horiz, Pt::new(-edge_offset, span / 2), (0, -pitch_nm)),
-        (&vert, Pt::new(-span / 2, -edge_offset), (pitch_nm, 0)),
-        (&horiz, Pt::new(edge_offset, -span / 2), (0, pitch_nm)),
-        (&vert, Pt::new(span / 2, edge_offset), (-pitch_nm, 0)),
-    ];
-    for (shape, start, (dx, dy)) in sides {
-        for i in 0..pins_per_side {
-            let step = i as i64;
-            pads.push(smd_pad(
-                pin_num.to_string(),
-                shape.clone(),
-                Pt::new(start.x + step * dx, start.y + step * dy),
-            ));
-            pin_num += 1;
-        }
-    }
-    if ep_nm > 0 {
-        pads.push(smd_pad(
-            "EP",
-            PadShape::Rect {
-                width: ep_nm,
-                height: ep_nm,
-            },
-            Pt::new(0, 0),
-        ));
-    }
-    let outer_half = (edge_offset + pad_len / 2).max(body_nm / 2) + 250_000;
+    let pads = quad_ic_pads(QuadIcPads {
+        pins_per_side,
+        pitch_nm,
+        span,
+        pad_center: edge_offset,
+        pad_w,
+        pad_len,
+        corner_r,
+        ep_nm,
+    });
+    let outer_half = (edge_offset + pad_len / 2)
+        .max(body_nm / 2)
+        .checked_add(250_000)
+        .filter(|h| h.checked_mul(2).is_some())
+        .ok_or_else(|| "QFN courtyard overflows i64".to_string())?;
     let graphics = vec![
-        Graphic::Rect {
-            layer: "F.Fab".into(),
-            min: Pt::new(-body_nm / 2, -body_nm / 2),
-            max: Pt::new(body_nm / 2, body_nm / 2),
-            width: 100_000,
-            fill: false,
-        },
-        Graphic::Circle {
-            layer: "F.Silk".into(),
-            center: Pt::new(-edge_offset - pad_len / 2 - 200_000, span / 2),
-            radius: 120_000,
-            width: 120_000,
-            fill: true,
-        },
+        fab_rect(body_nm / 2, body_nm / 2),
+        silk_pin1_dot(
+            Pt::new(-edge_offset - pad_len / 2 - 200_000, span / 2),
+            120_000,
+        ),
     ];
     Ok(FootprintDef {
         name: format!(
@@ -325,20 +326,8 @@ pub fn sot23(pin_count: usize) -> Result<FootprintDef, String> {
         .map(|(name, x, y)| smd_pad(name, shape.clone(), Pt::new(x, y)))
         .collect();
     let graphics = vec![
-        Graphic::Rect {
-            layer: "F.Fab".into(),
-            min: Pt::new(-1_450_000, -800_000),
-            max: Pt::new(1_450_000, 800_000),
-            width: 100_000,
-            fill: false,
-        },
-        Graphic::Circle {
-            layer: "F.Silk".into(),
-            center: Pt::new(-1_650_000, -1_100_000),
-            radius: 120_000,
-            width: 120_000,
-            fill: true,
-        },
+        fab_rect(1_450_000, 800_000),
+        silk_pin1_dot(Pt::new(-1_650_000, -1_100_000), 120_000),
     ];
     Ok(FootprintDef {
         name: format!("SOT-23-{pin_count}"),
@@ -353,62 +342,123 @@ pub fn sot23(pin_count: usize) -> Result<FootprintDef, String> {
 
 /// Parametric single-row THT pin header; pin 1 sits at origin, pins step along -Y.
 pub fn pin_header(pins: usize, pitch_nm: Nm) -> Result<FootprintDef, String> {
-    if pins == 0 || pins > MAX_GENERATED_PADS {
-        return Err(format!(
-            "pin_header pins must be in 1..={MAX_GENERATED_PADS}"
-        ));
+    pin_header_grid(1, pins, pitch_nm, None)
+}
+
+/// Parametric single-row or multi-row THT pin header; pin 1 sits at origin, rows step +X, pins -Y.
+pub fn pin_header_grid(
+    rows: usize,
+    pins: usize,
+    pitch_nm: Nm,
+    row_pitch_nm: Option<Nm>,
+) -> Result<FootprintDef, String> {
+    if rows == 0 || pins == 0 {
+        return Err("pin_header rows and pins must be >= 1".into());
     }
+    if rows == 1 && row_pitch_nm.is_some() {
+        return Err("pin_header row_pitch_nm is only valid when rows > 1".into());
+    }
+    let total_pads = rows
+        .checked_mul(pins)
+        .filter(|&n| n <= MAX_GENERATED_PADS)
+        .ok_or_else(|| format!("pin_header pad count exceeds limit {MAX_GENERATED_PADS}"))?;
     if pitch_nm <= 0 {
         return Err("pin_header pitch_nm must be > 0".into());
     }
-    let drill_nm = (pitch_nm * 40 / 100).clamp(650_000, 1_100_000);
-    let pad_dia = (drill_nm + 700_000)
-        .min(pitch_nm - 250_000)
-        .max(drill_nm + 300_000);
-    let mut pads = Vec::with_capacity(pins);
-    for i in 0..pins {
-        let shape = if i == 0 {
-            PadShape::RoundRect {
-                width: pad_dia,
-                height: pad_dia,
-                corner_radius: pad_dia / 6,
-            }
-        } else {
-            PadShape::Circle { diameter: pad_dia }
-        };
-        pads.push(PadDef {
-            name: (i + 1).to_string(),
-            kind: PadKind::Tht,
-            shape,
-            pos: Pt::new(0, -((i as i64) * pitch_nm)),
-            rot_deg: 0.0,
-            drill_nm: Some(drill_nm),
-            drill_size_nm: None,
-            layers: tht_layers(),
-            mask_margin_nm: None,
-            paste_margin_nm: None,
-        });
+    let eff_row_pitch = row_pitch_nm.unwrap_or(pitch_nm);
+    if eff_row_pitch <= 0 {
+        return Err("pin_header row_pitch_nm must be > 0".into());
     }
-    let half_x = pitch_nm / 2 + 250_000;
-    let top_y = pitch_nm / 2 + 250_000;
-    let bot_y = -((pins as i64 - 1) * pitch_nm) - pitch_nm / 2 - 250_000;
+    let min_pitch = pitch_nm.min(eff_row_pitch);
+    let drill_nm = min_pitch
+        .checked_mul(40)
+        .map(|v| (v / 100).clamp(350_000, 1_100_000))
+        .ok_or_else(|| "pin_header pitch_nm overflows i64".to_string())?;
+    let pad_dia = (drill_nm + 700_000).min(min_pitch - 250_000);
+    if pad_dia < drill_nm + 200_000 {
+        return Err(format!(
+            "pin_header pitch ({min_pitch} nm) too small for THT pad and annular ring"
+        ));
+    }
+    let span_x = (rows as i64 - 1)
+        .checked_mul(eff_row_pitch)
+        .ok_or_else(|| "pin_header row span overflows i64".to_string())?;
+    let span_y = (pins as i64 - 1)
+        .checked_mul(pitch_nm)
+        .ok_or_else(|| "pin_header pin span overflows i64".to_string())?;
+    let pad_silk_clear = pad_dia / 2 + 280_000;
+    let margin_x = (eff_row_pitch / 2)
+        .checked_add(100_000)
+        .ok_or_else(|| "pin_header pitch overflows i64".to_string())?
+        .max(pad_silk_clear);
+    let margin_y = (pitch_nm / 2)
+        .checked_add(100_000)
+        .ok_or_else(|| "pin_header pitch overflows i64".to_string())?
+        .max(pad_silk_clear);
+    let silk_left = -margin_x;
+    let silk_right = span_x
+        .checked_add(margin_x)
+        .ok_or_else(|| "pin_header silk bounds overflow i64".to_string())?;
+    let silk_top = margin_y;
+    let silk_bot = span_y
+        .checked_add(margin_y)
+        .and_then(i64::checked_neg)
+        .ok_or_else(|| "pin_header silk bounds overflow i64".to_string())?;
+    let cl = silk_left
+        .checked_sub(150_000)
+        .ok_or_else(|| "pin_header courtyard overflows i64".to_string())?;
+    let cr = silk_right
+        .checked_add(150_000)
+        .ok_or_else(|| "pin_header courtyard overflows i64".to_string())?;
+    let cb = silk_bot
+        .checked_sub(150_000)
+        .ok_or_else(|| "pin_header courtyard overflows i64".to_string())?;
+    let ct = silk_top
+        .checked_add(150_000)
+        .ok_or_else(|| "pin_header courtyard overflows i64".to_string())?;
+    let mut pads = Vec::with_capacity(total_pads);
+    for i in 0..pins {
+        for r in 0..rows {
+            let pin_num = i * rows + r + 1;
+            let shape = if pin_num == 1 {
+                PadShape::RoundRect {
+                    width: pad_dia,
+                    height: pad_dia,
+                    corner_radius: pad_dia / 6,
+                }
+            } else {
+                PadShape::Circle { diameter: pad_dia }
+            };
+            pads.push(PadDef {
+                name: pin_num.to_string(),
+                kind: PadKind::Tht,
+                shape,
+                pos: Pt::new((r as i64) * eff_row_pitch, -((i as i64) * pitch_nm)),
+                rot_deg: 0.0,
+                drill_nm: Some(drill_nm),
+                drill_size_nm: None,
+                layers: tht_layers(),
+                mask_margin_nm: None,
+                paste_margin_nm: None,
+            });
+        }
+    }
     let crtyd = vec![
-        Pt::new(-half_x, bot_y),
-        Pt::new(half_x, bot_y),
-        Pt::new(half_x, top_y),
-        Pt::new(-half_x, top_y),
+        Pt::new(cl, cb),
+        Pt::new(cr, cb),
+        Pt::new(cr, ct),
+        Pt::new(cl, ct),
     ];
-    let bbox = BBoxNm::from_pts(&crtyd);
     let graphics = vec![Graphic::Rect {
         layer: "F.Silk".into(),
-        min: Pt::new(bbox.min_x + 150_000, bbox.min_y + 150_000),
-        max: Pt::new(bbox.max_x - 150_000, bbox.max_y - 150_000),
+        min: Pt::new(silk_left, silk_bot),
+        max: Pt::new(silk_right, silk_top),
         width: 120_000,
         fill: false,
     }];
     Ok(FootprintDef {
         name: format!(
-            "PinHeader_1x{pins:02}_P{:.2}mm",
+            "PinHeader_{rows}x{pins:02}_P{:.2}mm",
             pitch_nm as f64 / MM as f64
         ),
         pads,

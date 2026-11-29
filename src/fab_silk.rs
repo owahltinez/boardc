@@ -222,7 +222,7 @@ fn placement_local_bbox(fp: &FootprintDef) -> BBoxNm {
 }
 
 fn pin1_dot_world(fp: &FootprintDef, pl: &Placement) -> Option<Pt> {
-    let pad1 = fp.pads.first()?;
+    let pad1 = fp.pads.first().filter(|p| !p.name.is_empty())?;
     let b = placement_local_bbox(fp);
     let dx = if pad1.pos.x <= (b.min_x + b.max_x) / 2 {
         -250_000
@@ -630,5 +630,97 @@ mod tests {
         let with_distant = render(&[hit_left, hit_right, unhit_inside_bb, distant_outside]);
         assert_eq!(with_hit_only, with_distant);
         assert!(with_hit_only.contains("D01*"));
+    }
+
+    #[test]
+    fn pin1_dot_suppressed_on_unnamed_pads_but_emitted_on_named_pad() {
+        use crate::footprints::{fiducial, mounting_hole};
+        use crate::ir::{PadDef, PadKind, PadShape};
+
+        let named_fp = FootprintDef {
+            name: "NAMED".into(),
+            pads: vec![PadDef {
+                name: "1".into(),
+                kind: PadKind::Smd,
+                shape: PadShape::Circle { diameter: mm(0.8) },
+                pos: Pt::new(0, 0),
+                rot_deg: 0.0,
+                drill_nm: None,
+                drill_size_nm: None,
+                layers: vec!["F.Cu".into(), "F.Mask".into()],
+                mask_margin_nm: None,
+                paste_margin_nm: None,
+            }],
+            courtyard: Vec::new(),
+            graphics: Vec::new(),
+            keepouts: Vec::new(),
+            models: Vec::new(),
+            pin_types: BTreeMap::new(),
+        };
+        let mut footprints = BTreeMap::new();
+        footprints.insert("FID".into(), fiducial(mm(1.0), mm(2.0)).unwrap());
+        footprints.insert(
+            "NPTH".into(),
+            mounting_hole(mm(3.2), None, Some(mm(6.5))).unwrap(),
+        );
+        footprints.insert("NAMED".into(), named_fp);
+        let board = BoardIr {
+            name: "pin1_dot_filter".into(),
+            title: None,
+            revision: None,
+            outline: vec![
+                Pt::new(0, 0),
+                Pt::new(mm(30.0), 0),
+                Pt::new(mm(30.0), mm(20.0)),
+                Pt::new(0, mm(20.0)),
+            ],
+            cutouts: Vec::new(),
+            layers: vec![LayerDef {
+                name: "F.Cu".into(),
+                kind: LayerKind::Signal,
+                side: Some(Side::Top),
+                thickness_nm: None,
+            }],
+            footprints,
+            placements: vec![
+                Placement {
+                    refdes: "FID1".into(),
+                    footprint: "FID".into(),
+                    pos: Pt::new(mm(5.0), mm(10.0)),
+                    ..Default::default()
+                },
+                Placement {
+                    refdes: "H1".into(),
+                    footprint: "NPTH".into(),
+                    pos: Pt::new(mm(15.0), mm(10.0)),
+                    ..Default::default()
+                },
+                Placement {
+                    refdes: "U1".into(),
+                    footprint: "NAMED".into(),
+                    pos: Pt::new(mm(25.0), mm(10.0)),
+                    ..Default::default()
+                },
+            ],
+            keepouts: Vec::new(),
+            pours: Vec::new(),
+            filled_pours: Vec::new(),
+            tracks: Vec::new(),
+            vias: Vec::new(),
+            net_classes: BTreeMap::new(),
+            nets: BTreeMap::new(),
+            rules: Default::default(),
+            constraints: Default::default(),
+            graphics: Vec::new(),
+            stackup: Default::default(),
+            fab: FabConfig::default(),
+        };
+        let mut dots = Vec::new();
+        for_each_silk_element(&board, Side::Top, board.fab, |elem| {
+            if let SilkElement::Pin1Dot { refdes, .. } = elem {
+                dots.push(refdes.to_string());
+            }
+        });
+        assert_eq!(dots, vec!["U1"]);
     }
 }

@@ -112,6 +112,8 @@ fn qspi_board() -> BoardIr {
         FootprintSpec::PinHeader {
             pins: 6,
             pitch_nm: mm(1.5),
+            rows: 1,
+            row_pitch_nm: None,
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
         },
