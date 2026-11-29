@@ -4,8 +4,8 @@ use std::path::Path;
 
 use crate::geom::polygon_signed_area_2;
 use crate::ir::{
-    BoardIr, DesignRules, DiffPairRule, FootprintDef, Graphic, Model3d, NetClass, NetDef, PadDef,
-    PadKind, PinType, Placement, Pt,
+    BoardIr, DesignRules, DiffPairRule, FootprintDef, Graphic, ImpedanceRule, Model3d, NetClass,
+    NetDef, PadDef, PadKind, PinType, Placement, Pt, Stackup,
 };
 
 pub(crate) fn validate_pads(owner: &str, pads: &[PadDef]) -> Result<(), String> {
@@ -436,6 +436,170 @@ pub(crate) fn validate_diff_pairs(rules: &[DiffPairRule]) -> Result<(), String> 
                 return Err(format!("diff_pair '{name}' {field} must be >= 0"));
             }
         }
+        if r.target_zdiff_ohm
+            .is_some_and(|z| !z.is_finite() || z <= 0.0)
+        {
+            return Err(format!(
+                "diff_pair '{name}' target_zdiff_ohm must be finite and > 0"
+            ));
+        }
+        if r.zdiff_tolerance_pct
+            .is_some_and(|t| !(0.0..100.0).contains(&t))
+        {
+            return Err(format!(
+                "diff_pair '{name}' zdiff_tolerance_pct must be finite and in [0, 100)"
+            ));
+        }
+        validate_trimmed_list(&format!("diff_pair '{name}' ref_layers"), &r.ref_layers)?;
+    }
+    Ok(())
+}
+
+fn validate_trimmed_list(owner: &str, items: &[String]) -> Result<(), String> {
+    for s in items {
+        let t = s.trim();
+        if t.is_empty() || t != s {
+            return Err(format!("{owner} contains empty or untrimmed entry '{s}'"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_impedance_rules(rules: &[ImpedanceRule]) -> Result<(), String> {
+    let mut seen_names: HashSet<&str> = HashSet::with_capacity(rules.len());
+    for r in rules {
+        let name = r.name.trim();
+        if name.is_empty() || name != r.name {
+            return Err(format!(
+                "impedance rule name '{}' must be non-empty without leading/trailing whitespace",
+                r.name
+            ));
+        }
+        if !seen_names.insert(name) {
+            return Err(format!("duplicate impedance rule name '{name}'"));
+        }
+        if !r.target_ohm.is_finite() || r.target_ohm <= 0.0 {
+            return Err(format!(
+                "impedance rule '{name}' target_ohm must be finite and > 0"
+            ));
+        }
+        if !(0.0..100.0).contains(&r.tolerance_pct) {
+            return Err(format!(
+                "impedance rule '{name}' tolerance_pct must be finite and in [0, 100)"
+            ));
+        }
+        if let Some(ref nc) = r.net_class {
+            let t = nc.trim();
+            if t.is_empty() || t != nc {
+                return Err(format!(
+                    "impedance rule '{name}' net_class '{nc}' must be non-empty and trimmed"
+                ));
+            }
+        }
+        if r.nets.is_empty() && r.net_class.is_none() {
+            return Err(format!(
+                "impedance rule '{name}' must specify non-empty nets and/or net_class"
+            ));
+        }
+        validate_trimmed_list(&format!("impedance rule '{name}' nets"), &r.nets)?;
+        validate_trimmed_list(&format!("impedance rule '{name}' layers"), &r.layers)?;
+        validate_trimmed_list(
+            &format!("impedance rule '{name}' ref_layers"),
+            &r.ref_layers,
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_impedance_board_refs(
+    copper_layers: &[String],
+    net_classes: &BTreeMap<String, NetClass>,
+    impedance: &[ImpedanceRule],
+    diff_pairs: &[DiffPairRule],
+) -> Result<(), String> {
+    for r in impedance {
+        for l in &r.layers {
+            if !copper_layers.contains(l) {
+                return Err(format!(
+                    "impedance rule '{}' references unknown copper layer '{l}'",
+                    r.name
+                ));
+            }
+        }
+        for rl in &r.ref_layers {
+            if !copper_layers.contains(rl) {
+                return Err(format!(
+                    "impedance rule '{}' ref_layers references unknown copper layer '{rl}'",
+                    r.name
+                ));
+            }
+        }
+        if let Some(ref nc) = r.net_class
+            && nc != "Default"
+            && !net_classes.contains_key(nc)
+        {
+            return Err(format!(
+                "impedance rule '{}' references unknown net_class '{nc}'",
+                r.name
+            ));
+        }
+        if !r.layers.is_empty() && !r.ref_layers.is_empty() {
+            for l in &r.layers {
+                if !r.ref_layers.iter().any(|rl| rl != l) {
+                    return Err(format!(
+                        "impedance rule '{}' layer '{l}' has no valid reference layer in ref_layers distinct from itself",
+                        r.name
+                    ));
+                }
+            }
+        }
+    }
+    for r in diff_pairs {
+        for rl in &r.ref_layers {
+            if !copper_layers.contains(rl) {
+                return Err(format!(
+                    "diff_pair '{}' ref_layers references unknown copper layer '{rl}'",
+                    r.name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_stackup(stackup: &Stackup, layer_count: usize) -> Result<(), String> {
+    if stackup.thickness_nm <= 0 {
+        return Err("stackup.thickness_nm must be > 0".into());
+    }
+    if stackup.dielectric_nm.iter().any(|&d| d <= 0) {
+        return Err("stackup.dielectric_nm entries must be > 0".into());
+    }
+    let expected_dielectrics = layer_count.saturating_sub(1).max(1);
+    if !stackup.dielectric_nm.is_empty() && stackup.dielectric_nm.len() != expected_dielectrics {
+        return Err(format!(
+            "stackup.dielectric_nm length ({}) must equal {expected_dielectrics}",
+            stackup.dielectric_nm.len()
+        ));
+    }
+    for (name, vals, min_val) in [
+        ("dielectric_er", &stackup.dielectric_er, 1.0),
+        (
+            "dielectric_loss_tangent",
+            &stackup.dielectric_loss_tangent,
+            0.0,
+        ),
+    ] {
+        if vals.iter().any(|&v| !v.is_finite() || v < min_val) {
+            return Err(format!(
+                "stackup.{name} entries must be finite and >= {min_val:.1}"
+            ));
+        }
+        if !vals.is_empty() && vals.len() != 1 && vals.len() != expected_dielectrics {
+            return Err(format!(
+                "stackup.{name} length ({}) must be 0, 1, or {expected_dielectrics}",
+                vals.len()
+            ));
+        }
     }
     Ok(())
 }
@@ -446,6 +610,17 @@ pub fn validate_board_ir_pins(ir: &BoardIr, path: &Path) -> Result<(), String> {
     validate_net_classes(&ir.net_classes)
         .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
     validate_diff_pairs(&ir.constraints.diff_pairs)
+        .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
+    validate_impedance_rules(&ir.constraints.impedance)
+        .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
+    validate_impedance_board_refs(
+        &ir.copper_layer_names(),
+        &ir.net_classes,
+        &ir.constraints.impedance,
+        &ir.constraints.diff_pairs,
+    )
+    .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
+    validate_stackup(&ir.stackup, ir.layers.len())
         .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
     validate_net_names(&ir.nets).map_err(|e| format!("board IR '{}': {e}", path.display()))?;
     ir.fab

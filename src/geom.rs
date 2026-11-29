@@ -604,6 +604,28 @@ impl UnionFind {
     }
 }
 
+#[inline]
+pub(crate) fn lerp_pt(a: Pt, b: Pt, t: f64) -> Pt {
+    Pt::new(
+        a.x + ((b.x - a.x) as f64 * t).round() as Nm,
+        a.y + ((b.y - a.y) as f64 * t).round() as Nm,
+    )
+}
+
+pub(crate) fn for_each_segment_sample(a: Pt, b: Pt, step: f64, mut f: impl FnMut(Pt, f64)) -> bool {
+    let seg_len = a.dist(b);
+    if seg_len <= EPS_NM {
+        return false;
+    }
+    let n = ((seg_len / step).ceil() as usize).max(1);
+    let ds = seg_len / n as f64;
+    for k in 0..n {
+        let t = (k as f64 + 0.5) / n as f64;
+        f(lerp_pt(a, b, t), ds);
+    }
+    true
+}
+
 pub(crate) fn closest_pt_on_segment(p: Pt, a: Pt, b: Pt) -> Pt {
     let abx = (b.x - a.x) as f64;
     let aby = (b.y - a.y) as f64;

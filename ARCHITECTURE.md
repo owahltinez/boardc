@@ -21,11 +21,12 @@
   - Check on KiCad `.kicad_pcb` placed footprints on `B.Cu`: inside `.kicad_pcb`, KiCad already stores each pad's local `(at lx_k ly_k)` in its flipped state, whereas `.kicad_mod` library files store unflipped `F.Cu` local coordinates.
 
 ## 2. Module Map
-- `src/ir.rs`, `src/spec.rs`, `src/footprints.rs`, `src/footprints_extra.rs`: Canonical data types (`Nm`, `Pt`, `BBoxNm`, `Side`, `LayerDef`, `PadDef` with `drill_nm`/`drill_size_nm`, `PadShape`, `FootprintDef`, `Placement`, `Keepout`, `PourSpec`, `FilledPour`, `Track`, `Via`, `NetDef`, `NetClass`, `DesignRules`, `Constraints`, `DiffPairRule`, `BoardIr`), JSON/TOML `BoardSpec` serde model, and parametric IPC-7351 footprint generators (`0201`-`2512`, `SOIC`, `LQFP`, `BGA`, `QFN`, `SOT23`, single/multi-row `PinHeader`, `MountingHole`, `Fiducial`).
+- `src/ir.rs`, `src/spec.rs`, `src/footprints.rs`, `src/footprints_extra.rs`: Canonical data types (`Nm`, `Pt`, `BBoxNm`, `Side`, `LayerDef`, `Stackup` with `dielectric_nm`/`dielectric_er`/`dielectric_loss_tangent`, `PadDef` with `drill_nm`/`drill_size_nm`, `PadShape`, `FootprintDef`, `Placement`, `Keepout`, `PourSpec`, `FilledPour`, `Track`, `Via`, `NetDef`, `NetClass`, `DesignRules`, `Constraints`, `ImpedanceRule`, `DiffPairRule`, `BoardIr`), JSON/TOML `BoardSpec` serde model, and parametric IPC-7351 footprint generators (`0201`-`2512`, `SOIC`, `LQFP`, `BGA`, `QFN`, `SOT23`, single/multi-row `PinHeader`, `MountingHole`, `Fiducial`).
+- `src/impedance.rs`: Zero-dependency analytical transmission-line solver (microstrip, embedded microstrip, symmetric/offset stripline, edge-coupled differential pairs, reference-plane resolution, and integer-bisection target-impedance width synthesis).
 - `src/geom.rs`, `src/shapes.rs`, `src/poly_index.rs`: Exact 2D geometry on `Nm` / `f64` (point/segment/capsule/polygon distances, transforms, polygon area, point-in-polygon, rounded-rect/oval polygon approximation, flat-grid polygon indexing, Clipper2 conversion helpers).
 - `src/kicad_io.rs`: Read-only `.kicad_mod` footprint loader and read-only `.kicad_pcb` + `.kicad_pro` importer (reusing `viahop::sexp`).
 - `src/zones.rs`: `clipper2-rust` 2D polygon copper pour filler (priority order, edge clearance, keepouts, other-net antipads, solid vs thermal reliefs, dead-island pruning, sliver pruning) + copper-graph island/choke/neck-width analyzer.
-- `src/drc.rs`: Exact continuous DRC engine over full `BoardIr` (clearances, hole-to-hole, drill-to-copper, edge clearance, annular ring, keepouts, courtyards, opens across tracks+vias+filled pours, electrical constraints) + spatial hotspot clusterer.
+- `src/drc.rs`, `src/drc_impedance.rs`: Exact continuous DRC engine over full `BoardIr` (clearances, hole-to-hole, drill-to-copper, edge clearance, annular ring, keepouts, courtyards, opens across tracks+vias+filled pours, controlled impedance and reference-plane split crossings, electrical constraints) + spatial hotspot clusterer.
 - `src/route.rs`, `src/route_diff.rs`, `src/route_diff_geom.rs`: Coupled multi-layer differential-pair router (45-degree mitered parallel trunks + symmetric paired vias), direct in-memory `BoardIr -> viahop::Board` bridge (zero DSN/SES serialization), `viahop::route_board` invocation, incremental `--reroute-nets` support, and route writeback into `BoardIr`.
 - `src/preflight.rs`: Sub-second pre-routing feasibility gate combining courtyard/keepout/edge/cap-proximity/zone-choke checks with `viahop::run_preflight`.
 - `src/place.rs`: Deterministic placement legalizer (courtyards, keepouts, edge clearance, opposite-side BGA shadow, `cap_proximity` targets) and power-via / thermal-array solver (landing in target planes without sealing BGA rows or pinching pours).
@@ -34,7 +35,7 @@
 - `src/svg.rs`: Zero-dependency 2D SVG renderer for copper layers, board outline, pads/vias/pours, and DRC hotspot overlays.
 - `src/kicad_export.rs`: Pure-file `.kicad_pcb` + `.kicad_pro` exporter (exposing `boardc export-kicad`).
 - `src/verify.rs`: Independent pure-Rust verification engine: re-parses generated Gerbers via `gerber_parser` + Excellon parser, validates bounds, drills, polarity, and netlist connectivity/shorts with zero subprocesses.
-- `src/main.rs`: CLI (`boardc build`, `preflight`, `place`, `route`, `zones`, `drc`, `fab`, `svg`, `verify`, `import-kicad`, `export-kicad`, `dump-spec`, `skill`).
+- `src/main.rs`: CLI (`boardc build`, `preflight`, `place`, `route`, `tune`, `zones`, `erc`, `drc`, `impedance`, `fab`, `svg`, `verify`, `import-kicad`, `export-kicad`, `dump-spec`, `skill`).
 
 ## 3. Verification Philosophy (No Bug-Compatibility)
 - Never require exact polygon vertex parity with KiCad or emulate KiCad quirks, and never shell out to external EDA binaries.

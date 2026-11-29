@@ -8,6 +8,7 @@ use crate::drc_copper::{
     check_via_to_via_and_pad,
 };
 use crate::drc_dangling;
+use crate::drc_impedance::check_impedance_and_ref_planes;
 use crate::drc_layout::{check_courtyards_and_component_edges, check_keepouts};
 use crate::drc_mask::{
     MaskOpening, MaskOpeningSides, append_via_mask_openings, check_mask_to_copper,
@@ -46,6 +47,8 @@ pub enum ViolationKind {
     MatchGroup,
     DiffPairSkew,
     DiffPairGap,
+    ImpedanceMismatch,
+    PlaneSplitCrossing,
     CapProximity,
     MinVias,
     MaxVias,
@@ -309,6 +312,7 @@ fn run_drc(board: &BoardIr, static_ctx: Option<&RepairDrcStatic>, full: bool) ->
             if full {
                 check_courtyards_and_component_edges(board, keepouts, edge_idx, &mut v);
                 check_constraints(board, pads, &mut v);
+                check_impedance_and_ref_planes(board, &inputs, &mut v);
                 check_silkscreen(board, edge_idx, silk_openings_ref, &mut v);
             } else {
                 check_repair_constraints(board, pads, &mut v);

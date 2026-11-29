@@ -25,6 +25,7 @@ pub(crate) fn emit_gbrjob(
 ) -> Result<(), String> {
     let bbox = BBoxNm::from_pts(&board.outline);
     let (copper, diel_nm) = board.resolved_stackup_thicknesses();
+    let (diel_er, diel_tan_d) = board.resolved_dielectric_props();
     let mask_mm = nm_to_mm(SOLDER_MASK_THICKNESS_NM);
     let r = &board.rules;
 
@@ -126,6 +127,8 @@ pub(crate) fn emit_gbrjob(
             stackup.push(json!({
                 "Type": "Dielectric",
                 "Thickness": nm_to_mm(d_nm),
+                "DielectricConstant": diel_er[idx],
+                "LossTangent": diel_tan_d[idx],
                 "Material": "FR4",
                 "Name": diel_name,
                 "Notes": notes,
@@ -241,7 +244,8 @@ pub(crate) fn verify_gbrjob(
         }
     }
     let (_, exp_diel) = board.resolved_stackup_thicknesses();
-    let got_diel: Vec<f64> = job_json["MaterialStackup"]
+    let (exp_er, exp_tan_d) = board.resolved_dielectric_props();
+    let diel_entries: Vec<&serde_json::Value> = job_json["MaterialStackup"]
         .as_array()
         .ok_or_else(|| {
             format!(
@@ -251,13 +255,19 @@ pub(crate) fn verify_gbrjob(
         })?
         .iter()
         .filter(|e| e["Type"] == "Dielectric")
-        .filter_map(|e| e["Thickness"].as_f64())
         .collect();
-    if got_diel.len() != exp_diel.len()
-        || got_diel
-            .iter()
-            .zip(&exp_diel)
-            .any(|(g, &e)| (g - nm_to_mm(e)).abs() > 1e-4)
+    if diel_entries.len() != exp_diel.len()
+        || diel_entries.iter().enumerate().any(|(i, e)| {
+            !e["Thickness"]
+                .as_f64()
+                .is_some_and(|g| (g - nm_to_mm(exp_diel[i])).abs() <= 1e-4)
+                || !e["DielectricConstant"]
+                    .as_f64()
+                    .is_some_and(|g| (g - exp_er[i]).abs() <= 1e-4)
+                || !e["LossTangent"]
+                    .as_f64()
+                    .is_some_and(|g| (g - exp_tan_d[i]).abs() <= 1e-4)
+        })
     {
         return Err(format!(
             "Gerber job '{}' MaterialStackup dielectric mismatch",

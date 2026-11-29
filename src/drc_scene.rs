@@ -92,6 +92,8 @@ pub(crate) struct PadItem {
     pub drill_shape: Option<ResolvedShape>,
     pub annular_ring_nm: Option<Nm>,
     pub min_dim_nm: Nm,
+    pub mask_margin_nm: Option<Nm>,
+    pub mask_sides: u8,
     pub clr: NetClearance,
 }
 
@@ -311,6 +313,18 @@ pub(crate) fn collect_pads(board: &BoardIr, cu_layers: &[String]) -> Vec<PadItem
                 }
                 _ => None,
             };
+            let mut mask_sides = 0u8;
+            for raw in &pad.layers {
+                if raw == "*.Mask" {
+                    mask_sides |= 0b11;
+                } else {
+                    match remap_layer_for_side(raw, pl.side).as_str() {
+                        "F.Mask" => mask_sides |= 0b01,
+                        "B.Mask" => mask_sides |= 0b10,
+                        _ => {}
+                    }
+                }
+            }
             let clr = NetClearance::of(board, &net);
             pads.push(PadItem {
                 label: format!("{}.{}", pl.refdes, pad.name),
@@ -325,6 +339,8 @@ pub(crate) fn collect_pads(board: &BoardIr, cu_layers: &[String]) -> Vec<PadItem
                 drill_shape,
                 annular_ring_nm,
                 min_dim_nm,
+                mask_margin_nm: pad.mask_margin_nm,
+                mask_sides,
                 clr,
             });
         }

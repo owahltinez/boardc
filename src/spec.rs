@@ -23,8 +23,10 @@ pub use crate::spec_validate::validate_board_ir_pins;
 use crate::spec_validate::{
     backfill_net_names, check_subcircuit_pin_net_conflicts, finalize_footprint_pins,
     lower_nets_pin_aliases, lower_pin_types, lower_placement_pin_nets, validate_courtyard,
-    validate_diff_pairs, validate_graphics, validate_models, validate_net_classes,
+    validate_diff_pairs, validate_graphics, validate_impedance_board_refs,
+    validate_impedance_rules, validate_models, validate_net_classes,
     validate_optional_rule_clearances, validate_pads, validate_pin_types_for_footprint,
+    validate_stackup,
 };
 
 fn default_one() -> usize {
@@ -434,6 +436,14 @@ impl BoardIr {
         let expanded = expand_subcircuits(spec)?;
         validate_net_classes(&spec.net_classes)?;
         validate_diff_pairs(&expanded.constraints.diff_pairs)?;
+        validate_impedance_rules(&expanded.constraints.impedance)?;
+        let copper_layers: Vec<String> = layers.iter().map(|l| l.name.clone()).collect();
+        validate_impedance_board_refs(
+            &copper_layers,
+            &spec.net_classes,
+            &expanded.constraints.impedance,
+            &expanded.constraints.diff_pairs,
+        )?;
         let resolved_libs = resolve_footprint_libs(&spec.footprint_libs, base_dir)?;
         let netlist = match spec.netlist.as_deref() {
             Some(raw_net) => Some(load_kicad_net(&resolve_spec_path(
@@ -570,21 +580,7 @@ impl BoardIr {
             );
         }
         validate_optional_rule_clearances(&spec.rules)?;
-        if spec.stackup.thickness_nm <= 0 {
-            return Err("stackup.thickness_nm must be > 0".into());
-        }
-        if spec.stackup.dielectric_nm.iter().any(|&d| d <= 0) {
-            return Err("stackup.dielectric_nm entries must be > 0".into());
-        }
-        let expected_dielectrics = layers.len().saturating_sub(1).max(1);
-        if !spec.stackup.dielectric_nm.is_empty()
-            && spec.stackup.dielectric_nm.len() != expected_dielectrics
-        {
-            return Err(format!(
-                "stackup.dielectric_nm length ({}) must equal {expected_dielectrics}",
-                spec.stackup.dielectric_nm.len()
-            ));
-        }
+        validate_stackup(&spec.stackup, layers.len())?;
         spec.fab.validate()?;
         let mut rules = spec.rules.clone();
         let mut stackup = spec.stackup.clone();

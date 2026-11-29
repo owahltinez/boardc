@@ -344,6 +344,63 @@ impl IndexedPour {
         }
     }
 
+    /// Collects exact intersection parameters `t in [0, 1]` of segment `(a, b)` with outer and hole edges.
+    pub(crate) fn collect_segment_boundary_ts(&self, a: Pt, b: Pt, out: &mut Vec<f64>) {
+        if self.outer.pts.len() < 2 {
+            return;
+        }
+        let seg_bb = BBoxNm::new(a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y));
+        if !seg_bb.intersects(self.outer.bbox) {
+            return;
+        }
+        let push_seg_edge_t = |e1: Pt, e2: Pt, out: &mut Vec<f64>| {
+            let ab_x = (b.x - a.x) as i128;
+            let ab_y = (b.y - a.y) as i128;
+            let cd_x = (e2.x - e1.x) as i128;
+            let cd_y = (e2.y - e1.y) as i128;
+            let denom = ab_x * cd_y - ab_y * cd_x;
+            let ac_x = (e1.x - a.x) as i128;
+            let ac_y = (e1.y - a.y) as i128;
+            if denom != 0 {
+                let t_num = ac_x * cd_y - ac_y * cd_x;
+                let u_num = ac_x * ab_y - ac_y * ab_x;
+                let (t_ok, u_ok) = if denom > 0 {
+                    (0 <= t_num && t_num <= denom, 0 <= u_num && u_num <= denom)
+                } else {
+                    (denom <= t_num && t_num <= 0, denom <= u_num && u_num <= 0)
+                };
+                if t_ok && u_ok {
+                    out.push((t_num as f64 / denom as f64).clamp(0.0, 1.0));
+                }
+            } else if ac_x * ab_y - ac_y * ab_x == 0 {
+                let ab_len_sq = (ab_x * ab_x + ab_y * ab_y) as f64;
+                if ab_len_sq > 0.0 {
+                    let t1 = ((e1.x - a.x) as i128 * ab_x + (e1.y - a.y) as i128 * ab_y) as f64
+                        / ab_len_sq;
+                    let t2 = ((e2.x - a.x) as i128 * ab_x + (e2.y - a.y) as i128 * ab_y) as f64
+                        / ab_len_sq;
+                    if t1.max(t2) >= 0.0 && t1.min(t2) <= 1.0 {
+                        out.push(t1.clamp(0.0, 1.0));
+                        out.push(t2.clamp(0.0, 1.0));
+                    }
+                }
+            }
+        };
+        self.outer.for_each_edge_in_bbox(seg_bb, |e1, e2| {
+            push_seg_edge_t(e1, e2, out);
+            true
+        });
+        self.any_hole_in_bbox(seg_bb, |h| {
+            if h.bbox.intersects(seg_bb) {
+                h.for_each_edge_in_bbox(seg_bb, |e1, e2| {
+                    push_seg_edge_t(e1, e2, out);
+                    true
+                });
+            }
+            false
+        });
+    }
+
     pub(crate) fn contains_pt(&self, pt: Pt) -> bool {
         self.outer.contains_pt(pt) && self.find_hole_containing_pt(pt).is_none()
     }

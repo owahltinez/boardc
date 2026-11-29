@@ -710,6 +710,7 @@ fn constraints_max_length_match_group_cap_proximity_min_vias_bga_shadow() {
                 allow_passives: true,
             }],
             diff_pairs: Vec::new(),
+            ..Default::default()
         },
         graphics: Vec::new(),
         stackup: Default::default(),

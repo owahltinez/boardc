@@ -16,6 +16,8 @@ fn is_local_item(item: &str) -> bool {
         && !item.starts_with("net:")
         && !item.starts_with("match_group:")
         && !item.starts_with("diff_pair:")
+        && !item.starts_with("impedance:")
+        && !item.starts_with("plane:")
         && !item.contains(".keepout")
 }
 
@@ -111,6 +113,16 @@ fn build_action_hint(
         ViolationKind::DiffPairGap => {
             format!(
                 "Route differential pair {root_item}{net_suffix} with coupled target width and gap"
+            )
+        }
+        ViolationKind::ImpedanceMismatch => {
+            format!(
+                "Adjust trace width, spacing, or stackup for {root_item}{net_suffix} to meet target impedance"
+            )
+        }
+        ViolationKind::PlaneSplitCrossing => {
+            format!(
+                "Reroute {root_item}{net_suffix} over a continuous reference plane or bridge the plane split"
             )
         }
         ViolationKind::CapProximity => {

@@ -98,6 +98,7 @@ fn write_layers(out: &mut String, board: &BoardIr) {
 
 fn write_setup(out: &mut String, board: &BoardIr) {
     let (copper, diel_nm) = board.resolved_stackup_thicknesses();
+    let (diel_er, diel_tan_d) = board.resolved_dielectric_props();
     let mask_mm = nm_to_mm(SOLDER_MASK_THICKNESS_NM);
     out.push_str("\t(setup\n");
     out.push_str("\t\t(stackup\n");
@@ -120,9 +121,11 @@ fn write_setup(out: &mut String, board: &BoardIr) {
             } else {
                 "prepreg"
             };
+            let er = diel_er[idx];
+            let tan_d = diel_tan_d[idx];
             let _ = writeln!(
                 out,
-                "\t\t\t(layer \"dielectric {}\" (type \"{kind}\") (thickness {}) (material \"FR4\") (epsilon_r 4.5) (loss_tangent 0.02))",
+                "\t\t\t(layer \"dielectric {}\" (type \"{kind}\") (thickness {}) (material \"FR4\") (epsilon_r {er}) (loss_tangent {tan_d}))",
                 idx + 1,
                 nm_to_mm(d_nm)
             );

@@ -64,6 +64,9 @@ pub const DEFAULT_BOARD_THICKNESS_NM: Nm = 1_600_000;
 pub const SOLDER_MASK_THICKNESS_NM: Nm = 10_000;
 pub const OUTER_COPPER_THICKNESS_NM: Nm = 35_000;
 pub const INNER_COPPER_THICKNESS_NM: Nm = 17_500;
+pub const DEFAULT_DIELECTRIC_ER: f64 = 4.5;
+pub const DEFAULT_DIELECTRIC_LOSS_TANGENT: f64 = 0.02;
+pub const DEFAULT_IMPEDANCE_TOLERANCE_PCT: f64 = 10.0;
 
 pub fn mm(v: f64) -> Nm {
     (v * MM as f64).round() as Nm
@@ -229,7 +232,7 @@ pub struct LayerDef {
     pub thickness_nm: Option<Nm>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Stackup {
     pub thickness_nm: Nm,
@@ -238,6 +241,10 @@ pub struct Stackup {
     pub pofv: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dielectric_nm: Vec<Nm>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dielectric_er: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dielectric_loss_tangent: Vec<f64>,
 }
 
 impl Default for Stackup {
@@ -247,6 +254,8 @@ impl Default for Stackup {
             finish: None,
             pofv: false,
             dielectric_nm: Vec::new(),
+            dielectric_er: Vec::new(),
+            dielectric_loss_tangent: Vec::new(),
         }
     }
 }
@@ -961,7 +970,29 @@ pub struct BgaShadowRule {
     pub allow_passives: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn default_impedance_tolerance_pct() -> f64 {
+    DEFAULT_IMPEDANCE_TOLERANCE_PCT
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImpedanceRule {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_class: Option<String>,
+    pub target_ohm: f64,
+    #[serde(default = "default_impedance_tolerance_pct")]
+    pub tolerance_pct: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ref_layers: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub check_ref_plane: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DiffPairRule {
     pub name: String,
     pub pos_net: String,
@@ -976,6 +1007,14 @@ pub struct DiffPairRule {
     pub gap_tolerance_nm: Option<Nm>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_uncoupled_nm: Option<Nm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_zdiff_ohm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zdiff_tolerance_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ref_layers: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub check_ref_plane: bool,
 }
 
 impl DiffPairRule {
@@ -984,7 +1023,7 @@ impl DiffPairRule {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Constraints {
     pub max_lengths: Vec<MaxLengthRule>,
@@ -995,6 +1034,8 @@ pub struct Constraints {
     pub bga_shadows: Vec<BgaShadowRule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diff_pairs: Vec<DiffPairRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub impedance: Vec<ImpedanceRule>,
 }
 
 impl Constraints {
@@ -1040,6 +1081,24 @@ pub struct BoardIr {
     pub stackup: Stackup,
     #[serde(default, skip_serializing_if = "FabConfig::is_default")]
     pub fab: FabConfig,
+}
+
+/// Computes series-effective `(epsilon_r, loss_tangent)` across stacked `(thickness_nm, er, tan_d)` plies.
+pub(crate) fn series_dielectric_props(
+    plies: impl IntoIterator<Item = (Nm, f64, f64)>,
+) -> (f64, f64) {
+    let (mut sum_t, mut sum_t_over_er, mut sum_t_td_over_er) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for (t_nm, er, td) in plies {
+        let t = t_nm as f64;
+        sum_t += t;
+        sum_t_over_er += t / er;
+        sum_t_td_over_er += t * td / er;
+    }
+    if sum_t_over_er > 0.0 {
+        (sum_t / sum_t_over_er, sum_t_td_over_er / sum_t_over_er)
+    } else {
+        (DEFAULT_DIELECTRIC_ER, DEFAULT_DIELECTRIC_LOSS_TANGENT)
+    }
 }
 
 impl BoardIr {
@@ -1113,6 +1172,30 @@ impl BoardIr {
         let mut diel_nm = vec![base; gap_count];
         diel_nm[gap_count / 2] += rem % gap_count as Nm;
         (cu, diel_nm)
+    }
+
+    /// Resolves `(dielectric_er, dielectric_loss_tangent)` per dielectric gap top-to-bottom.
+    pub fn resolved_dielectric_props(&self) -> (Vec<f64>, Vec<f64>) {
+        let gap_count = self.layers.len().saturating_sub(1).max(1);
+        let resolve = |vals: &[f64], default: f64, valid: fn(f64) -> bool| -> Vec<f64> {
+            if vals.len() == gap_count && vals.iter().all(|&v| valid(v)) {
+                vals.to_vec()
+            } else if vals.len() == 1 && valid(vals[0]) {
+                vec![vals[0]; gap_count]
+            } else {
+                vec![default; gap_count]
+            }
+        };
+        (
+            resolve(&self.stackup.dielectric_er, DEFAULT_DIELECTRIC_ER, |v| {
+                v.is_finite() && v >= 1.0
+            }),
+            resolve(
+                &self.stackup.dielectric_loss_tangent,
+                DEFAULT_DIELECTRIC_LOSS_TANGENT,
+                |v| v.is_finite() && v >= 0.0,
+            ),
+        )
     }
 
     pub fn copper_layer_names(&self) -> Vec<String> {

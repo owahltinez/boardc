@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::drc::{Severity, Violation, ViolationKind};
 use crate::drc_scene::PadItem;
 use crate::geom::{
-    EPS_NM, courtyard_world_polygon, point_in_polygon, point_to_segment_dist,
-    polygon_to_polygon_dist, polygon_violates_clearance,
+    EPS_NM, courtyard_world_polygon, for_each_segment_sample, point_in_polygon,
+    point_to_segment_dist, polygon_to_polygon_dist, polygon_violates_clearance,
 };
 use crate::ir::{BBoxNm, BoardIr, CapProximityRule, MinViasRule, Nm, Pt, Track};
 
@@ -362,19 +362,8 @@ pub(crate) fn measure_leg_uncoupled(
     let mut worst_pos = Pt::default();
     let mut worst_layer = String::new();
     for &tr in own {
-        let seg_len = tr.a.dist(tr.b);
-        if seg_len <= EPS_NM {
-            continue;
-        }
-        let n_samples = ((seg_len / step).ceil() as usize).max(1);
-        let ds = seg_len / n_samples as f64;
         let half_w = tr.width as f64 * 0.5;
-        for k in 0..n_samples {
-            let t = (k as f64 + 0.5) / n_samples as f64;
-            let p = Pt::new(
-                tr.a.x + ((tr.b.x - tr.a.x) as f64 * t).round() as Nm,
-                tr.a.y + ((tr.b.y - tr.a.y) as f64 * t).round() as Nm,
-            );
+        for_each_segment_sample(tr.a, tr.b, step, |p, ds| {
             let mut min_dist = f64::INFINITY;
             for &pt in partner {
                 if pt.layer == tr.layer {
@@ -395,7 +384,7 @@ pub(crate) fn measure_leg_uncoupled(
                     worst_layer.clone_from(&tr.layer);
                 }
             }
-        }
+        });
     }
     (uncoupled, worst_pos, worst_layer)
 }

@@ -409,6 +409,7 @@ fn export_and_import_kicad_pcb_roundtrip_stackup_thickness_finish_dielectric_and
             finish: Some("ENIG".into()),
             pofv: true,
             dielectric_nm: vec![95_000, 240_000, 170_000, 240_000, 95_000],
+            ..Default::default()
         },
         ..Default::default()
     };

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use boardc::drc::{Severity, check_board_drc};
 use boardc::erc::check_board_erc;
 use boardc::fab::{FabOptions, export_fab};
+use boardc::impedance::{ImpedanceResult, resolve_layer_geometry};
 use boardc::ir::{
     AutoRefdes, BoardIr, BoardSpec, Constraints, FootprintSpec, LayerDef, LayerKind, MaxLengthRule,
     Nm, Placement, PourSpec, Pt, Side, load_spec_file, mm, nm_to_mm, save_board_json,
@@ -198,6 +199,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Compute controlled impedance and solve trace widths from board stackup.
+    Impedance(ImpedanceArgs),
     /// Export RS-274X Gerbers, Gerber job file, Excellon drills, BOM, CPL, and optional drawings.
     Fab {
         input: PathBuf,
@@ -750,6 +753,7 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
+        Command::Impedance(args) => run_impedance_cmd(args),
         Command::Fab {
             input,
             out,
@@ -992,6 +996,239 @@ fn run_skill(action: SkillAction) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+#[derive(Args)]
+struct ImpedanceArgs {
+    input: PathBuf,
+    #[arg(long)]
+    layer: Option<String>,
+    #[arg(long, value_delimiter = ',')]
+    ref_layer: Vec<String>,
+    #[arg(long, conflicts_with_all = ["class", "diff_pair"])]
+    net: Option<String>,
+    #[arg(long, conflicts_with_all = ["net", "diff_pair"])]
+    class: Option<String>,
+    #[arg(long, conflicts_with_all = ["net", "class"])]
+    diff_pair: Option<String>,
+    #[arg(long, allow_negative_numbers = true, conflicts_with = "width_mm")]
+    width_nm: Option<Nm>,
+    #[arg(long, allow_negative_numbers = true, conflicts_with = "width_nm")]
+    width_mm: Option<f64>,
+    #[arg(long, allow_negative_numbers = true, conflicts_with = "gap_mm")]
+    gap_nm: Option<Nm>,
+    #[arg(long, allow_negative_numbers = true, conflicts_with = "gap_nm")]
+    gap_mm: Option<f64>,
+    #[arg(long, allow_negative_numbers = true)]
+    target_ohm: Option<f64>,
+    #[arg(long)]
+    diff: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+fn run_impedance_cmd(args: ImpedanceArgs) -> Result<(), String> {
+    let parse_dim =
+        |nm_opt: Option<Nm>, mm_opt: Option<f64>, label: &str| -> Result<Option<Nm>, String> {
+            if let Some(v) = nm_opt {
+                if v <= 0 {
+                    return Err(format!("--{label}-nm ({v}) must be > 0"));
+                }
+                return Ok(Some(v));
+            }
+            if let Some(v) = mm_opt {
+                if !v.is_finite() || v <= 0.0 {
+                    return Err(format!("--{label}-mm ({v}) must be finite and > 0"));
+                }
+                let conv = mm(v);
+                if conv <= 0 {
+                    return Err(format!("--{label}-mm ({v}) rounds to <= 0 nm"));
+                }
+                return Ok(Some(conv));
+            }
+            Ok(None)
+        };
+    let explicit_w = parse_dim(args.width_nm, args.width_mm, "width")?;
+    let explicit_g = parse_dim(args.gap_nm, args.gap_mm, "gap")?;
+    if let Some(t) = args.target_ohm
+        && (!t.is_finite() || t <= 0.0)
+    {
+        return Err(format!("--target-ohm ({t}) must be finite and > 0"));
+    }
+
+    let ir = load_board_input(&args.input)?;
+    let is_diff = args.diff || args.diff_pair.is_some();
+    if !is_diff && explicit_g.is_some() {
+        return Err("--gap-nm/--gap-mm requires --diff or --diff-pair".into());
+    }
+    for rl in &args.ref_layer {
+        if rl.trim().is_empty() {
+            return Err("--ref-layer entries must be non-empty".into());
+        }
+    }
+
+    let (def_w, def_g, dp_target, dp_refs) = if let Some(ref dp_name) = args.diff_pair {
+        let rule = ir
+            .constraints
+            .diff_pairs
+            .iter()
+            .find(|r| r.name == *dp_name)
+            .ok_or_else(|| format!("unknown diff_pair '{dp_name}'"))?;
+        (
+            ir.diff_pair_width_nm(rule),
+            ir.diff_pair_gap_nm(rule),
+            rule.target_zdiff_ohm,
+            rule.ref_layers.clone(),
+        )
+    } else if let Some(ref net_name) = args.net {
+        let dp_match = ir
+            .constraints
+            .diff_pairs
+            .iter()
+            .find(|r| r.pos_net == *net_name || r.neg_net == *net_name);
+        if dp_match.is_none()
+            && !ir.nets.contains_key(net_name)
+            && !ir.all_net_names().contains(net_name)
+        {
+            return Err(format!("unknown net '{net_name}'"));
+        }
+        let (w, g) = if is_diff {
+            if let Some(dp) = dp_match {
+                (ir.diff_pair_width_nm(dp), ir.diff_pair_gap_nm(dp))
+            } else if let Some(nc) = ir.net_class(net_name) {
+                (
+                    nc.diff_pair_width_nm.unwrap_or(nc.track_width_nm),
+                    nc.diff_pair_gap_nm.unwrap_or(nc.clearance_nm),
+                )
+            } else {
+                (ir.net_track_width(net_name), ir.net_clearance(net_name))
+            }
+        } else {
+            (ir.net_track_width(net_name), ir.net_clearance(net_name))
+        };
+        (w, g, None, Vec::new())
+    } else if let Some(ref cls_name) = args.class {
+        let nc = ir
+            .net_classes
+            .get(cls_name)
+            .ok_or_else(|| format!("unknown net class '{cls_name}'"))?;
+        (
+            if is_diff {
+                nc.diff_pair_width_nm.unwrap_or(nc.track_width_nm)
+            } else {
+                nc.track_width_nm
+            },
+            nc.diff_pair_gap_nm.unwrap_or(nc.clearance_nm),
+            None,
+            Vec::new(),
+        )
+    } else {
+        (
+            ir.rules.track_width_nm,
+            ir.rules.clearance_nm,
+            None,
+            Vec::new(),
+        )
+    };
+
+    let eff_w = explicit_w.unwrap_or(def_w);
+    let eff_g = explicit_g.unwrap_or(def_g);
+    let eff_target = args.target_ohm.or(dp_target);
+    let eff_refs = if args.ref_layer.is_empty() {
+        dp_refs
+    } else {
+        args.ref_layer
+    };
+
+    let cu_names = ir.copper_layer_names();
+    for rl in &eff_refs {
+        if !cu_names.contains(rl) {
+            return Err(format!("unknown reference layer '{rl}'"));
+        }
+    }
+    let target_layers: Vec<String> = if let Some(l) = args.layer {
+        if !cu_names.contains(&l) {
+            return Err(format!("unknown copper layer '{l}'"));
+        }
+        vec![l]
+    } else {
+        let non_plane: Vec<String> = ir
+            .effective_layers()
+            .into_iter()
+            .filter(|l| l.kind != LayerKind::Plane && !eff_refs.contains(&l.name))
+            .map(|l| l.name)
+            .collect();
+        if !non_plane.is_empty() {
+            non_plane
+        } else {
+            let rem: Vec<String> = cu_names
+                .into_iter()
+                .filter(|l| !eff_refs.contains(l))
+                .collect();
+            if rem.is_empty() {
+                return Err("no signal layers remain after excluding --ref-layer".into());
+            }
+            rem
+        }
+    };
+
+    let mut results: Vec<ImpedanceResult> = Vec::with_capacity(target_layers.len());
+    for l in &target_layers {
+        let geom = resolve_layer_geometry(&ir, l, &eff_refs, true)?;
+        let mut res = if is_diff {
+            geom.eval_diff(eff_w, eff_g)?
+        } else {
+            geom.eval_single(eff_w)?
+        };
+        if let Some(tgt) = eff_target {
+            res.target_ohm = Some(tgt);
+            res.solved_width_nm = Some(geom.solve_width_for_target(tgt, is_diff.then_some(eff_g))?);
+        }
+        results.push(res);
+    }
+
+    if args.json {
+        print_json(&results, "ImpedanceResult")?;
+    } else {
+        for r in &results {
+            let refs = r.ref_layers.join(",");
+            let solved = r
+                .solved_width_nm
+                .map(|w| {
+                    format!(
+                        ", target={:.2} ohm -> width={:.3} mm",
+                        r.target_ohm.unwrap_or(0.0),
+                        nm_to_mm(w)
+                    )
+                })
+                .unwrap_or_default();
+            if let Some(zdiff) = r.zdiff_ohm {
+                println!(
+                    "{}: {:?} refs=[{refs}] w={:.3} mm s={:.3} mm -> Zdiff={zdiff:.2} ohm (Z0={:.2}, Ze={:.2}, Zo={:.2}, Er_eff={:.3}, {:.2} ps/mm){solved}",
+                    r.layer,
+                    r.topology,
+                    nm_to_mm(r.width_nm),
+                    nm_to_mm(r.gap_nm.unwrap_or(0)),
+                    r.z0_ohm,
+                    r.zeven_ohm.unwrap_or(0.0),
+                    r.zodd_ohm.unwrap_or(0.0),
+                    r.er_eff,
+                    r.delay_ps_per_mm
+                );
+            } else {
+                println!(
+                    "{}: {:?} refs=[{refs}] w={:.3} mm -> Z0={:.2} ohm (Er_eff={:.3}, {:.2} ps/mm){solved}",
+                    r.layer,
+                    r.topology,
+                    nm_to_mm(r.width_nm),
+                    r.z0_ohm,
+                    r.er_eff,
+                    r.delay_ps_per_mm
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn main() {

@@ -14,8 +14,8 @@ use crate::geom::point_in_polygon;
 use crate::ir::{
     BgaShadowRule, BoardIr, CapProximityRule, Constraints, DesignRules, DiffPairRule, FabConfig,
     FilledPour, FootprintDef, Graphic, Keepout, LayerDef, LayerKind, MatchGroupRule, MaxLengthRule,
-    MaxViasRule, MinViasRule, NetClass, NetDef, Nm, PadKind, Placement, PourSpec, Pt, Track, Via,
-    fnv1a_128, safe_slug, save_board_json,
+    MaxViasRule, MinViasRule, NetClass, NetDef, Nm, PadKind, Placement, PourSpec, Pt, Stackup,
+    Track, Via, fnv1a_128, safe_slug, save_board_json,
 };
 use crate::pipeline_repair::route_with_repair_and_zones;
 use crate::place::{
@@ -31,7 +31,7 @@ use crate::shapes::transform_pad_local_pt;
 use crate::svg::write_board_svgs;
 use crate::zones::{ZoneChoke, ZoneReport, fill_zones};
 
-const CACHE_SCHEMA: &str = "v14";
+const CACHE_SCHEMA: &str = "v15";
 static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Pipeline stage identifier in execution order.
@@ -331,6 +331,7 @@ struct DrcKeyInput<'a> {
     zones_key: &'a str,
     constraints: &'a Constraints,
     rules: &'a DesignRules,
+    stackup: &'a Stackup,
     #[serde(skip_serializing_if = "Option::is_none")]
     fab: Option<&'a FabConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -386,6 +387,22 @@ fn effective_ignored_nets(
                 .iter()
                 .flat_map(|r| [r.pos_net.as_str(), r.neg_net.as_str()]),
         )
+        .chain(
+            board
+                .constraints
+                .impedance
+                .iter()
+                .flat_map(|r| r.nets.iter().map(String::as_str)),
+        )
+        .chain(board.constraints.impedance.iter().flat_map(|r| {
+            r.net_class.as_deref().into_iter().flat_map(|nc| {
+                board
+                    .nets
+                    .iter()
+                    .filter(move |(_, nd)| nd.class == nc)
+                    .map(|(name, _)| name.as_str())
+            })
+        }))
         .collect();
     let unresolved_nets: HashSet<&str> = pv_report
         .unresolved
@@ -663,6 +680,7 @@ pub fn compile_board(mut board: BoardIr, cfg: &BuildOptions) -> Result<BuildRepo
         zones_key: &zones_key,
         constraints: &board.constraints,
         rules: &board.rules,
+        stackup: &board.stackup,
         fab: silk_drc_active.then_some(&board.fab),
         graphics: silk_drc_active.then_some(board.graphics.as_slice()),
     })?;
@@ -708,4 +726,95 @@ pub fn compile_board(mut board: BoardIr, cfg: &BuildOptions) -> Result<BuildRepo
         emitted_files,
         elapsed_ms: total_start.elapsed().as_millis(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{BoardSpec, ImpedanceRule, LayerDef, NetClass, NetDef, Pt, Side, mm};
+
+    #[test]
+    fn effective_ignored_nets_includes_impedance_net_class() {
+        let mut spec = BoardSpec {
+            name: "ign".into(),
+            size_nm: Some([mm(20.0), mm(20.0)]),
+            layers: vec![
+                LayerDef {
+                    name: "F.Cu".into(),
+                    kind: LayerKind::Signal,
+                    side: Some(Side::Top),
+                    thickness_nm: None,
+                },
+                LayerDef {
+                    name: "In1.Cu".into(),
+                    kind: LayerKind::Plane,
+                    side: None,
+                    thickness_nm: None,
+                },
+                LayerDef {
+                    name: "B.Cu".into(),
+                    kind: LayerKind::Signal,
+                    side: Some(Side::Bottom),
+                    thickness_nm: None,
+                },
+            ],
+            pours: vec![PourSpec {
+                name: "PWR".into(),
+                net: "VCC_IMP".into(),
+                layer: "In1.Cu".into(),
+                outline: vec![
+                    Pt::new(0, 0),
+                    Pt::new(mm(20.0), 0),
+                    Pt::new(mm(20.0), mm(20.0)),
+                    Pt::new(0, mm(20.0)),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        spec.net_classes.insert(
+            "IMP50".into(),
+            NetClass {
+                name: "IMP50".into(),
+                track_width_nm: 300_000,
+                clearance_nm: 150_000,
+                via_dia_nm: 450_000,
+                via_drill_nm: 200_000,
+                diff_pair_width_nm: None,
+                diff_pair_gap_nm: None,
+            },
+        );
+        spec.nets.insert(
+            "VCC_IMP".into(),
+            NetDef {
+                name: "VCC_IMP".into(),
+                class: "IMP50".into(),
+                ..Default::default()
+            },
+        );
+        spec.constraints.impedance.push(ImpedanceRule {
+            name: "NC50".into(),
+            nets: vec![],
+            net_class: Some("IMP50".into()),
+            target_ohm: 50.0,
+            tolerance_pct: 10.0,
+            layers: vec![],
+            ref_layers: vec![],
+            check_ref_plane: false,
+        });
+        let board = BoardIr::from_spec(&spec).unwrap();
+        let pv = PowerViaReport {
+            plane_nets: vec!["VCC_IMP".into()],
+            thermal_vias_added: 0,
+            plane_vias_added: 0,
+            stubs_added: 0,
+            pofv_count: 0,
+            drops: Vec::new(),
+            unresolved: Vec::new(),
+            chokes_after: 0,
+            ok: true,
+            elapsed_ms: 0,
+        };
+        assert!(!effective_ignored_nets(&board, &HashSet::new(), &pv).contains("VCC_IMP"));
+    }
 }

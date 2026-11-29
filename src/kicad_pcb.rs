@@ -6,9 +6,10 @@ use viahop::sexp::SExp;
 
 use crate::geom::{ensure_ccw, local_to_board, polygon_area};
 use crate::ir::{
-    BoardIr, Constraints, DesignRules, FilledPour, FootprintDef, Keepout, LayerDef, LayerKind,
-    NetDef, Nm, Placement, PourPoly, PourSpec, Pt, Side, Stackup, Track, Via, default_net_class,
-    default_two_layer_stackup, mm, trim_nonempty,
+    BoardIr, Constraints, DEFAULT_DIELECTRIC_ER, DEFAULT_DIELECTRIC_LOSS_TANGENT, DesignRules,
+    FilledPour, FootprintDef, Keepout, LayerDef, LayerKind, NetDef, Nm, Placement, PourPoly,
+    PourSpec, Pt, Side, Stackup, Track, Via, default_net_class, default_two_layer_stackup, mm,
+    trim_nonempty,
 };
 use crate::kicad_geom::{
     atom_at, chain_segments, child_atom, collect_poly_or_segment, discretize_arc, f64_at,
@@ -156,8 +157,15 @@ pub fn parse_kicad_pcb(src: &str, pro_json_opt: Option<&str>) -> Result<BoardIr,
             via
         })
         .collect();
-    if stackup.dielectric_nm.len() != layers.len().saturating_sub(1).max(1) {
+    let expected_gaps = layers.len().saturating_sub(1).max(1);
+    if stackup.dielectric_nm.len() != expected_gaps {
         stackup.dielectric_nm.clear();
+    }
+    if stackup.dielectric_er.len() != expected_gaps {
+        stackup.dielectric_er.clear();
+    }
+    if stackup.dielectric_loss_tangent.len() != expected_gaps {
+        stackup.dielectric_loss_tangent.clear();
     }
 
     chain_segments(edge_open, &mut edge_closed);
@@ -436,6 +444,64 @@ fn parse_via_tenting_override(node: &SExp) -> TentOverride {
     )
 }
 
+fn parse_dielectric_plies(node: &SExp, out: &mut Vec<(Nm, f64, f64)>) {
+    let mut t: Option<Nm> = None;
+    let mut er: Option<f64> = None;
+    let mut tan_d: Option<f64> = None;
+    let mut flush = |t: &mut Option<Nm>, er: &mut Option<f64>, tan_d: &mut Option<f64>| {
+        if let Some(thick) = t.take() {
+            out.push((
+                thick,
+                er.take().unwrap_or(DEFAULT_DIELECTRIC_ER),
+                tan_d.take().unwrap_or(DEFAULT_DIELECTRIC_LOSS_TANGENT),
+            ));
+        } else {
+            *er = None;
+            *tan_d = None;
+        }
+    };
+    for item in node.as_list().into_iter().flatten().skip(1) {
+        if item
+            .as_atom()
+            .is_some_and(|a| a.eq_ignore_ascii_case("addsublayer"))
+        {
+            flush(&mut t, &mut er, &mut tan_d);
+            continue;
+        }
+        match item.tag() {
+            Some("thickness") => t = positive_mm_nm(item),
+            Some("epsilon_r") => {
+                if let Some(v) = f64_at(item, 1).filter(|v| v.is_finite() && *v >= 1.0) {
+                    er = Some(v);
+                }
+            }
+            Some("loss_tangent") => {
+                if let Some(v) = f64_at(item, 1).filter(|v| v.is_finite() && *v >= 0.0) {
+                    tan_d = Some(v);
+                }
+            }
+            _ => {}
+        }
+    }
+    flush(&mut t, &mut er, &mut tan_d);
+}
+
+fn push_dielectric_gap(
+    plies: &mut Vec<(Nm, f64, f64)>,
+    dielectrics: &mut Vec<Nm>,
+    ers: &mut Vec<f64>,
+    tan_ds: &mut Vec<f64>,
+) {
+    let gap_sum: Nm = plies.iter().map(|(t, _, _)| *t).sum();
+    if gap_sum > 0 {
+        let (er_eff, td_eff) = crate::ir::series_dielectric_props(plies.iter().copied());
+        dielectrics.push(gap_sum);
+        ers.push(er_eff);
+        tan_ds.push(td_eff);
+    }
+    plies.clear();
+}
+
 fn parse_setup(
     node: &SExp,
     thickness: &mut HashMap<String, Nm>,
@@ -462,15 +528,21 @@ fn parse_setup(
         stackup.finish = Some(fin.to_string());
     }
     let mut copper_seen = 0usize;
-    let mut gap_sum: Nm = 0;
+    let mut gap_plies: Vec<(Nm, f64, f64)> = Vec::new();
     let mut dielectrics: Vec<Nm> = Vec::new();
+    let mut gap_ers: Vec<f64> = Vec::new();
+    let mut gap_tan_ds: Vec<f64> = Vec::new();
     for child in st.children_with_tag("layer") {
         let layer_type = child_atom(child, "type").unwrap_or("");
         if layer_type.eq_ignore_ascii_case("copper") {
-            if copper_seen > 0 && gap_sum > 0 {
-                dielectrics.push(gap_sum);
+            if copper_seen > 0 {
+                push_dielectric_gap(
+                    &mut gap_plies,
+                    &mut dielectrics,
+                    &mut gap_ers,
+                    &mut gap_tan_ds,
+                );
             }
-            gap_sum = 0;
             copper_seen += 1;
             if let Some(name) = atom_at(child, 1)
                 && let Some(t) = child.find_child("thickness").and_then(positive_mm_nm)
@@ -478,18 +550,32 @@ fn parse_setup(
                 thickness.insert(name.to_string(), t);
             }
         } else if copper_seen > 0 && is_dielectric_stackup_layer(child, layer_type) {
-            // KiCad multi-ply dielectrics put sibling `(thickness ...)` nodes after bare `addsublayer`.
-            gap_sum += child
-                .children_with_tag("thickness")
-                .filter_map(positive_mm_nm)
-                .sum::<Nm>();
+            // KiCad multi-ply dielectrics put sibling nodes after bare `addsublayer`.
+            parse_dielectric_plies(child, &mut gap_plies);
         }
     }
-    if copper_seen == 1 && gap_sum > 0 && dielectrics.is_empty() {
-        dielectrics.push(gap_sum);
+    if copper_seen == 1 && !gap_plies.is_empty() && dielectrics.is_empty() {
+        push_dielectric_gap(
+            &mut gap_plies,
+            &mut dielectrics,
+            &mut gap_ers,
+            &mut gap_tan_ds,
+        );
     }
     if copper_seen >= 1 && dielectrics.len() == copper_seen.saturating_sub(1).max(1) {
         stackup.dielectric_nm = dielectrics;
+        if gap_ers
+            .iter()
+            .any(|&v| (v - DEFAULT_DIELECTRIC_ER).abs() > 1e-6)
+        {
+            stackup.dielectric_er = gap_ers;
+        }
+        if gap_tan_ds
+            .iter()
+            .any(|&v| (v - DEFAULT_DIELECTRIC_LOSS_TANGENT).abs() > 1e-6)
+        {
+            stackup.dielectric_loss_tangent = gap_tan_ds;
+        }
     }
 }
 

@@ -149,6 +149,7 @@ max_skew_nm = 100000
         max_skew_nm: None,
         gap_tolerance_nm: None,
         max_uncoupled_nm: None,
+        ..Default::default()
     });
     assert!(BoardIr::from_spec(&dup_name).is_err());
 
@@ -163,6 +164,7 @@ max_skew_nm = 100000
         max_skew_nm: None,
         gap_tolerance_nm: None,
         max_uncoupled_nm: None,
+        ..Default::default()
     });
     assert!(BoardIr::from_spec(&dup_net).is_err());
 
@@ -284,6 +286,7 @@ fn same_layer_coupled_routing_around_obstacle_passes_full_drc() {
         max_skew_nm: Some(um(100.0)),
         gap_tolerance_nm: None,
         max_uncoupled_nm: None,
+        ..Default::default()
     });
 
     let mut ir = BoardIr::from_spec(&spec).unwrap();
@@ -350,6 +353,7 @@ fn multilayer_coupled_routing_with_symmetric_vias_passes_full_drc() {
         max_skew_nm: Some(um(150.0)),
         gap_tolerance_nm: None,
         max_uncoupled_nm: None,
+        ..Default::default()
     });
 
     let mut ir = BoardIr::from_spec(&spec).unwrap();
@@ -403,6 +407,7 @@ fn tight_intrapair_gap_passes_while_aggressor_clearance_still_fails() {
         max_skew_nm: Some(um(100.0)),
         gap_tolerance_nm: None,
         max_uncoupled_nm: None,
+        ..Default::default()
     });
 
     let mut ir = BoardIr::from_spec(&spec).unwrap();
@@ -471,6 +476,7 @@ fn intrapair_skew_tuning_closes_skew_without_breaking_gap() {
         max_skew_nm: Some(um(100.0)),
         gap_tolerance_nm: None,
         max_uncoupled_nm: None,
+        ..Default::default()
     });
 
     let mut ir = BoardIr::from_spec(&spec).unwrap();
@@ -602,6 +608,7 @@ fn diff_pair_gap_detects_uncoupled_and_wrong_width_traces() {
         max_skew_nm: None,
         gap_tolerance_nm: None,
         max_uncoupled_nm: Some(mm(2.0)),
+        ..Default::default()
     });
 
     let mut ir = BoardIr::from_spec(&spec).unwrap();
@@ -688,6 +695,7 @@ fn reroute_nets_targeting_pos_net_reroutes_both_legs_and_preserves_other_nets() 
         max_skew_nm: Some(um(100.0)),
         gap_tolerance_nm: None,
         max_uncoupled_nm: None,
+        ..Default::default()
     });
 
     let mut ir = BoardIr::from_spec(&spec).unwrap();
@@ -793,6 +801,7 @@ fn end_to_end_compile_export_and_verify_fab_with_diff_pair() {
         max_skew_nm: Some(um(100.0)),
         gap_tolerance_nm: None,
         max_uncoupled_nm: None,
+        ..Default::default()
     });
 
     let ir = BoardIr::from_spec(&spec).unwrap();
@@ -873,6 +882,7 @@ fn y_offset_constrained_and_wide_pitch_pairs_route_cleanly() {
         max_skew_nm: None,
         gap_tolerance_nm: None,
         max_uncoupled_nm: None,
+        ..Default::default()
     });
     let mut ir = BoardIr::from_spec(&spec).unwrap();
     let sum = route_board_ir(&mut ir, &RouteOptions::default()).unwrap();
@@ -922,6 +932,7 @@ fn y_offset_constrained_and_wide_pitch_pairs_route_cleanly() {
         max_skew_nm: None,
         gap_tolerance_nm: None,
         max_uncoupled_nm: None,
+        ..Default::default()
     });
     let mut wide_ir = BoardIr::from_spec(&wide_spec).unwrap();
     let wide_sum = route_board_ir(&mut wide_ir, &RouteOptions::default()).unwrap();
@@ -975,6 +986,7 @@ fn asymmetric_pad_count_pair_falls_back_without_open_nets() {
         max_skew_nm: None,
         gap_tolerance_nm: None,
         max_uncoupled_nm: None,
+        ..Default::default()
     });
     let mut ir = BoardIr::from_spec(&spec).unwrap();
     let sum = route_board_ir(&mut ir, &RouteOptions::default()).unwrap();
@@ -1014,6 +1026,7 @@ fn three_pin_daisy_chain_routes_without_self_collision() {
         max_skew_nm: None,
         gap_tolerance_nm: None,
         max_uncoupled_nm: None,
+        ..Default::default()
     });
     let mut ir = BoardIr::from_spec(&spec).unwrap();
     let sum = route_board_ir(&mut ir, &RouteOptions::default()).unwrap();
@@ -1119,6 +1132,7 @@ fn multilayer_tight_gap_large_via_to_track_and_tht_drill_passes_drc() {
         max_skew_nm: None,
         gap_tolerance_nm: None,
         max_uncoupled_nm: Some(mm(8.0)),
+        ..Default::default()
     });
     let mut ir = BoardIr::from_spec(&spec).unwrap();
     let sum = route_board_ir(&mut ir, &RouteOptions::default()).unwrap();
@@ -1207,6 +1221,7 @@ fn prefilled_board_reroute_nets_keeps_coupled_pair_clean() {
         max_skew_nm: None,
         gap_tolerance_nm: None,
         max_uncoupled_nm: None,
+        ..Default::default()
     });
 
     let mut ir = BoardIr::from_spec(&spec).unwrap();
@@ -1279,6 +1294,7 @@ fn compile_repair_preserves_coupled_pair_and_reports_real_unconnected() {
         max_skew_nm: Some(um(100.0)),
         gap_tolerance_nm: None,
         max_uncoupled_nm: None,
+        ..Default::default()
     });
     let ir = BoardIr::from_spec(&spec).unwrap();
     let comp = compile_board(
@@ -1333,6 +1349,7 @@ fn compile_repair_preserves_coupled_pair_and_reports_real_unconnected() {
         max_skew_nm: None,
         gap_tolerance_nm: None,
         max_uncoupled_nm: None,
+        ..Default::default()
     });
     let mut open_ir = BoardIr::from_spec(&open_spec).unwrap();
     let sum = route_board_ir(
@@ -1381,6 +1398,7 @@ fn tight_max_uncoupled_skew_tuning_respects_diff_pair_gap() {
         max_skew_nm: Some(um(100.0)),
         gap_tolerance_nm: None,
         max_uncoupled_nm: Some(mm(1.5)),
+        ..Default::default()
     });
     let mut ir = BoardIr::from_spec(&spec).unwrap();
     let y_p = mm(10.0) + um(150.0);
@@ -1504,6 +1522,7 @@ fn locked_tight_gap_diff_pair_passes_preflight() {
         max_skew_nm: None,
         gap_tolerance_nm: None,
         max_uncoupled_nm: None,
+        ..Default::default()
     });
     let mut ir = BoardIr::from_spec(&spec).unwrap();
     route_board_ir(&mut ir, &RouteOptions::default()).unwrap();
@@ -1558,6 +1577,7 @@ fn validation_rejects_nonpositive_netclass_diff_params_and_untrimmed_rule_string
         max_skew_nm: None,
         gap_tolerance_nm: None,
         max_uncoupled_nm: None,
+        ..Default::default()
     });
     assert!(BoardIr::from_spec(&spec).is_err());
 
