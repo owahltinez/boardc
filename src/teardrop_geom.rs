@@ -98,13 +98,13 @@ impl PolyPadCrossSection {
             }
         }
         n_hits.sort_by(f64::total_cmp);
-        for pair in n_hits.chunks_exact(2) {
-            if pair[0] <= 1.0 && pair[1] >= -1.0 {
+        for &[lo, hi] in n_hits.as_chunks::<2>().0 {
+            if lo <= 1.0 && hi >= -1.0 {
                 return Some(Self {
                     d_exit,
                     u_base,
-                    n_lo: pair[0].min(0.0),
-                    n_hi: pair[1].max(0.0),
+                    n_lo: lo.min(0.0),
+                    n_hi: hi.max(0.0),
                 });
             }
         }
