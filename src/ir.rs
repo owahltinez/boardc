@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -583,7 +583,7 @@ pub struct FootprintDef {
     pub pin_labels: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Placement {
     pub refdes: String,
     #[serde(default)]
@@ -591,6 +591,8 @@ pub struct Placement {
     #[serde(default)]
     pub value: String,
     pub pos: Pt,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unplaced: bool,
     #[serde(default)]
     pub rot_deg: f64,
     #[serde(default)]
@@ -621,6 +623,82 @@ pub struct Placement {
     pub cpl_rotation_offset_deg: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height_nm: Option<Nm>,
+}
+
+#[derive(Deserialize)]
+struct PlacementRaw {
+    refdes: String,
+    #[serde(default)]
+    footprint: String,
+    #[serde(default)]
+    value: String,
+    #[serde(default)]
+    pos: Option<Pt>,
+    #[serde(default)]
+    unplaced: Option<bool>,
+    #[serde(default)]
+    rot_deg: f64,
+    #[serde(default)]
+    side: Side,
+    #[serde(default)]
+    locked: bool,
+    #[serde(default)]
+    allow_edge_overhang: bool,
+    #[serde(default)]
+    pin_nets: BTreeMap<String, String>,
+    #[serde(default)]
+    pin_types: BTreeMap<String, PinType>,
+    #[serde(default)]
+    pin_labels: BTreeMap<String, String>,
+    #[serde(default)]
+    subcircuit: Option<String>,
+    #[serde(default)]
+    mpn: Option<String>,
+    #[serde(default)]
+    lcsc: Option<String>,
+    #[serde(default)]
+    dnp: bool,
+    #[serde(default)]
+    exclude_from_bom: bool,
+    #[serde(default)]
+    exclude_from_pos: bool,
+    #[serde(default)]
+    cpl_rotation_offset_deg: f64,
+    #[serde(default)]
+    height_nm: Option<Nm>,
+}
+
+impl<'de> Deserialize<'de> for Placement {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = PlacementRaw::deserialize(deserializer)?;
+        let (pos, unplaced) = match (raw.pos, raw.unplaced) {
+            (None, None) => (Pt::default(), true),
+            (Some(p), None) => (p, false),
+            (p, Some(u)) => (p.unwrap_or_default(), u),
+        };
+        Ok(Self {
+            refdes: raw.refdes,
+            footprint: raw.footprint,
+            value: raw.value,
+            pos,
+            unplaced,
+            rot_deg: raw.rot_deg,
+            side: raw.side,
+            locked: raw.locked,
+            allow_edge_overhang: raw.allow_edge_overhang,
+            pin_nets: raw.pin_nets,
+            pin_types: raw.pin_types,
+            pin_labels: raw.pin_labels,
+            subcircuit: raw.subcircuit,
+            mpn: raw.mpn,
+            lcsc: raw.lcsc,
+            dnp: raw.dnp,
+            exclude_from_bom: raw.exclude_from_bom,
+            exclude_from_pos: raw.exclude_from_pos,
+            cpl_rotation_offset_deg: raw.cpl_rotation_offset_deg,
+            height_nm: raw.height_nm,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -861,6 +939,29 @@ impl Via {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViaSpanSpec {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    pub layers: (String, String),
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_dia_nm: Option<Nm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_drill_nm: Option<Nm>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub microvia: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedViaSpan {
+    pub lo: usize,
+    pub hi: usize,
+    pub layers: (String, String),
+    pub via_dia_nm: Nm,
+    pub via_drill_nm: Nm,
+    pub microvia: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NetClass {
     pub name: String,
@@ -872,6 +973,8 @@ pub struct NetClass {
     pub diff_pair_width_nm: Option<Nm>,
     #[serde(default)]
     pub diff_pair_gap_nm: Option<Nm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_layers: Option<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_current_ma: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -955,6 +1058,8 @@ pub struct DesignRules {
     pub max_top_height_nm: Option<Nm>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bottom_height_nm: Option<Nm>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub via_spans: Vec<ViaSpanSpec>,
 }
 
 impl Default for DesignRules {
@@ -984,6 +1089,7 @@ impl Default for DesignRules {
             paste_margin_nm: 0,
             max_top_height_nm: None,
             max_bottom_height_nm: None,
+            via_spans: Vec::new(),
         }
     }
 }
@@ -1504,6 +1610,141 @@ impl BoardIr {
             .map_or(self.rules.via_dia_nm, |c| c.via_dia_nm)
             .max(drill + 2 * self.rules.min_annular_ring_nm);
         (dia, drill)
+    }
+
+    pub fn has_custom_via_spans(&self) -> bool {
+        !self.rules.via_spans.is_empty()
+            || self.net_classes.values().any(|nc| nc.via_layers.is_some())
+    }
+
+    pub fn resolved_via_spans(&self, net: &str) -> Vec<ResolvedViaSpan> {
+        self.resolved_via_spans_with(net, &self.copper_layer_names())
+    }
+
+    pub fn resolved_via_spans_with(&self, net: &str, cu_layers: &[String]) -> Vec<ResolvedViaSpan> {
+        let (base_dia, base_drill) = self.net_via_dims(net);
+        if cu_layers.len() < 2 {
+            let l0 = cu_layers.first().cloned().unwrap_or_else(|| "F.Cu".into());
+            return vec![ResolvedViaSpan {
+                lo: 0,
+                hi: 0,
+                layers: (l0.clone(), l0),
+                via_dia_nm: base_dia,
+                via_drill_nm: base_drill,
+                microvia: false,
+            }];
+        }
+        let nc = self.net_class(net);
+        let non_default_nc = nc.is_some_and(|c| c.name != "Default");
+        let min_ring2 = self.rules.min_annular_ring_nm.saturating_mul(2);
+        let resolve_pair = |a: &str, b: &str| -> Option<(usize, usize)> {
+            let ia = cu_layers.iter().position(|l| l == a)?;
+            let ib = cu_layers.iter().position(|l| l == b)?;
+            (ia != ib).then_some((ia.min(ib), ia.max(ib)))
+        };
+        let make_span = |lo: usize, hi: usize, spec: Option<&ViaSpanSpec>| -> ResolvedViaSpan {
+            let (drill, dia, microvia) = if let Some(s) = spec {
+                let mut dr = s.via_drill_nm.unwrap_or(base_drill);
+                let mut d = s.via_dia_nm.unwrap_or(base_dia);
+                if !s.microvia && non_default_nc {
+                    if s.via_drill_nm.is_some() {
+                        dr = dr.max(base_drill);
+                    }
+                    if s.via_dia_nm.is_some() {
+                        d = d.max(base_dia);
+                    }
+                }
+                (dr, d.max(dr.saturating_add(min_ring2)), s.microvia)
+            } else {
+                (base_drill, base_dia, false)
+            };
+            ResolvedViaSpan {
+                lo,
+                hi,
+                layers: (cu_layers[lo].clone(), cu_layers[hi].clone()),
+                via_dia_nm: dia,
+                via_drill_nm: drill,
+                microvia,
+            }
+        };
+        let nc_bounds = nc
+            .and_then(|c| c.via_layers.as_ref())
+            .and_then(|(a, b)| resolve_pair(a, b));
+        if !self.rules.via_spans.is_empty() {
+            let mut spans: Vec<ResolvedViaSpan> = self
+                .rules
+                .via_spans
+                .iter()
+                .filter_map(|s| {
+                    let (lo, hi) = resolve_pair(&s.layers.0, &s.layers.1)?;
+                    if let Some((nlo, nhi)) = nc_bounds
+                        && (lo < nlo || hi > nhi)
+                    {
+                        return None;
+                    }
+                    Some(make_span(lo, hi, Some(s)))
+                })
+                .collect();
+            if !spans.is_empty() {
+                spans.sort_by_key(|s| (s.hi - s.lo, !s.microvia, s.via_dia_nm, s.lo, s.hi));
+                return spans;
+            }
+        }
+        if let Some((lo, hi)) = nc_bounds {
+            let matched = self
+                .rules
+                .via_spans
+                .iter()
+                .find(|s| resolve_pair(&s.layers.0, &s.layers.1) == Some((lo, hi)));
+            return vec![make_span(lo, hi, matched)];
+        }
+        vec![make_span(0, cu_layers.len() - 1, None)]
+    }
+
+    pub fn select_via_span_chain(
+        &self,
+        net: &str,
+        lo: usize,
+        hi: usize,
+    ) -> Option<Vec<ResolvedViaSpan>> {
+        self.select_via_span_chain_with(net, &self.copper_layer_names(), lo, hi)
+    }
+
+    pub fn select_via_span_chain_with(
+        &self,
+        net: &str,
+        cu_layers: &[String],
+        lo: usize,
+        hi: usize,
+    ) -> Option<Vec<ResolvedViaSpan>> {
+        let (lo, hi) = (lo.min(hi), lo.max(hi));
+        if lo == hi {
+            return None;
+        }
+        let spans = self.resolved_via_spans_with(net, cu_layers);
+        if let Some(single) = spans.iter().find(|s| s.lo <= lo && hi <= s.hi) {
+            return Some(vec![single.clone()]);
+        }
+        let mut queue: VecDeque<(usize, Vec<usize>)> = VecDeque::new();
+        let mut visited: HashSet<usize> = HashSet::new();
+        for (idx, s) in spans.iter().enumerate() {
+            if s.lo <= lo && s.hi > lo && visited.insert(s.hi) {
+                queue.push_back((s.hi, vec![idx]));
+            }
+        }
+        while let Some((cur_hi, path)) = queue.pop_front() {
+            for (idx, s) in spans.iter().enumerate() {
+                if s.lo == cur_hi && s.hi > cur_hi && visited.insert(s.hi) {
+                    let mut next_path = path.clone();
+                    next_path.push(idx);
+                    if s.hi >= hi {
+                        return Some(next_path.into_iter().map(|i| spans[i].clone()).collect());
+                    }
+                    queue.push_back((s.hi, next_path));
+                }
+            }
+        }
+        None
     }
 
     pub fn pair_clearance(&self, net_a: &str, net_b: &str, rule_override: Option<Nm>) -> Nm {

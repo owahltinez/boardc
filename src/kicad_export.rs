@@ -447,7 +447,18 @@ pub fn render_kicad_pcb(board: &BoardIr) -> String {
     let cu_layers = board.copper_layer_names();
     for via in &board.vias {
         let net_id = net_ids.get(&via.net).copied().unwrap_or(0);
-        let kind = if via.is_through_hole(&cu_layers, &board.layers) {
+        let v_span = crate::drc_scene::via_ply_span(via, &cu_layers, &board.layers);
+        let is_micro = board.rules.via_spans.iter().any(|s| {
+            s.microvia
+                && cu_layers
+                    .iter()
+                    .position(|l| l == &s.layers.0)
+                    .zip(cu_layers.iter().position(|l| l == &s.layers.1))
+                    .is_some_and(|(a, b)| (a.min(b), a.max(b)) == v_span)
+        });
+        let kind = if is_micro {
+            "micro "
+        } else if via.is_through_hole(&cu_layers, &board.layers) {
             ""
         } else {
             "blind "
@@ -617,17 +628,27 @@ pub fn render_kicad_pro(board: &BoardIr) -> String {
         }
         assignments.insert(net_name.clone(), json!([class_name]));
     }
+    let min_via_dia = r
+        .via_spans
+        .iter()
+        .filter_map(|s| s.via_dia_nm)
+        .fold(r.via_dia_nm, Nm::min);
+    let min_via_drill = r
+        .via_spans
+        .iter()
+        .filter_map(|s| s.via_drill_nm)
+        .fold(r.via_drill_nm, Nm::min);
     let mut rules_obj = serde_json::Map::from_iter([
         ("min_clearance".into(), json!(nm_to_mm(r.clearance_nm))),
         ("min_track_width".into(), json!(nm_to_mm(r.track_width_nm))),
-        ("min_via_diameter".into(), json!(nm_to_mm(r.via_dia_nm))),
+        ("min_via_diameter".into(), json!(nm_to_mm(min_via_dia))),
         (
             "min_via_annular_width".into(),
             json!(nm_to_mm(r.min_annular_ring_nm)),
         ),
         (
             "min_through_hole_diameter".into(),
-            json!(nm_to_mm(r.via_drill_nm)),
+            json!(nm_to_mm(min_via_drill)),
         ),
         (
             "min_hole_to_hole".into(),
@@ -648,6 +669,35 @@ pub fn render_kicad_pro(board: &BoardIr) -> String {
         ("min_connection".into(), json!(0.0)),
         ("min_resolved_spokes".into(), json!(1)),
     ]);
+    if !r.via_spans.is_empty() {
+        let has_microvia = r.via_spans.iter().any(|s| s.microvia);
+        rules_obj.insert("allow_blind_buried_vias".into(), json!(true));
+        rules_obj.insert("allow_microvias".into(), json!(has_microvia));
+        if has_microvia {
+            let min_micro_dia = r
+                .via_spans
+                .iter()
+                .filter(|s| s.microvia)
+                .map(|s| s.via_dia_nm.unwrap_or(r.via_dia_nm))
+                .min()
+                .unwrap_or(r.via_dia_nm);
+            let min_micro_drill = r
+                .via_spans
+                .iter()
+                .filter(|s| s.microvia)
+                .map(|s| s.via_drill_nm.unwrap_or(r.via_drill_nm))
+                .min()
+                .unwrap_or(r.via_drill_nm);
+            rules_obj.insert(
+                "min_microvia_diameter".into(),
+                json!(nm_to_mm(min_micro_dia)),
+            );
+            rules_obj.insert(
+                "min_microvia_drill".into(),
+                json!(nm_to_mm(min_micro_drill)),
+            );
+        }
+    }
     if let Some(v) = r.min_mask_bridge_nm {
         rules_obj.insert("solder_mask_min_width".into(), json!(nm_to_mm(v)));
     }

@@ -1022,6 +1022,7 @@ fn net_class_filters_and_ignore_route_respected() {
                 via_drill_nm: mm(0.2),
                 diff_pair_width_nm: None,
                 diff_pair_gap_nm: None,
+                via_layers: None,
                 max_current_ma: None,
                 max_temp_rise_c: None,
                 voltage_v: None,

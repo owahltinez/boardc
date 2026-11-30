@@ -733,6 +733,86 @@ pub(crate) fn validate_stackup(stackup: &Stackup, layer_count: usize) -> Result<
     Ok(())
 }
 
+pub(crate) fn validate_via_spans(
+    rules: &DesignRules,
+    net_classes: &BTreeMap<String, NetClass>,
+    cu_layers: &[String],
+) -> Result<(), String> {
+    let min_ring_2x = rules.min_annular_ring_nm.saturating_mul(2);
+    let mut seen: HashSet<(usize, usize)> = HashSet::new();
+    for (i, s) in rules.via_spans.iter().enumerate() {
+        let label = if s.name.is_empty() {
+            format!("via_spans[{i}]")
+        } else {
+            format!("via_spans[{i}] ('{}')", s.name)
+        };
+        let Some(i0) = cu_layers.iter().position(|l| l == &s.layers.0) else {
+            return Err(format!(
+                "{label} references unknown copper layer '{}'",
+                s.layers.0
+            ));
+        };
+        let Some(i1) = cu_layers.iter().position(|l| l == &s.layers.1) else {
+            return Err(format!(
+                "{label} references unknown copper layer '{}'",
+                s.layers.1
+            ));
+        };
+        if i0 == i1 {
+            return Err(format!(
+                "{label} layers '{}' and '{}' must be distinct",
+                s.layers.0, s.layers.1
+            ));
+        }
+        let (lo, hi) = (i0.min(i1), i0.max(i1));
+        if !seen.insert((lo, hi)) {
+            return Err(format!(
+                "{label} duplicates span ({}, {})",
+                cu_layers[lo], cu_layers[hi]
+            ));
+        }
+        if s.microvia && hi - lo != 1 {
+            return Err(format!(
+                "{label} microvia span ({}, {}) must connect adjacent layers",
+                s.layers.0, s.layers.1
+            ));
+        }
+        if s.via_dia_nm.is_some_and(|d| d <= 0) {
+            return Err(format!("{label} via_dia_nm must be > 0"));
+        }
+        if s.via_drill_nm.is_some_and(|d| d <= 0) {
+            return Err(format!("{label} via_drill_nm must be > 0"));
+        }
+        let eff_drill = s.via_drill_nm.unwrap_or(rules.via_drill_nm);
+        let eff_dia = s.via_dia_nm.unwrap_or(rules.via_dia_nm);
+        if eff_dia <= eff_drill || eff_dia < eff_drill.saturating_add(min_ring_2x) {
+            return Err(format!(
+                "{label} via_dia_nm ({eff_dia}) must exceed drill ({eff_drill}) by at least 2 * min_annular_ring_nm ({min_ring_2x})"
+            ));
+        }
+    }
+    for (name, nc) in net_classes {
+        if let Some((ref a, ref b)) = nc.via_layers {
+            let Some(i0) = cu_layers.iter().position(|l| l == a) else {
+                return Err(format!(
+                    "net_class '{name}' via_layers references unknown copper layer '{a}'"
+                ));
+            };
+            let Some(i1) = cu_layers.iter().position(|l| l == b) else {
+                return Err(format!(
+                    "net_class '{name}' via_layers references unknown copper layer '{b}'"
+                ));
+            };
+            if i0 == i1 {
+                return Err(format!(
+                    "net_class '{name}' via_layers '{a}' and '{b}' must be distinct"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_via_stitching(
     specs: &[ViaStitchSpec],
     cu_layers: &[String],
@@ -831,11 +911,14 @@ pub(crate) fn validate_teardrops(cfg: &TeardropConfig) -> Result<(), String> {
 }
 
 pub fn validate_board_ir_pins(ir: &BoardIr, path: &Path) -> Result<(), String> {
+    let cu_layers = ir.copper_layer_names();
     validate_optional_rule_clearances(&ir.rules)
+        .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
+    validate_via_spans(&ir.rules, &ir.net_classes, &cu_layers)
         .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
     validate_via_stitching(
         &ir.via_stitching,
-        &ir.copper_layer_names(),
+        &cu_layers,
         &ir.rules,
         &ir.net_classes,
         &ir.nets,
@@ -888,6 +971,13 @@ pub fn validate_board_ir_pins(ir: &BoardIr, path: &Path) -> Result<(), String> {
             .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
     }
     for p in &ir.placements {
+        if p.locked && p.unplaced {
+            return Err(format!(
+                "board IR '{}' placement '{}' cannot be both locked and unplaced",
+                path.display(),
+                p.refdes
+            ));
+        }
         if let Some(h) = p.height_nm {
             validate_height_nm(&format!("placement '{}'", p.refdes), "height_nm", h)
                 .map_err(|e| format!("board IR '{}': {e}", path.display()))?;

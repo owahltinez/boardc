@@ -957,6 +957,7 @@ mod tests {
                 via_drill_nm: 200_000,
                 diff_pair_width_nm: None,
                 diff_pair_gap_nm: None,
+                via_layers: None,
                 max_current_ma: None,
                 max_temp_rise_c: None,
                 voltage_v: None,

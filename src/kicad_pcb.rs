@@ -841,6 +841,7 @@ fn parse_placed_footprint(
         footprint: fp_key,
         value,
         pos,
+        unplaced: false,
         rot_deg: rot_deg.rem_euclid(360.0),
         side,
         locked: has_flag(node, "locked"),

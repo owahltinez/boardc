@@ -156,6 +156,9 @@ enum Command {
         /// Bounded post-route hotspot auto-repair passes before final zone fill and length tuning.
         #[arg(long, default_value_t = 0)]
         repair_passes: usize,
+        /// Run global wirelength-driven floorplanning over all unlocked placements.
+        #[arg(long)]
+        floorplan: bool,
         #[command(flatten)]
         route: RouteArgs,
         #[arg(long)]
@@ -169,13 +172,22 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Run deterministic placement legalizer and power-via solver.
+    /// Run global floorplanner, deterministic placement legalizer, and power-via solver.
     Place {
         input: PathBuf,
         #[arg(short, long)]
         out: Option<PathBuf>,
         #[arg(long)]
         power_vias: bool,
+        /// Run global wirelength-driven floorplanning over all unlocked placements.
+        #[arg(long)]
+        floorplan: bool,
+        /// Iteration budget factor for global floorplanner simulated annealing.
+        #[arg(long, default_value_t = boardc::place::DEFAULT_FLOORPLAN_ITERS)]
+        floorplan_iters: usize,
+        /// Deterministic seed for global floorplanner simulated annealing.
+        #[arg(long, default_value_t = boardc::place::DEFAULT_FLOORPLAN_SEED)]
+        floorplan_seed: u64,
         #[arg(long)]
         json: bool,
     },
@@ -556,16 +568,22 @@ fn run(cli: Cli) -> Result<(), String> {
             no_cache,
             fail_on_preflight,
             repair_passes,
+            floorplan,
             route,
             json,
         } => {
             let ir = load_board_input(&input)?;
+            let place = PlaceOptions {
+                floorplan,
+                ..Default::default()
+            };
             let cfg = BuildOptions {
                 out_dir,
                 cache_dir,
                 use_cache: !no_cache,
                 fail_on_preflight,
                 repair_passes,
+                place,
                 route: route.into_options(),
                 ..Default::default()
             };
@@ -641,10 +659,19 @@ fn run(cli: Cli) -> Result<(), String> {
             input,
             out,
             power_vias,
+            floorplan,
+            floorplan_iters,
+            floorplan_seed,
             json,
         } => {
             let mut ir = load_board_input(&input)?;
-            let place_report = legalize_placement(&mut ir, &PlaceOptions::default())?;
+            let place_cfg = PlaceOptions {
+                floorplan,
+                floorplan_iters,
+                floorplan_seed,
+                ..Default::default()
+            };
+            let place_report = legalize_placement(&mut ir, &place_cfg)?;
             let power_via_report = if power_vias {
                 Some(solve_power_vias(&mut ir, &PowerViaOptions::default())?)
             } else {
@@ -668,8 +695,18 @@ fn run(cli: Cli) -> Result<(), String> {
                     "place report",
                 )?;
             } else {
+                let fp_info = if place_report.floorplanned_count > 0 {
+                    format!(
+                        ", {} floorplanned (HPWL {} -> {} nm)",
+                        place_report.floorplanned_count,
+                        place_report.initial_hpwl_nm.unwrap_or(0),
+                        place_report.final_hpwl_nm.unwrap_or(0)
+                    )
+                } else {
+                    String::new()
+                };
                 println!(
-                    "Place {}: {}/{} fixed, {} moved, {} unresolvable ({}ms)",
+                    "Place {}: {}/{} fixed, {} moved, {} unresolvable{fp_info} ({}ms)",
                     if place_report.ok { "OK" } else { "FAILED" },
                     place_report.fixed_count,
                     place_report.total_placements,

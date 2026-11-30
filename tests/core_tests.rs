@@ -223,6 +223,7 @@ fn json_and_toml_spec_roundtrip_and_board_ir_io() {
             via_drill_nm: mm(0.3),
             diff_pair_width_nm: None,
             diff_pair_gap_nm: None,
+            via_layers: None,
             max_current_ma: None,
             max_temp_rise_c: None,
             voltage_v: None,

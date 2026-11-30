@@ -4,12 +4,19 @@ use crate::ir::{BoardIr, Nm, Pt};
 use crate::place_legalize;
 use crate::place_vias;
 
+pub const DEFAULT_FLOORPLAN_ITERS: usize = 200;
+pub const DEFAULT_FLOORPLAN_SEED: u64 = 0x5EED_6200;
+
 /// Configuration for `legalize_placement`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PlaceOptions {
     pub grid_step_nm: Nm,
     pub max_search_radius_nm: Nm,
     pub allow_rotation: bool,
+    pub floorplan: bool,
+    pub floorplan_iters: usize,
+    pub floorplan_seed: u64,
 }
 
 impl Default for PlaceOptions {
@@ -18,6 +25,9 @@ impl Default for PlaceOptions {
             grid_step_nm: 200_000,
             max_search_radius_nm: 20_000_000,
             allow_rotation: true,
+            floorplan: false,
+            floorplan_iters: DEFAULT_FLOORPLAN_ITERS,
+            floorplan_seed: DEFAULT_FLOORPLAN_SEED,
         }
     }
 }
@@ -56,6 +66,12 @@ pub struct UnresolvablePlacement {
 pub struct PlaceReport {
     pub total_placements: usize,
     pub fixed_count: usize,
+    #[serde(default)]
+    pub floorplanned_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_hpwl_nm: Option<Nm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_hpwl_nm: Option<Nm>,
     pub moved_parts: Vec<MovedPart>,
     pub cap_proximity: Vec<CapProximityStatus>,
     pub unresolvable: Vec<UnresolvablePlacement>,
@@ -102,6 +118,8 @@ pub struct SolvedViaDrop {
     pub is_thermal: bool,
     pub is_pofv: bool,
     pub stub_len_nm: Nm,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layers: Option<(String, String)>,
 }
 
 /// Plane-net SMD pad that could not receive a legal via drop.

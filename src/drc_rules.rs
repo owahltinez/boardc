@@ -1,7 +1,7 @@
 use crate::drc::{Severity, Violation, ViolationKind};
 use crate::drc_scene::{
     BoardEdgeIndex, ClearanceHit, DrcInputs, DrillItem, PadItem, PourItem, TeardropItem, TrackItem,
-    ViaItem, push_clearance_violation,
+    ViaItem, ply_spans_overlap, push_clearance_violation,
 };
 use crate::drc_voltage::{VoltageCtx, VoltageHit};
 use crate::geom::{EPS_NM, GridQueryScratch, SpatialGrid};
@@ -86,8 +86,7 @@ pub(crate) fn check_drill_rules(
             }
             let db = &drills[j];
             if !db.bbox.intersects(da_exp)
-                || (use_mask && (da.layer_mask & db.layer_mask) == 0)
-                || (!use_mask && !da.layers.iter().any(|l| db.layers.contains(l)))
+                || !ply_spans_overlap(da.ply_span, db.ply_span, cu_layers.len())
             {
                 continue;
             }

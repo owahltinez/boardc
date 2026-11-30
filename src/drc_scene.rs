@@ -3,7 +3,7 @@ use crate::geom::{
     SpatialGrid, local_to_board, pad_copper_layers, pad_drill_world_shape, pad_to_world_shape,
     point_in_polygon, point_to_polygon_dist, remap_layer_for_side,
 };
-use crate::ir::{BBoxNm, BoardIr, KeepoutKind, Nm, PadKind, PadShape, PourPoly, Pt};
+use crate::ir::{BBoxNm, BoardIr, KeepoutKind, LayerDef, Nm, PadKind, PadShape, PourPoly, Pt, Via};
 use crate::poly_index::{IndexedPour, IndexedRing};
 use crate::shapes::ResolvedShape;
 use crate::zone_scene::match_pour_specs;
@@ -34,6 +34,51 @@ pub(crate) fn all_cu_mask(cu_layers: &[String]) -> u64 {
         u64::MAX
     } else {
         (1u64 << cu_layers.len()) - 1
+    }
+}
+
+#[inline]
+pub(crate) fn ply_spans_overlap(
+    a: (usize, usize),
+    b: (usize, usize),
+    cu_layers_len: usize,
+) -> bool {
+    if cu_layers_len <= 1 {
+        return true;
+    }
+    a.0.max(b.0) < a.1.min(b.1)
+}
+
+#[inline]
+pub(crate) fn cu_spans_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
+    a.0.max(b.0) <= a.1.min(b.1)
+}
+
+pub(crate) fn via_ply_span(via: &Via, cu_layers: &[String], layers: &[LayerDef]) -> (usize, usize) {
+    if cu_layers.is_empty() {
+        return (0, 0);
+    }
+    if via.layers.0 == "*.Cu" || via.layers.1 == "*.Cu" {
+        return (0, cu_layers.len() - 1);
+    }
+    if let (Some(c0), Some(c1)) = (
+        cu_layers.iter().position(|l| l == &via.layers.0),
+        cu_layers.iter().position(|l| l == &via.layers.1),
+    ) {
+        return (c0.min(c1), c0.max(c1));
+    }
+    let mut lo = usize::MAX;
+    let mut hi = 0usize;
+    for (i, l) in cu_layers.iter().enumerate() {
+        if Via::layers_touch(&via.layers, l, layers) {
+            lo = lo.min(i);
+            hi = hi.max(i);
+        }
+    }
+    if lo <= hi {
+        (lo, hi)
+    } else {
+        (0, cu_layers.len() - 1)
     }
 }
 
@@ -134,6 +179,7 @@ pub(crate) struct DrillItem {
     pub is_npth: bool,
     pub layers: Vec<String>,
     pub layer_mask: u64,
+    pub ply_span: (usize, usize),
     pub bbox: BBoxNm,
     pub pad_idx: Option<usize>,
     pub via_idx: Option<usize>,
@@ -432,6 +478,7 @@ pub(crate) fn collect_drills(
 ) -> Vec<DrillItem> {
     let mut drills = Vec::new();
     let full_cu_mask = all_cu_mask(cu_layers);
+    let full_ply_span = (0, cu_layers.len().saturating_sub(1));
     for (i, pad) in pads.iter().enumerate() {
         if let Some(shape) = &pad.drill_shape {
             let is_npth = pad.kind == PadKind::Npth;
@@ -443,6 +490,7 @@ pub(crate) fn collect_drills(
                 is_npth,
                 layers: cu_layers.to_vec(),
                 layer_mask: full_cu_mask,
+                ply_span: full_ply_span,
                 bbox: shape.bbox(),
                 pad_idx: Some(i),
                 via_idx: None,
@@ -459,6 +507,7 @@ pub(crate) fn collect_drills(
             let r = via.drill / 2;
             let raw_via = &board.vias[i];
             let layers = raw_via.spanned_layers(cu_layers, &board.layers);
+            let ply_span = via_ply_span(raw_via, cu_layers, &board.layers);
             let shape = ResolvedShape::Circle {
                 center: via.pos,
                 radius: r,
@@ -471,6 +520,7 @@ pub(crate) fn collect_drills(
                 shape,
                 is_npth: false,
                 layer_mask: via.layer_mask,
+                ply_span,
                 layers,
                 pad_idx: None,
                 via_idx: Some(i),

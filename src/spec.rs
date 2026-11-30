@@ -26,7 +26,8 @@ use crate::spec_validate::{
     validate_diff_pairs, validate_graphics, validate_height_nm, validate_impedance_board_refs,
     validate_impedance_rules, validate_keepouts, validate_models, validate_net_classes,
     validate_nets, validate_optional_rule_clearances, validate_pads,
-    validate_pin_types_for_footprint, validate_stackup, validate_teardrops, validate_via_stitching,
+    validate_pin_types_for_footprint, validate_stackup, validate_teardrops, validate_via_spans,
+    validate_via_stitching,
 };
 
 fn default_one() -> usize {
@@ -642,6 +643,12 @@ impl BoardIr {
         }
 
         for p in &placements {
+            if p.locked && p.unplaced {
+                return Err(format!(
+                    "placement '{}' cannot be both locked and unplaced",
+                    p.refdes
+                ));
+            }
             if let Some(h) = p.height_nm {
                 validate_height_nm(&format!("placement '{}'", p.refdes), "height_nm", h)?;
             }
@@ -669,6 +676,7 @@ impl BoardIr {
             );
         }
         validate_optional_rule_clearances(&spec.rules)?;
+        validate_via_spans(&spec.rules, &spec.net_classes, &copper_layers)?;
         validate_via_stitching(
             &spec.via_stitching,
             &copper_layers,

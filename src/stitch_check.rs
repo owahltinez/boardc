@@ -1,4 +1,4 @@
-use crate::drc_scene::NetClearance;
+use crate::drc_scene::{NetClearance, ply_spans_overlap, via_ply_span};
 use crate::electrical::is_outer_layer;
 use crate::geom::{EPS_NM, GridQueryScratch, pad_query_bbox, point_in_polygon};
 use crate::ir::{
@@ -175,12 +175,15 @@ fn check_copper_clear(
         }
     }
 
+    let stitch_ply_span = (0, ctx.cu_layers.len().saturating_sub(1));
     let min_same_center = (spec.pitch_nm as f64 * 0.5) - EPS_NM;
     let check_via = |other: &Via, o_clr: NetClearance| -> bool {
         let (other_r, other_dr) = (other.diameter / 2, other.drill / 2);
         let dist_c = pos.dist(other.pos);
-        if dist_c - ((via_drill / 2 + other_dr) as f64)
-            < board.rules.hole_to_hole_nm as f64 - EPS_NM
+        let other_ply = via_ply_span(other, ctx.cu_layers, &board.layers);
+        if ply_spans_overlap(stitch_ply_span, other_ply, ctx.cu_layers.len())
+            && dist_c - ((via_drill / 2 + other_dr) as f64)
+                < board.rules.hole_to_hole_nm as f64 - EPS_NM
         {
             return false;
         }

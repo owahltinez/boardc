@@ -33,7 +33,7 @@ use crate::svg::write_board_svgs;
 use crate::teardrops::{TeardropReport, generate_teardrops};
 use crate::zones::{ZoneChoke, ZoneReport, fill_zones};
 
-const CACHE_SCHEMA: &str = "v19";
+const CACHE_SCHEMA: &str = "v20";
 static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Pipeline stage identifier in execution order.
@@ -249,6 +249,14 @@ struct PlaceKeyInput<'a> {
     vias: &'a [Via],
     cap_proximity: &'a [CapProximityRule],
     bga_shadows: &'a [BgaShadowRule],
+    max_top_height_nm: Option<Nm>,
+    max_bottom_height_nm: Option<Nm>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    max_lengths: &'a [MaxLengthRule],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    match_groups: &'a [MatchGroupRule],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    diff_pairs: &'a [DiffPairRule],
     cfg: &'a PlaceOptions,
 }
 
@@ -468,6 +476,8 @@ pub fn compile_board(mut board: BoardIr, cfg: &BuildOptions) -> Result<BuildRepo
     let mut stages = Vec::with_capacity(6);
 
     // 1. Place (legalize movable placements if any exist).
+    let floorplan_active =
+        cfg.place.floorplan || board.placements.iter().any(|p| p.unplaced && !p.locked);
     let place_key = content_hash_hex(&PlaceKeyInput {
         schema: CACHE_SCHEMA,
         outline: &board.outline,
@@ -489,6 +499,23 @@ pub fn compile_board(mut board: BoardIr, cfg: &BuildOptions) -> Result<BuildRepo
         vias: &board.vias,
         cap_proximity: &board.constraints.cap_proximity,
         bga_shadows: &board.constraints.bga_shadows,
+        max_top_height_nm: board.rules.max_top_height_nm,
+        max_bottom_height_nm: board.rules.max_bottom_height_nm,
+        max_lengths: if floorplan_active {
+            &board.constraints.max_lengths
+        } else {
+            &[]
+        },
+        match_groups: if floorplan_active {
+            &board.constraints.match_groups
+        } else {
+            &[]
+        },
+        diff_pairs: if floorplan_active {
+            &board.constraints.diff_pairs
+        } else {
+            &[]
+        },
         cfg: &cfg.place,
     })?;
     let place_cache = run_cached_stage(
@@ -849,6 +876,7 @@ mod tests {
                 via_drill_nm: 200_000,
                 diff_pair_width_nm: None,
                 diff_pair_gap_nm: None,
+                via_layers: None,
                 max_current_ma: None,
                 max_temp_rise_c: None,
                 voltage_v: None,

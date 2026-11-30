@@ -2,7 +2,7 @@ use crate::drc_layout::keepout_matches_layer;
 use crate::drc_mask::MaskIndex;
 use crate::drc_scene::{
     BoardEdgeIndex, KeepoutItem, PadItem, PourItem, collect_keepouts, collect_pads, collect_pours,
-    compute_max_clearance,
+    compute_max_clearance, ply_spans_overlap, via_ply_span,
 };
 use crate::geom::{
     EPS_NM, GridQueryScratch, SpatialGrid, pad_query_bbox, point_in_polygon, point_to_segment_dist,
@@ -47,15 +47,18 @@ fn via_bbox(v: &Via) -> BBoxNm {
 
 pub(crate) fn via_clears_via(
     board: &BoardIr,
-    (net_a, pos_a, dia_a, drill_a): (&str, Pt, Nm, Nm),
-    (net_b, pos_b, dia_b, drill_b): (&str, Pt, Nm, Nm),
-    (h2h, hole_clr): (Nm, Nm),
+    (net_a, pos_a, dia_a, drill_a, ply_a): (&str, Pt, Nm, Nm, (usize, usize)),
+    (net_b, pos_b, dia_b, drill_b, ply_b): (&str, Pt, Nm, Nm, (usize, usize)),
+    (h2h, hole_clr, cu_layers_len): (Nm, Nm, usize),
 ) -> bool {
     let dist_c = pos_a.dist(pos_b);
-    if dist_c - ((drill_a + drill_b) as f64 * 0.5) < h2h as f64 - EPS_NM {
+    if ply_spans_overlap(ply_a, ply_b, cu_layers_len)
+        && dist_c - ((drill_a + drill_b) as f64 * 0.5) < h2h as f64 - EPS_NM
+    {
         return false;
     }
-    if same_named_net(net_a, net_b) {
+    let shares_cu = cu_layers_len <= 1 || ply_a.0.max(ply_b.0) <= ply_a.1.min(ply_b.1);
+    if !shares_cu || same_named_net(net_a, net_b) {
         return true;
     }
     let req = board.pair_clearance(net_a, net_b, board.rules.via_to_via_nm);
@@ -299,7 +302,9 @@ impl<'a> DiffScene<'a> {
             .query_with(q_bb, &mut self.scratch, &mut self.cands);
         for &vi in &self.cands {
             let v = &self.vias[vi];
-            if !is_corridor && same_named_net(pos_net, &v.net) {
+            if (!is_corridor && same_named_net(pos_net, &v.net))
+                || !v.touches_layer(layer, &self.board.layers)
+            {
                 continue;
             }
             let req = net_pair_clr(&v.net, self.board.rules.via_to_track_nm);
@@ -363,7 +368,14 @@ impl<'a> DiffScene<'a> {
         true
     }
 
-    pub(crate) fn single_via_clean(&mut self, net: &str, pos: Pt, dia: Nm, drill: Nm) -> bool {
+    pub(crate) fn single_via_clean(
+        &mut self,
+        net: &str,
+        pos: Pt,
+        dia: Nm,
+        drill: Nm,
+        ply_span: (usize, usize),
+    ) -> bool {
         let shape = ResolvedShape::Circle {
             center: pos,
             radius: dia / 2,
@@ -372,11 +384,24 @@ impl<'a> DiffScene<'a> {
         if !self.clears_edge(&shape) {
             return false;
         }
+        let n_cu = self.cu_layers.len();
+        let lo = ply_span.0.min(n_cu.saturating_sub(1));
+        let hi = ply_span.1.min(n_cu.saturating_sub(1));
+        let span_layers = if n_cu > 0 {
+            &self.cu_layers[lo..=hi]
+        } else {
+            &[]
+        };
         self.keepout_grid
             .query_with(via_bb, &mut self.scratch, &mut self.cands);
         for &ki in &self.cands {
             let ko = &self.keepouts[ki];
             if ko.kind.blocks_vias()
+                && (ko.layers.is_empty()
+                    || ko
+                        .layers
+                        .iter()
+                        .any(|l| l == "*.Cu" || span_layers.iter().any(|cl| cl == l)))
                 && (point_in_polygon(pos, &ko.poly)
                     || ko.shape.dist_to_circle(pos, dia / 2) < -EPS_NM)
             {
@@ -405,8 +430,12 @@ impl<'a> DiffScene<'a> {
                 }
                 continue;
             }
+            let shares_cu = span_layers
+                .iter()
+                .any(|cl| pad.layers.iter().any(|l| l == cl));
             if same_named_net(net, &pad.net) {
-                if pad.kind == PadKind::Smd
+                if shares_cu
+                    && pad.kind == PadKind::Smd
                     && !self.board.rules.via_at_smd
                     && pad.min_dim_nm < 1_500_000
                     && pad.shape.dist_to_circle(pos, drill / 2) < -EPS_NM
@@ -415,18 +444,20 @@ impl<'a> DiffScene<'a> {
                 }
                 continue;
             }
-            let rule_ov = (pad.kind == PadKind::Smd)
-                .then_some(self.board.rules.via_to_smd_nm)
-                .flatten();
-            let req = self.board.pair_clearance(net, &pad.net, rule_ov);
-            if via_bb.expand(req).intersects(pad.bbox)
-                && pad.shape.dist_to_circle(pos, dia / 2) < req as f64 - EPS_NM
-            {
-                return false;
-            }
             let d_req = self.board.pair_clearance(net, &pad.net, None).max(hole_clr);
-            if pad.shape.dist_to_circle(pos, drill / 2) < d_req as f64 - EPS_NM {
-                return false;
+            if shares_cu {
+                let rule_ov = (pad.kind == PadKind::Smd)
+                    .then_some(self.board.rules.via_to_smd_nm)
+                    .flatten();
+                let req = self.board.pair_clearance(net, &pad.net, rule_ov);
+                if via_bb.expand(req).intersects(pad.bbox)
+                    && pad.shape.dist_to_circle(pos, dia / 2) < req as f64 - EPS_NM
+                {
+                    return false;
+                }
+                if pad.shape.dist_to_circle(pos, drill / 2) < d_req as f64 - EPS_NM {
+                    return false;
+                }
             }
             if pad.kind == PadKind::Tht
                 && let Some(ref dshape) = pad.drill_shape
@@ -440,7 +471,7 @@ impl<'a> DiffScene<'a> {
             .query_with(q_bb, &mut self.scratch, &mut self.cands);
         for &ti in &self.cands {
             let tr = &self.tracks[ti];
-            if same_named_net(net, &tr.net) {
+            if same_named_net(net, &tr.net) || !span_layers.iter().any(|cl| cl == &tr.layer) {
                 continue;
             }
             if via_bb.expand(self.max_clr).intersects(track_bbox(tr))
@@ -459,20 +490,26 @@ impl<'a> DiffScene<'a> {
             .query_with(q_bb, &mut self.scratch, &mut self.cands);
         for &vi in &self.cands {
             let v = &self.vias[vi];
+            let v_ply = via_ply_span(v, &self.cu_layers, &self.board.layers);
             if !via_clears_via(
                 self.board,
-                (net, pos, dia, drill),
-                (&v.net, v.pos, v.diameter, v.drill),
-                (h2h, hole_clr),
+                (net, pos, dia, drill, ply_span),
+                (&v.net, v.pos, v.diameter, v.drill, v_ply),
+                (h2h, hole_clr, n_cu),
             ) {
                 return false;
             }
         }
 
         if let Some(m2c) = self.mask_to_copper {
-            for mg in [self.top_masks.as_ref(), self.bot_masks.as_ref()]
-                .into_iter()
-                .flatten()
+            let check_top = ply_span.0 == 0;
+            let check_bot = n_cu > 0 && ply_span.1 + 1 == n_cu;
+            for mg in [
+                check_top.then_some(self.top_masks.as_ref()).flatten(),
+                check_bot.then_some(self.bot_masks.as_ref()).flatten(),
+            ]
+            .into_iter()
+            .flatten()
             {
                 if mg.collides(
                     &shape,
@@ -576,12 +613,14 @@ pub(crate) fn verify_emitted_pair(
         }
     }
     for v in vias {
-        if !scene.single_via_clean(&v.net, v.pos, v.diameter, v.drill) {
+        let v_ply = via_ply_span(v, &scene.cu_layers, &scene.board.layers);
+        if !scene.single_via_clean(&v.net, v.pos, v.diameter, v.drill, v_ply) {
             return false;
         }
     }
     let hole_clr = scene.board.rules.effective_hole_clearance_nm();
     let h2h = scene.board.rules.hole_to_hole_nm;
+    let n_cu = scene.cu_layers.len();
 
     for pt in &pos_tracks {
         for nt in &neg_tracks {
@@ -596,18 +635,21 @@ pub(crate) fn verify_emitted_pair(
         }
     }
     for (i, va) in vias.iter().enumerate() {
+        let va_ply = via_ply_span(va, &scene.cu_layers, &scene.board.layers);
         for vb in vias.iter().skip(i + 1) {
+            let vb_ply = via_ply_span(vb, &scene.cu_layers, &scene.board.layers);
             if !via_clears_via(
                 scene.board,
-                (&va.net, va.pos, va.diameter, va.drill),
-                (&vb.net, vb.pos, vb.diameter, vb.drill),
-                (h2h, hole_clr),
+                (&va.net, va.pos, va.diameter, va.drill, va_ply),
+                (&vb.net, vb.pos, vb.diameter, vb.drill, vb_ply),
+                (h2h, hole_clr, n_cu),
             ) {
                 return false;
             }
         }
         for tr in tracks {
             if tr.net != va.net
+                && va.touches_layer(&tr.layer, &scene.board.layers)
                 && !via_clears_track(
                     scene.board,
                     (&va.net, va.pos, va.diameter, va.drill),

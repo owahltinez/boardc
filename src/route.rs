@@ -21,9 +21,12 @@ use crate::geom::{EPS_NM, SpatialGrid};
 use crate::ir::{BoardIr, Nm, PourPoly, Pt, Track, Via, nm_to_um, um};
 use crate::poly_index::IndexedPour;
 pub use crate::route_bridge::to_viahop_board;
-use crate::route_bridge::{pt_from_viahop, pt_to_viahop, via_spanned_indices};
+use crate::route_bridge::{
+    pt_from_viahop, pt_to_viahop, to_viahop_board_with_layers, via_spanned_indices,
+};
 use crate::route_diff::route_diff_pairs;
-use crate::spec_validate::validate_diff_pairs;
+use crate::route_spans::{apply_post_route_via_spans, plan_span_phases};
+use crate::spec_validate::{validate_diff_pairs, validate_via_spans};
 use crate::tune::{TuneOptions, tune_match_groups};
 
 fn serialize_sorted_set<S: Serializer>(set: &HashSet<String>, ser: S) -> Result<S::Ok, S::Error> {
@@ -199,11 +202,14 @@ fn write_routes_to_board(board: &mut BoardIr, vboard: &ViahopBoard, routes: &[Ne
         .vias
         .retain(|v| v.locked || v.net.is_empty() || is_net_ignored(vboard, &v.net));
 
+    let mut target_nets = HashSet::new();
+    let mut new_vias = Vec::new();
     for nr in routes {
         let net_name = &vboard.nets[nr.net_id].name;
         if vboard.nets[nr.net_id].ignored {
             continue;
         }
+        target_nets.insert(net_name.clone());
         for seg in &nr.segments {
             let a = pt_from_viahop(seg.a);
             let b = pt_from_viahop(seg.b);
@@ -240,7 +246,7 @@ fn write_routes_to_board(board: &mut BoardIr, vboard: &ViahopBoard, routes: &[Ne
                 .get(hi)
                 .cloned()
                 .unwrap_or_else(|| "B.Cu".into());
-            board.vias.push(Via {
+            new_vias.push(Via {
                 net: net_name.clone(),
                 pos: pt_from_viahop(via.pos),
                 diameter: um(via.radius * 2.0),
@@ -251,6 +257,7 @@ fn write_routes_to_board(board: &mut BoardIr, vboard: &ViahopBoard, routes: &[Ne
             });
         }
     }
+    apply_post_route_via_spans(board, &target_nets, new_vias);
 }
 
 const MAX_STUB_LEN_NM: Nm = 80_000;
@@ -462,7 +469,7 @@ fn count_routed_copper(board: &BoardIr, pred: impl Fn(&str) -> bool) -> (usize, 
     let mut segs = 0usize;
     let mut len_um = 0.0_f64;
     for t in &board.tracks {
-        if !t.locked && pred(&t.net) {
+        if !t.locked && !t.net.is_empty() && pred(&t.net) {
             segs += 1;
             len_um += t.a.dist(t.b) / 1000.0;
         }
@@ -470,9 +477,97 @@ fn count_routed_copper(board: &BoardIr, pred: impl Fn(&str) -> bool) -> (usize, 
     let vias = board
         .vias
         .iter()
-        .filter(|v| !v.locked && pred(&v.net))
+        .filter(|v| !v.locked && !v.net.is_empty() && pred(&v.net))
         .count();
     (segs, vias, len_um)
+}
+
+#[derive(Default)]
+struct PhaseAccum {
+    passes_run: usize,
+    starts_run: usize,
+    drc_violations: usize,
+    length_violations: usize,
+    dense_bga_pads: usize,
+    pofv_capable_pads: usize,
+    grid_step_um: f64,
+    stopped_early: bool,
+    elapsed_ms: u128,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_viahop_phase(
+    board: &mut BoardIr,
+    vboard: &ViahopBoard,
+    cfg: &RouteOptions,
+    phase_ignored: HashSet<String>,
+    reroute_nets: Option<HashSet<String>>,
+    length_constraints: LengthConstraints,
+    timeout_secs: Option<u64>,
+    use_initial: bool,
+    stop_flag: Option<Arc<AtomicBool>>,
+    acc: &mut PhaseAccum,
+) {
+    let initial_routes = use_initial.then(|| build_initial_routes(board, vboard));
+    let rcfg = RouterConfig {
+        max_passes: cfg.max_passes,
+        ignored_nets: phase_ignored,
+        via_at_smd: cfg.via_at_smd,
+        hole_to_hole_um: Some(vboard.hole_to_hole_um),
+        edge_clearance_um: vboard.edge_clearance_um,
+        threads: cfg.threads.max(1),
+        timeout_secs,
+        optimize: cfg.optimize,
+        multi_start: cfg.multi_start.max(1),
+        initial_routes,
+        length_constraints,
+        reroute_nets: reroute_nets.clone(),
+        reroute_pad_um: cfg.reroute_pad_mm.map(|m| m * 1000.0),
+        stop_flag,
+    };
+    let result = route_board(vboard, &rcfg);
+    write_routes_to_board(board, vboard, &result.routes);
+    prune_dead_end_stubs(board, vboard, reroute_nets.as_ref());
+    let s = result.stats;
+    acc.passes_run = acc.passes_run.max(s.passes_run);
+    acc.starts_run = acc.starts_run.max(s.starts_run);
+    acc.drc_violations += s.drc_violations;
+    acc.length_violations += s.length_violations;
+    acc.dense_bga_pads = acc.dense_bga_pads.max(s.dense_bga_pads);
+    acc.pofv_capable_pads = acc.pofv_capable_pads.max(s.pofv_capable_pads);
+    acc.grid_step_um = acc.grid_step_um.max(s.grid_step_um);
+    acc.stopped_early |= s.stopped_early;
+    acc.elapsed_ms += s.elapsed_ms;
+}
+
+fn global_route_connectivity(
+    board: &BoardIr,
+    orig_vboard: &ViahopBoard,
+) -> (usize, usize, usize, HashSet<String>) {
+    let routable_list: Vec<&str> = orig_vboard
+        .nets
+        .iter()
+        .filter(|n| !n.ignored && n.pad_ids.len() >= 2)
+        .map(|n| n.name.as_str())
+        .collect();
+    let open_counts = open_net_counts(board, false);
+    let mut routed_nets = 0usize;
+    let mut unconnected_pairs = 0usize;
+    let mut unconnected_nets = HashSet::new();
+    for &n in &routable_list {
+        if let Some(&c) = open_counts.get(n) {
+            unconnected_pairs += c;
+            unconnected_nets.insert(n.to_string());
+        } else {
+            routed_nets += 1;
+        }
+    }
+    (
+        routable_list.len(),
+        routed_nets,
+        unconnected_pairs,
+        unconnected_nets,
+    )
 }
 
 pub(crate) fn apply_match_group_tuning(
@@ -521,6 +616,11 @@ pub(crate) fn route_board_ir_inner(
         return Err(format!("--reroute-pad-mm must be positive, got {pad_mm}"));
     }
     validate_diff_pairs(&board.constraints.diff_pairs)?;
+    validate_via_spans(
+        &board.rules,
+        &board.net_classes,
+        &board.copper_layer_names(),
+    )?;
     let orig_vboard = to_viahop_board(board, &cfg.ignored_nets, cfg.via_at_smd)?;
     if let Some(ref targets) = cfg.reroute_nets {
         validate_reroute_nets(&orig_vboard, targets)?;
@@ -594,82 +694,122 @@ pub(crate) fn route_board_ir_inner(
                     .is_none_or(|t| t.contains(&n.name) || t.contains(&n.class_name))
         });
 
+    let span_plan = if has_viahop_work {
+        plan_span_phases(board, vboard, eff_reroute.as_ref())
+    } else {
+        None
+    };
+
     let (mut summary, unconnected_nets) = if has_viahop_work {
         let use_initial = cfg.resume || eff_reroute.is_some();
-        let initial_routes = use_initial.then(|| build_initial_routes(board, vboard));
-        let viahop_timeout = cfg
-            .timeout_secs
-            .map(|s| s.saturating_sub((diff_elapsed / 1000) as u64).max(1));
-        let rcfg = RouterConfig {
-            max_passes: cfg.max_passes,
-            ignored_nets: eff_ignored,
-            via_at_smd: cfg.via_at_smd,
-            hole_to_hole_um: Some(vboard.hole_to_hole_um),
-            edge_clearance_um: vboard.edge_clearance_um,
-            threads: cfg.threads.max(1),
-            timeout_secs: viahop_timeout,
-            optimize: cfg.optimize,
-            multi_start: cfg.multi_start.max(1),
-            initial_routes,
-            length_constraints,
-            reroute_nets: eff_reroute.clone(),
-            reroute_pad_um: cfg.reroute_pad_mm.map(|m| m * 1000.0),
-            stop_flag,
+        let mut acc = PhaseAccum {
+            stopped_early: stopped_by_diff,
+            ..Default::default()
         };
-        let result = route_board(vboard, &rcfg);
-        let mut unconnected_nets: HashSet<String> = result
-            .routes
-            .iter()
-            .filter(|nr| !vboard.nets[nr.net_id].ignored && nr.unconnected_pairs > 0)
-            .map(|nr| vboard.nets[nr.net_id].name.clone())
-            .collect();
-        write_routes_to_board(board, vboard, &result.routes);
-        let (pruned_tracks, pruned_len_nm, pruned_vias) =
-            prune_dead_end_stubs(board, vboard, eff_reroute.as_ref());
-        let s = result.stats;
-        let mut protected_routable = 0usize;
-        let mut protected_routed = 0usize;
-        let mut protected_unconnected_pairs = 0usize;
-        if !diff_out.protected_nets.is_empty() {
-            let open_counts = open_net_counts(board, false);
-            for n in &diff_out.protected_nets {
-                if !board.is_net_ignored(n, &cfg.ignored_nets)
-                    && orig_vboard
-                        .net_name_to_id
-                        .get(n.as_str())
-                        .is_some_and(|&id| orig_vboard.nets[id].pad_ids.len() >= 2)
-                {
-                    protected_routable += 1;
-                    if let Some(&c) = open_counts.get(n.as_str()) {
-                        protected_unconnected_pairs += c;
-                        unconnected_nets.insert(n.clone());
-                    } else {
-                        protected_routed += 1;
+
+        if let Some(plan) = span_plan {
+            if !use_initial {
+                board.tracks.retain(|t| {
+                    t.locked
+                        || t.net.is_empty()
+                        || !is_target_routable_net(vboard, eff_reroute.as_ref(), &t.net)
+                });
+                board.vias.retain(|v| {
+                    v.locked
+                        || v.net.is_empty()
+                        || !is_target_routable_net(vboard, eff_reroute.as_ref(), &v.net)
+                });
+            }
+            let mut phases: Vec<(Option<Vec<usize>>, Vec<String>)> = plan
+                .groups
+                .into_iter()
+                .map(|((lo, hi), nets)| (Some((lo..=hi).collect()), nets))
+                .collect();
+            if !plan.unrestricted.is_empty() {
+                phases.push((None, plan.unrestricted));
+            }
+            for (active_layers, phase_nets) in phases {
+                if viahop::signal::stop_requested(stop_flag.as_ref()) {
+                    acc.stopped_early = true;
+                    break;
+                }
+                let phase_timeout = if let Some(dl) = diff_deadline {
+                    let Some(rem) = dl.checked_duration_since(Instant::now()) else {
+                        acc.stopped_early = true;
+                        break;
+                    };
+                    Some(rem.as_secs().max(1))
+                } else {
+                    None
+                };
+                let phase_set: HashSet<String> = phase_nets.into_iter().collect();
+                let mut phase_ignored = eff_ignored.clone();
+                for n in &vboard.nets {
+                    if !phase_set.contains(&n.name) {
+                        phase_ignored.insert(n.name.clone());
                     }
                 }
+                let phase_vboard = to_viahop_board_with_layers(
+                    board,
+                    &phase_ignored,
+                    cfg.via_at_smd,
+                    active_layers.as_deref(),
+                )?;
+                let phase_reroute = eff_reroute.is_some().then_some(phase_set);
+                run_viahop_phase(
+                    board,
+                    &phase_vboard,
+                    cfg,
+                    phase_ignored,
+                    phase_reroute,
+                    length_constraints.clone(),
+                    phase_timeout,
+                    use_initial,
+                    stop_flag.clone(),
+                    &mut acc,
+                );
             }
+        } else {
+            let phase_timeout = diff_deadline.map(|dl| {
+                dl.saturating_duration_since(Instant::now())
+                    .as_secs()
+                    .max(1)
+            });
+            run_viahop_phase(
+                board,
+                vboard,
+                cfg,
+                eff_ignored,
+                eff_reroute,
+                length_constraints,
+                phase_timeout,
+                use_initial,
+                stop_flag,
+                &mut acc,
+            );
         }
-        let (p_segs, p_vias, p_len_um) = count_routed_copper(board, |n| {
-            diff_out.protected_nets.contains(n) && !board.is_net_ignored(n, &cfg.ignored_nets)
-        });
+
+        let (routable_nets, routed_nets, unconnected_pairs, unconnected_nets) =
+            global_route_connectivity(board, &orig_vboard);
+        let (total_segments, total_vias, total_wirelength_um) =
+            count_routed_copper(board, |n| !board.is_net_ignored(n, &cfg.ignored_nets));
         let summary = RouteSummary {
             total_nets: orig_vboard.nets.len(),
-            routable_nets: s.routable_nets + protected_routable,
-            routed_nets: s.routed_nets + protected_routed,
-            unconnected_pairs: s.unconnected_pairs + protected_unconnected_pairs,
-            total_segments: s.total_segments.saturating_sub(pruned_tracks) + p_segs,
-            total_vias: s.total_vias.saturating_sub(pruned_vias) + p_vias,
-            total_wirelength_um: (s.total_wirelength_um - pruned_len_nm / 1000.0).max(0.0)
-                + p_len_um,
-            passes_run: s.passes_run,
-            starts_run: s.starts_run,
-            drc_violations: s.drc_violations,
-            length_violations: s.length_violations,
-            dense_bga_pads: s.dense_bga_pads,
-            pofv_capable_pads: s.pofv_capable_pads,
-            grid_step_um: s.grid_step_um,
-            stopped_early: s.stopped_early || stopped_by_diff,
-            elapsed_ms: s.elapsed_ms + diff_elapsed,
+            routable_nets,
+            routed_nets,
+            unconnected_pairs,
+            total_segments,
+            total_vias,
+            total_wirelength_um,
+            passes_run: acc.passes_run,
+            starts_run: acc.starts_run,
+            drc_violations: acc.drc_violations,
+            length_violations: acc.length_violations,
+            dense_bga_pads: acc.dense_bga_pads,
+            pofv_capable_pads: acc.pofv_capable_pads,
+            grid_step_um: acc.grid_step_um,
+            stopped_early: acc.stopped_early,
+            elapsed_ms: acc.elapsed_ms + diff_elapsed,
             repair_passes_run: 0,
         };
         (summary, unconnected_nets)
@@ -677,29 +817,13 @@ pub(crate) fn route_board_ir_inner(
         if !stopped_by_diff && !cfg.resume && eff_reroute.is_none() {
             write_routes_to_board(board, vboard, &[]);
         }
-        let routable_list: Vec<&str> = orig_vboard
-            .nets
-            .iter()
-            .filter(|n| !n.ignored && n.pad_ids.len() >= 2)
-            .map(|n| n.name.as_str())
-            .collect();
-        let open_counts = open_net_counts(board, false);
-        let mut routed_nets = 0usize;
-        let mut unconnected_pairs = 0usize;
-        let mut unconnected_nets = HashSet::new();
-        for &n in &routable_list {
-            if let Some(&c) = open_counts.get(n) {
-                unconnected_pairs += c;
-                unconnected_nets.insert(n.to_string());
-            } else {
-                routed_nets += 1;
-            }
-        }
+        let (routable_nets, routed_nets, unconnected_pairs, unconnected_nets) =
+            global_route_connectivity(board, &orig_vboard);
         let (total_segments, total_vias, total_wirelength_um) =
             count_routed_copper(board, |n| !board.is_net_ignored(n, &cfg.ignored_nets));
         let summary = RouteSummary {
             total_nets: orig_vboard.nets.len(),
-            routable_nets: routable_list.len(),
+            routable_nets,
             routed_nets,
             unconnected_pairs,
             total_segments,

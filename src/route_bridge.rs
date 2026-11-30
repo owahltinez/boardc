@@ -176,7 +176,13 @@ pub(crate) fn via_spanned_indices(
     out
 }
 
-fn build_net_rules(board: &BoardIr, class_name: &str, num_layers: usize) -> NetRules {
+fn build_net_rules(
+    board: &BoardIr,
+    net_name: &str,
+    class_name: &str,
+    signal_layers: &[usize],
+    num_layers: usize,
+) -> NetRules {
     let nc = board.net_classes.get(class_name);
     let width = nm_to_um(
         nc.map_or(board.rules.track_width_nm, |c| c.track_width_nm)
@@ -191,17 +197,37 @@ fn build_net_rules(board: &BoardIr, class_name: &str, num_layers: usize) -> NetR
         Some(ov) => nm_to_um(ov.max(0)).max(clearance),
         None => clearance,
     };
-    let via_dia = nm_to_um(nc.map_or(board.rules.via_dia_nm, |c| c.via_dia_nm).max(1));
-    let via_drill = nm_to_um(
-        nc.map_or(board.rules.via_drill_nm, |c| c.via_drill_nm)
-            .max(1),
-    );
-    let via_padstack = format!(
-        "Via[0-{}]_{:.0}:{:.0}_um",
-        num_layers.saturating_sub(1),
-        via_dia,
-        via_drill
-    );
+    let spans = board.resolved_via_spans(net_name);
+    let covers_all_sig =
+        |s: &crate::ir::ResolvedViaSpan| signal_layers.iter().all(|&sl| s.lo <= sl && sl <= s.hi);
+    let (lo, hi, eff_dia_nm, eff_drill_nm) =
+        if let Some(s) = spans.iter().find(|s| covers_all_sig(s)) {
+            (s.lo, s.hi, s.via_dia_nm, s.via_drill_nm)
+        } else if spans.len() == 1 {
+            let s = &spans[0];
+            (s.lo, s.hi, s.via_dia_nm, s.via_drill_nm)
+        } else {
+            let lo = spans.iter().map(|s| s.lo).min().unwrap_or(0);
+            let hi = spans
+                .iter()
+                .map(|s| s.hi)
+                .max()
+                .unwrap_or_else(|| num_layers.saturating_sub(1));
+            let dia = spans
+                .iter()
+                .map(|s| s.via_dia_nm)
+                .max()
+                .unwrap_or(board.rules.via_dia_nm);
+            let drill = spans
+                .iter()
+                .map(|s| s.via_drill_nm)
+                .max()
+                .unwrap_or(board.rules.via_drill_nm);
+            (lo, hi, dia, drill)
+        };
+    let via_dia = nm_to_um(eff_dia_nm.max(1));
+    let via_drill = nm_to_um(eff_drill_nm.max(1));
+    let via_padstack = format!("Via[{lo}-{hi}]_{via_dia:.0}:{via_drill:.0}_um");
     NetRules {
         width,
         clearance,
@@ -212,7 +238,7 @@ fn build_net_rules(board: &BoardIr, class_name: &str, num_layers: usize) -> NetR
         via_padstack,
         via_radius: via_dia * 0.5,
         via_drill,
-        via_layers: (0..num_layers).collect(),
+        via_layers: (lo..=hi).collect(),
     }
 }
 
@@ -223,6 +249,7 @@ fn push_keepout(
     pts: Vec<Point>,
     is_structure: bool,
     layer_name_to_idx: &HashMap<String, usize>,
+    active_layers: Option<&[usize]>,
 ) {
     if pts.len() < 3 {
         return;
@@ -233,6 +260,12 @@ fn push_keepout(
     let Some(klayers) = map_keepout_layers(layers, layer_name_to_idx) else {
         return;
     };
+    if !is_structure
+        && !klayers.is_empty()
+        && active_layers.is_some_and(|allowed| !klayers.iter().any(|l| allowed.contains(l)))
+    {
+        return;
+    }
     let shape = Shape::polygon(pts);
     out.push(ResolvedKeepout {
         kind: vk,
@@ -259,6 +292,15 @@ pub fn to_viahop_board(
     ignored_nets: &HashSet<String>,
     via_at_smd: Option<bool>,
 ) -> Result<ViahopBoard, String> {
+    to_viahop_board_with_layers(board, ignored_nets, via_at_smd, None)
+}
+
+pub(crate) fn to_viahop_board_with_layers(
+    board: &BoardIr,
+    ignored_nets: &HashSet<String>,
+    via_at_smd: Option<bool>,
+    active_layers: Option<&[usize]>,
+) -> Result<ViahopBoard, String> {
     let layers = board.effective_layers();
     let num_layers = layers.len();
     let layer_names: Vec<String> = layers.iter().map(|l| l.name.clone()).collect();
@@ -272,6 +314,12 @@ pub fn to_viahop_board(
     }
     if signal_layers.is_empty() {
         signal_layers.extend(0..num_layers);
+    }
+    if let Some(allowed) = active_layers {
+        signal_layers.retain(|l| allowed.contains(l));
+        if signal_layers.is_empty() {
+            signal_layers.extend(allowed.iter().copied());
+        }
     }
 
     let net_names = board.all_net_names();
@@ -337,6 +385,7 @@ pub fn to_viahop_board(
             cutout.iter().map(|&p| pt_to_viahop(p)).collect(),
             true,
             &layer_name_to_idx,
+            active_layers,
         );
     }
     for ko in &board.keepouts {
@@ -347,6 +396,7 @@ pub fn to_viahop_board(
             ko.poly.iter().map(|&p| pt_to_viahop(p)).collect(),
             false,
             &layer_name_to_idx,
+            active_layers,
         );
     }
 
@@ -372,6 +422,7 @@ pub fn to_viahop_board(
                 pts,
                 false,
                 &layer_name_to_idx,
+                active_layers,
             );
         }
 
@@ -385,6 +436,16 @@ pub fn to_viahop_board(
                 .into_iter()
                 .filter_map(|l| layer_name_to_idx.get(&l).copied())
                 .collect();
+            let net_id = if pad.kind == PadKind::Npth {
+                None
+            } else {
+                pin_to_net
+                    .get(&(pl.refdes.as_str(), pad.name.as_str()))
+                    .copied()
+            };
+            let filter_smd = pad.kind == PadKind::Smd
+                && active_layers.is_some()
+                && net_id.is_none_or(|nid| is_net_ignored(&net_names[nid]));
 
             let mut layer_shapes = Vec::new();
             let mut bbox: Option<BBox> = None;
@@ -397,26 +458,28 @@ pub fn to_viahop_board(
                     }
                 }
             } else {
-                let mut bb = viahop_shape.bbox();
+                let mut bb: Option<BBox> = None;
                 for &l in &mapped_layers {
+                    if filter_smd && active_layers.is_some_and(|allowed| !allowed.contains(&l)) {
+                        continue;
+                    }
+                    bb = Some(
+                        bb.map_or_else(|| viahop_shape.bbox(), |b| b.union(viahop_shape.bbox())),
+                    );
                     layer_shapes.push((l, viahop_shape.clone()));
                 }
                 if pad.kind == PadKind::Tht
                     && let Some(drill_shape) = pad_drill_world_shape(pad, pl)
                 {
                     let hole = drill_to_viahop(&drill_shape, hole_extra_um);
-                    let mut added_barrel = false;
                     for l in 0..num_layers {
                         if !mapped_layers.contains(&l) {
                             layer_shapes.push((l, hole.clone()));
-                            added_barrel = true;
+                            bb = Some(bb.map_or_else(|| hole.bbox(), |b| b.union(hole.bbox())));
                         }
                     }
-                    if added_barrel {
-                        bb = bb.union(hole.bbox());
-                    }
                 }
-                bbox = Some(bb);
+                bbox = bb;
             }
             if layer_shapes.is_empty() {
                 continue;
@@ -426,13 +489,6 @@ pub fn to_viahop_board(
                 pad.kind != PadKind::Smd || layer_shapes.len() >= num_layers.min(2);
             let bbox = bbox.unwrap();
             let max_radius = ((bbox.max_x - bbox.min_x).hypot(bbox.max_y - bbox.min_y)) * 0.5;
-            let net_id = if pad.kind == PadKind::Npth {
-                None
-            } else {
-                pin_to_net
-                    .get(&(pl.refdes.as_str(), pad.name.as_str()))
-                    .copied()
-            };
             let id = pads.len();
             if let Some(nid) = net_id {
                 net_pad_ids[nid].push(id);
@@ -461,6 +517,9 @@ pub fn to_viahop_board(
         let Some(&layer) = layer_name_to_idx.get(&t.layer) else {
             continue;
         };
+        if active_layers.is_some_and(|allowed| !allowed.contains(&layer)) {
+            continue;
+        }
         let a = pt_to_viahop(t.a);
         let b = pt_to_viahop(t.b);
         let half_w = nm_to_um(t.width) * 0.5;
@@ -485,6 +544,11 @@ pub fn to_viahop_board(
         let radius = nm_to_um(v.diameter) * 0.5;
         let drill = nm_to_um(v.drill);
         let vlayers = via_spanned_indices(&v.layers, &layer_name_to_idx, num_layers);
+        if let Some(allowed) = active_layers
+            && !vlayers.iter().any(|l| allowed.contains(l))
+        {
+            continue;
+        }
         fixed_vias.push(FixedVia {
             pos,
             radius,
@@ -501,7 +565,7 @@ pub fn to_viahop_board(
         let class_name = net_def
             .map(|d| d.class.clone())
             .unwrap_or_else(|| "Default".into());
-        let mut rules = build_net_rules(board, &class_name, num_layers);
+        let mut rules = build_net_rules(board, &name, &class_name, &signal_layers, num_layers);
         if let Some(dp) = board.diff_pair_for_net(&name) {
             rules.width = nm_to_um(board.diff_pair_width_nm(dp).max(1));
         }

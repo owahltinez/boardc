@@ -46,7 +46,7 @@ Do not apply KiCad Y-down or millimeter assumptions when editing `BoardSpec` or 
    boardc build board.toml --out-dir out --fail-on-preflight --json
    ```
    Outputs go to `out/` (`<name>.board.json`, `out/fab/`, `out/svg/`). Unchanged stages reuse `.boardc-cache/`.
-   - Mark movable components `locked = false` to let the legalizer resolve courtyard overlaps, BGA shadows, keepouts, and `cap_proximity` rules.
+   - Mark movable components `locked = false` to let the legalizer resolve courtyard overlaps, BGA shadows, keepouts, and `cap_proximity` rules. Omit `pos` (or set `unplaced = true`) on `[[placements]]` for wirelength-driven global floorplanning from scratch, or pass `--floorplan` to `boardc place` / `boardc build` to re-floorplan all unlocked components.
    - Pass `--via-at-smd` for POFV via-in-pad fanout on dense BGAs and `--repair-passes <N>` to run bounded post-route hotspot auto-repair (geometric, pour-split `open_net`/`zone_choke`, `max_length`, and `max_vias` violations) with strict `--timeout` budget reservation and per-pass capping.
 
 4. **Triage DRC hotspots and iterate narrowly**:
@@ -67,7 +67,7 @@ Do not apply KiCad Y-down or millimeter assumptions when editing `BoardSpec` or 
 Run individual stages when debugging one pass in isolation:
 
 ```sh
-boardc place board.toml -o placed.json --power-vias --json
+boardc place board.toml -o placed.json --floorplan --power-vias --json
 boardc route placed.json -o routed.json --ignore GND,VCC --threads 4 --json
 boardc tune routed.json -o tuned.json --json
 boardc zones tuned.json -o filled.json --report zones.json
@@ -99,5 +99,5 @@ boardc svg filled.json -o preview_in1.svg --layer In1.Cu
 - Constraints (`[constraints]`): `max_lengths`, `match_groups`, `impedance` (single-ended `target_ohm`/`tolerance_pct` by `nets` and/or `net_class`, optional `layers`/`ref_layers`, and opt-in `check_ref_plane` for `impedance_mismatch`/`plane_split_crossing` DRC), `diff_pairs` (coupled multi-layer routing, intra-pair skew tuning via `max_skew_nm`, optional `target_zdiff_ohm`/`zdiff_tolerance_pct`/`ref_layers`/`check_ref_plane`, and `diff_pair_skew`/`diff_pair_gap`/`impedance_mismatch`/`plane_split_crossing` DRC with `width_nm`/`gap_nm` falling back to `NetClass.diff_pair_*`), `cap_proximity`, `min_vias`, `max_vias`, and `bga_shadows`.
 - Mask-to-copper, mask bridge, silkscreen & dangling-copper DRC (`[rules]`): optional `mask_to_copper_nm` is enforced during both outer-layer routing and DRC (`solder_mask_to_copper`, imported/exported via `.kicad_pro` `solder_mask_to_copper_clearance`) and optional `min_mask_bridge_nm` checks minimum solder-mask web/sliver width (`solder_mask_bridge`, `.kicad_pro` `solder_mask_min_width`); optional `silk_to_mask_nm` (`silk_over_copper`), `silk_to_edge_nm` (`silk_edge_clearance`), and `silk_to_silk_nm` (`silk_overlap`) check silkscreen clearance natively; dead-end grid-snap stubs are pruned after routing and remaining dangling tracks/vias are reported as `track_dangling`/`via_dangling`.
 - Keepout kinds: `all`, `track`, `via`, `copper` (pours only, allows tracks), `placement`, `height` (Z-bounded via `max_height_nm`, checked as `height_clearance` DRC and honored during `place`), or `custom` (`tracks`/`vias`/`copper`/`placement` booleans). Also set global side ceilings `rules.max_top_height_nm` / `rules.max_bottom_height_nm` and component `height_nm` on `[footprints.<NAME>]` or `[[placements]]` (export 3D assemblies via `boardc step` or `boardc fab --step`).
-- Via stitching & teardrops: configure `[[via_stitching]]` (`net`, `mode = "grid"|"staggered"|"perimeter"`, `pitch_nm`, optional `via_dia_nm`/`via_drill_nm`/`clearance_nm`/`edge_offset_nm`/`layers`/`region`, `tented`, `avoid_plane_chokes`) and `[teardrops]` (`enabled`, `pads`, `vias`, `length_ratio`, `width_ratio`, `max_length_nm`, `max_width_nm`), or invoke `boardc stitch` / `boardc teardrops` standalone.
+- Via stitching, teardrops & HDI via spans: configure `[[rules.via_spans]]` (`layers = ["F.Cu", "In1.Cu"]`, optional `via_dia_nm`/`via_drill_nm`/`microvia`) and optional per-class `net_classes.<NAME>.via_layers = ["F.Cu", "In1.Cu"]` for blind, buried, microvia, and stacked HDI via fanout/routing; configure `[[via_stitching]]` (`net`, `mode = "grid"|"staggered"|"perimeter"`, `pitch_nm`, optional `via_dia_nm`/`via_drill_nm`/`clearance_nm`/`edge_offset_nm`/`layers`/`region`, `tented`, `avoid_plane_chokes`) and `[teardrops]` (`enabled`, `pads`, `vias`, `length_ratio`, `width_ratio`, `max_length_nm`, `max_width_nm`), or invoke `boardc stitch` / `boardc teardrops` standalone.
 - `boardc` embeds `viahop` statically; you do not need `viahop` installed separately unless you specifically need Specctra `.dsn`/`.ses` Freerouting compatibility.

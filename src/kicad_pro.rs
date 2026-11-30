@@ -99,6 +99,7 @@ pub(crate) fn parse_kicad_pro(
                     via_drill_nm: json_mm(c, "via_drill").unwrap_or(rules.via_drill_nm),
                     diff_pair_width_nm: json_mm(c, "diff_pair_width"),
                     diff_pair_gap_nm: json_mm(c, "diff_pair_gap"),
+                    via_layers: None,
                     max_current_ma: None,
                     max_temp_rise_c: None,
                     voltage_v: None,

@@ -16,6 +16,7 @@ use crate::ir::{
 use crate::place::{
     CapProximityStatus, MovedPart, PlaceOptions, PlaceReport, UnresolvablePlacement,
 };
+use crate::place_floorplan::{compute_board_hpwl_nm, run_floorplanner};
 use crate::poly_index::indexed_shape_edge_clearance;
 use crate::shapes::{ResolvedShape, placement_height_envelope};
 
@@ -1129,6 +1130,7 @@ pub(crate) fn legalize_placement(
     if board.outline.len() < 3 {
         return Err("board outline must have at least 3 vertices".into());
     }
+    let fp_res = run_floorplanner(board, cfg)?;
     let cu_layers = board.copper_layer_names();
 
     let mut index = PlacedIndex::new(board);
@@ -1209,7 +1211,14 @@ pub(crate) fn legalize_placement(
 
     for idx in movable_indices {
         let pl = board.placements[idx].clone();
+        let (orig_pos, orig_rot, orig_unplaced) = fp_res
+            .as_ref()
+            .filter(|fp| fp.floorplanned_indices.contains(&idx))
+            .map_or((pl.pos, pl.rot_deg, pl.unplaced), |fp| fp.orig_poses[idx]);
         let Some(fp) = board.footprints.get(&pl.footprint).cloned() else {
+            board.placements[idx].pos = orig_pos;
+            board.placements[idx].rot_deg = orig_rot;
+            board.placements[idx].unplaced = orig_unplaced;
             unresolvable.push(UnresolvablePlacement {
                 refdes: pl.refdes.clone(),
                 reason: format!("missing footprint '{}'", pl.footprint),
@@ -1249,7 +1258,19 @@ pub(crate) fn legalize_placement(
             ctx.is_candidate_legal(idx, &pl, is_passive, pl.pos, &templates[seed_tmpl_idx]);
 
         if !has_cap_rules && seed_legal {
-            index.record(board, idx, &pl, &cu_layers);
+            board.placements[idx].unplaced = false;
+            if pl.pos != orig_pos || !rot_eq(pl.rot_deg, orig_rot) {
+                moved_parts.push(MovedPart {
+                    refdes: pl.refdes.clone(),
+                    from_pos: orig_pos,
+                    to_pos: pl.pos,
+                    from_rot_deg: orig_rot,
+                    to_rot_deg: pl.rot_deg,
+                    displacement_nm: orig_pos.dist(pl.pos).round() as Nm,
+                });
+            }
+            let updated = board.placements[idx].clone();
+            index.record(board, idx, &updated, &cu_layers);
             continue;
         }
 
@@ -1343,27 +1364,32 @@ pub(crate) fn legalize_placement(
         }
 
         if let Some((_, _, new_pos, new_rot)) = best {
-            let disp = pl.pos.dist(new_pos).round() as Nm;
-            if new_pos != pl.pos || !rot_eq(new_rot, pl.rot_deg) {
+            let disp = orig_pos.dist(new_pos).round() as Nm;
+            if new_pos != orig_pos || !rot_eq(new_rot, orig_rot) {
                 moved_parts.push(MovedPart {
                     refdes: pl.refdes.clone(),
-                    from_pos: pl.pos,
+                    from_pos: orig_pos,
                     to_pos: new_pos,
-                    from_rot_deg: pl.rot_deg,
+                    from_rot_deg: orig_rot,
                     to_rot_deg: new_rot,
                     displacement_nm: disp,
                 });
-                board.placements[idx].pos = new_pos;
-                board.placements[idx].rot_deg = new_rot;
             }
+            board.placements[idx].pos = new_pos;
+            board.placements[idx].rot_deg = new_rot;
+            board.placements[idx].unplaced = false;
             let updated = board.placements[idx].clone();
             index.record(board, idx, &updated, &cu_layers);
         } else {
+            board.placements[idx].pos = orig_pos;
+            board.placements[idx].rot_deg = orig_rot;
+            board.placements[idx].unplaced = orig_unplaced;
             unresolvable.push(UnresolvablePlacement {
                 refdes: pl.refdes.clone(),
                 reason: "no legal non-overlapping placement found within search radius".into(),
             });
-            index.record(board, idx, &pl, &cu_layers);
+            let restored = board.placements[idx].clone();
+            index.record(board, idx, &restored, &cu_layers);
         }
     }
 
@@ -1394,10 +1420,18 @@ pub(crate) fn legalize_placement(
         });
     }
 
+    let floorplanned_count = fp_res
+        .as_ref()
+        .map_or(0, |fp| fp.floorplanned_indices.len());
+    let initial_hpwl_nm = fp_res.as_ref().map(|fp| fp.initial_hpwl_nm);
+    let final_hpwl_nm = fp_res.as_ref().map(|_| compute_board_hpwl_nm(board));
     let ok = unresolvable.is_empty() && cap_proximity.iter().all(|c| c.satisfied);
     Ok(PlaceReport {
         total_placements: board.placements.len(),
         fixed_count,
+        floorplanned_count,
+        initial_hpwl_nm,
+        final_hpwl_nm,
         moved_parts,
         cap_proximity,
         unresolvable,
