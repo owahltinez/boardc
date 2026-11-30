@@ -606,28 +606,25 @@ fn verify_step_manifold(step: &str) -> usize {
 }
 
 #[test]
-fn spec_ir_heights_validation_lib_overlay_and_subcircuit_propagation() {
+fn spec_ir_heights_validation_custom_and_subcircuit_propagation() {
     let tmp = fresh_tmp_dir("spec_val");
-    let lib_dir = tmp.join("libs.pretty");
-    fs::create_dir_all(&lib_dir).unwrap();
-    fs::write(
-        lib_dir.join("MyPart.kicad_mod"),
-        "(footprint \"MyPart\" (layer \"F.Cu\") (pad \"1\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\" \"F.Mask\")))\n",
-    )
-    .unwrap();
-
-    let toml_spec = format!(
-        r#"
+    let toml_spec = r#"
 name = "h_spec"
 size_nm = [30000000, 20000000]
-footprint_libs = ["{}"]
 
 [rules]
 max_top_height_nm = 5000000
 max_bottom_height_nm = 2000000
 
-[footprints."MyPart"]
+[footprints.MyPart]
+kind = "custom"
 height_nm = 4200000
+[[footprints.MyPart.pads]]
+name = "1"
+kind = "smd"
+shape = { shape = "rect", width = 1000000, height = 1000000 }
+pos = { x = 0, y = 0 }
+layers = ["F.Cu", "F.Mask"]
 
 [footprints.C_0402]
 kind = "chip2_pin"
@@ -637,25 +634,23 @@ height_nm = 700000
 [[subcircuits.Buck.placements]]
 refdes = "U1"
 footprint = "C_0402"
-pos = {{ x = 1000000, y = 1000000 }}
+pos = { x = 1000000, y = 1000000 }
 height_nm = 1800000
 
 [[placements]]
 refdes = "J1"
 footprint = "MyPart"
-pos = {{ x = 5000000, y = 5000000 }}
+pos = { x = 5000000, y = 5000000 }
 
 [[instances]]
 subcircuit = "Buck"
 prefix = "P1"
-pos = {{ x = 10000000, y = 10000000 }}
-"#,
-        lib_dir.display()
-    );
+pos = { x = 10000000, y = 10000000 }
+"#;
     let spec_path = tmp.join("board.toml");
     fs::write(&spec_path, toml_spec).unwrap();
     let spec = load_spec_file(&spec_path).unwrap();
-    let board = BoardIr::from_spec_with_base(&spec, Some(&tmp)).unwrap();
+    let board = BoardIr::from_spec(&spec).unwrap();
     assert_eq!(board.footprints["MyPart"].height_nm, Some(4_200_000));
     assert_eq!(board.footprints["C_0402"].height_nm, Some(700_000));
     let u1 = board

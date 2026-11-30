@@ -275,8 +275,6 @@ fn json_and_toml_spec_roundtrip_and_board_ir_io() {
                 thickness_nm: None,
             },
         ],
-        footprint_libs: vec![],
-        netlist: None,
         footprints,
         placements: vec![Placement {
             refdes: "R1".into(),
@@ -759,7 +757,7 @@ allow_edge_overhang = true
 
     let nan_offset =
         toml_spec.replace("offset_mm = [0.0, 0.0, 0.5]", "offset_mm = [nan, 0.0, 0.5]");
-    assert!(toml::from_str::<BoardSpec>(&nan_offset).is_err());
+    assert!(BoardIr::from_spec(&toml::from_str(&nan_offset).unwrap()).is_err());
 
     for (idx, val) in [
         (0usize, f64::NAN),

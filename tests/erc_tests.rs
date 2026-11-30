@@ -7,8 +7,9 @@ use boardc::drc::Severity;
 use boardc::erc::{ErcReport, ErcViolationKind, check_board_erc};
 use boardc::ir::{
     BoardIr, BoardSpec, FootprintSpec, NetDef, PadDef, PadKind, PadShape, PinType, Placement,
-    PourSpec, Pt, load_board_json, load_spec_file, mm, save_board_json,
+    PourSpec, Pt, load_board_json, load_spec_file, mm, save_board_json, save_spec_file,
 };
+use boardc::kicad_io::{KicadImportOptions, import_kicad_project};
 use boardc::pipeline::{BuildOptions, StageKind, compile_board};
 use boardc::preflight::{PreflightSummary, run_preflight};
 
@@ -450,41 +451,35 @@ fn erc_partial_annotation_dnp_copper_unconnected_and_order_invariance() {
 }
 
 #[test]
-fn erc_lib_overlays_placement_overrides_and_validation() {
+fn erc_custom_pin_types_placement_overrides_and_validation() {
     let dir = test_dir("overrides");
-    let lib = dir.join("custom.pretty");
-    fs::create_dir_all(&lib).unwrap();
-    fs::write(
-        lib.join("U_LIB.kicad_mod"),
-        r#"(footprint "U_LIB"
-  (version 20241229) (layer "F.Cu")
-  (pad "1" smd rect (at -1 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask" "F.Paste"))
-  (pad "2" smd rect (at 1 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask" "F.Paste"))
-  (pad "MH1" np_thru_hole circle (at 0 1.5) (size 1.0 1.0) (drill 1.0) (layers "*.Cu" "*.Mask"))
-)"#,
-    )
-    .unwrap();
-    let net_path = dir.join("board.net");
-    fs::write(
-        &net_path,
-        r#"(export (version "D")
-  (components
-    (comp (ref "U1") (value "IC") (footprint "custom:U_LIB"))
-    (comp (ref "U2") (value "IC") (footprint "custom:U_LIB")))
-  (nets
-    (net (code "1") (name "SIG") (node (ref "U1") (pin "1")) (node (ref "U2") (pin "2")))
-    (net (code "2") (name "SIG2") (node (ref "U1") (pin "2")) (node (ref "U2") (pin "1")))))"#,
-    )
-    .unwrap();
-
-    // Qualified [footprints."custom:U_LIB".pin_types] matched via netlist component footprint.
-    let qual_toml = r#"
-name = "qual_overlay"
+    let base_toml = r#"
+name = "pin_type_overrides"
 size_nm = [30000000, 20000000]
-footprint_libs = ["custom.pretty"]
-netlist = "board.net"
 
-[footprints."custom:U_LIB".pin_types]
+[footprints.U_LIB]
+kind = "custom"
+[[footprints.U_LIB.pads]]
+name = "1"
+kind = "smd"
+shape = { shape = "rect", width = 500000, height = 500000 }
+pos = { x = -1000000, y = 0 }
+layers = ["F.Cu", "F.Mask", "F.Paste"]
+[[footprints.U_LIB.pads]]
+name = "2"
+kind = "smd"
+shape = { shape = "rect", width = 500000, height = 500000 }
+pos = { x = 1000000, y = 0 }
+layers = ["F.Cu", "F.Mask", "F.Paste"]
+[[footprints.U_LIB.pads]]
+name = "MH1"
+kind = "npth"
+shape = { shape = "circle", diameter = 1000000 }
+pos = { x = 0, y = 1500000 }
+drill_nm = 1000000
+layers = ["*.Cu", "*.Mask"]
+
+[footprints.U_LIB.pin_types]
 1 = "in"
 2 = "out"
 
@@ -492,14 +487,16 @@ netlist = "board.net"
 refdes = "U1"
 footprint = "U_LIB"
 pos = { x = 8000000, y = 10000000 }
+pin_nets = { "1" = "SIG", "2" = "SIG2" }
 
 [[placements]]
 refdes = "U2"
 footprint = "U_LIB"
 pos = { x = 18000000, y = 10000000 }
+pin_nets = { "1" = "SIG2", "2" = "SIG" }
 "#;
-    let spec: BoardSpec = toml::from_str(qual_toml).unwrap();
-    let clean_ir = BoardIr::from_spec_with_base(&spec, Some(&dir)).unwrap();
+    let spec: BoardSpec = toml::from_str(base_toml).unwrap();
+    let clean_ir = BoardIr::from_spec(&spec).unwrap();
     assert!(check_board_erc(&clean_ir).passed);
 
     // Placement pin_types override flips U1.1 from in -> out, causing OutputConflict on SIG.
@@ -507,23 +504,22 @@ pos = { x = 18000000, y = 10000000 }
     ov_spec.placements[0]
         .pin_types
         .insert("1".into(), PinType::Out);
-    let ov_rep = check_board_erc(&BoardIr::from_spec_with_base(&ov_spec, Some(&dir)).unwrap());
+    let ov_rep = check_board_erc(&BoardIr::from_spec(&ov_spec).unwrap());
     assert!(ov_rep.violations.iter().any(|v| {
         v.kind == ErcViolationKind::OutputConflict
             && v.net == "SIG"
             && v.pins == vec!["U1.1", "U2.2"]
     }));
 
-    // Validation rejections: unknown lib/NPTH/whitespace pin, unmatched overlay, bad lib field, unknown non-lib/placement pin, padless fp.
+    // Validation rejections: unknown/NPTH/whitespace pin on footprint or placement, removed kind="lib", unknown non-custom pin.
     for bad in [
-        qual_toml.replace("2 = \"out\"", "2 = \"out\"\n99 = \"in\""),
-        qual_toml.replace("2 = \"out\"", "2 = \"out\"\nMH1 = \"passive\""),
-        qual_toml.replace("1 = \"in\"", "\" 1 \" = \"in\""),
-        format!("{qual_toml}\n[footprints.TYPO_FP.pin_types]\n1 = \"in\"\n"),
+        base_toml.replace("2 = \"out\"", "2 = \"out\"\n99 = \"in\""),
+        base_toml.replace("2 = \"out\"", "2 = \"out\"\nMH1 = \"passive\""),
+        base_toml.replace("1 = \"in\"", "\" 1 \" = \"in\""),
     ] {
         let s: BoardSpec = toml::from_str(&bad).expect("valid TOML");
         assert!(
-            BoardIr::from_spec_with_base(&s, Some(&dir)).is_err(),
+            BoardIr::from_spec(&s).is_err(),
             "expected error for:\n{bad}"
         );
     }
@@ -537,21 +533,20 @@ pin_types = { "99" = "in" }"#,
     )
     .unwrap();
     assert!(BoardIr::from_spec(&bad_fp_pin).is_err());
-    let bad_lib_extra = r#"
-name = "bad_lib"
+    let removed_lib = r#"
+name = "removed_lib"
 size_nm = [20000000, 20000000]
 [footprints.U_LIB]
 kind = "lib"
-package = "0402"
 pin_types = { "1" = "in" }
 "#;
-    assert!(toml::from_str::<BoardSpec>(bad_lib_extra).is_err());
+    assert!(toml::from_str::<BoardSpec>(removed_lib).is_err());
 
     let mut bad_pl_spec = spec.clone();
     bad_pl_spec.placements[0]
         .pin_types
         .insert("99".into(), PinType::In);
-    assert!(BoardIr::from_spec_with_base(&bad_pl_spec, Some(&dir)).is_err());
+    assert!(BoardIr::from_spec(&bad_pl_spec).is_err());
 
     let padless = BoardSpec {
         name: "padless".into(),
@@ -697,7 +692,23 @@ fn preflight_pipeline_and_cli_erc_report_and_gate_on_erc_errors() {
         .status
         .success()
     );
-    let out_kicad = run_cli(&["erc", kicad_out.to_str().unwrap(), "--json"]);
+    assert!(
+        !run_cli(&["erc", kicad_out.to_str().unwrap(), "--json"])
+            .status
+            .success()
+    );
+    let imported_path = dir.join("imported.toml");
+    assert!(
+        run_cli(&[
+            "import-kicad",
+            kicad_out.to_str().unwrap(),
+            "-o",
+            imported_path.to_str().unwrap(),
+        ])
+        .status
+        .success()
+    );
+    let out_kicad = run_cli(&["erc", imported_path.to_str().unwrap(), "--json"]);
     assert!(out_kicad.status.success());
     assert!(
         serde_json::from_slice::<ErcReport>(&out_kicad.stdout)
@@ -1101,45 +1112,56 @@ fn erc_kicad_netlist_unconnected_nc_inference_and_power_driven_e2e() {
     )
     .unwrap();
 
-    let base_toml = r#"
-name = "kicad_erc_e2e"
-size_nm = [40000000, 30000000]
-footprint_libs = ["custom.pretty"]
-netlist = "design.net"
-
-[nets.VDD_1V8_IO]
-class = "Power"
-power_driven = true
-
-[footprints."custom:U_PMIC".pin_types]
-A1 = "power_in"
-A2 = "out"
-B1 = "open_collector"
-B2 = "in"
-C1 = "nc"
-
-[footprints."custom:R_0402".pin_types]
-1 = "passive"
-2 = "passive"
-
-[[placements]]
-refdes = "U1"
-pos = { x = 10000000, y = 15000000 }
-pin_types = { B1 = "open_drain" }
-
-[[placements]]
-refdes = "U2"
-pos = { x = 22000000, y = 15000000 }
-
-[[placements]]
-refdes = "R1"
-pos = { x = 16000000, y = 22000000 }
-"#;
+    let (mut spec, _) = import_kicad_project(
+        &net_path,
+        &KicadImportOptions {
+            board_size_nm: Some([mm(40.0), mm(30.0)]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    spec.nets
+        .entry("VDD_1V8_IO".into())
+        .or_default()
+        .power_driven = true;
+    if let Some(FootprintSpec::Custom { pin_types, .. }) = spec.footprints.get_mut("custom:U_PMIC")
+    {
+        *pin_types = BTreeMap::from([
+            ("A1".into(), PinType::PowerIn),
+            ("A2".into(), PinType::Out),
+            ("B1".into(), PinType::OpenCollector),
+            ("B2".into(), PinType::In),
+            ("C1".into(), PinType::Nc),
+        ]);
+    }
+    if let Some(FootprintSpec::Custom { pin_types, .. }) = spec.footprints.get_mut("custom:R_0402")
+    {
+        *pin_types = BTreeMap::from([
+            ("1".into(), PinType::Passive),
+            ("2".into(), PinType::Passive),
+        ]);
+    }
+    for (refdes, pos) in [
+        ("U1", Pt::new(mm(10.0), mm(15.0))),
+        ("U2", Pt::new(mm(22.0), mm(15.0))),
+        ("R1", Pt::new(mm(16.0), mm(22.0))),
+    ] {
+        let p = spec
+            .placements
+            .iter_mut()
+            .find(|p| p.refdes == refdes)
+            .unwrap();
+        p.pos = pos;
+        p.unplaced = false;
+        if refdes == "U1" {
+            p.pin_types.insert("B1".into(), PinType::OpenCollector);
+        }
+    }
     let spec_path = dir.join("board.toml");
-    fs::write(&spec_path, base_toml).unwrap();
+    save_spec_file(&spec, &spec_path).unwrap();
 
     let spec = load_spec_file(&spec_path).unwrap();
-    let mut ir = BoardIr::from_spec_with_base(&spec, Some(&dir)).unwrap();
+    let mut ir = BoardIr::from_spec(&spec).unwrap();
     assert!(ir.nets["VDD_1V8_IO"].power_driven);
     let rep = check_board_erc(&ir);
     assert!(rep.passed, "expected clean ERC: {:?}", rep.violations);
@@ -1172,12 +1194,16 @@ pos = { x = 16000000, y = 22000000 }
         fallback_rep.violations
     );
 
-    // Explicit pin_nets = { A2 = "" } disconnecting a netlist unconnected-(...) pin triggers UnconnectedPin.
+    // Explicit pin_nets = { A2 = "" } disconnecting an unconnected-(...) pin triggers UnconnectedPin.
     let mut disconn_spec = spec.clone();
-    disconn_spec.placements[0]
+    disconn_spec
+        .placements
+        .iter_mut()
+        .find(|p| p.refdes == "U1")
+        .unwrap()
         .pin_nets
         .insert("A2".into(), String::new());
-    let disconn_ir = BoardIr::from_spec_with_base(&disconn_spec, Some(&dir)).unwrap();
+    let disconn_ir = BoardIr::from_spec(&disconn_spec).unwrap();
     let disconn_rep = check_board_erc(&disconn_ir);
     assert!(!disconn_rep.passed);
     assert!(disconn_rep.violations.iter().any(|v| {
@@ -1414,25 +1440,15 @@ fn erc_imports_libparts_pin_types_with_overrides_and_extra_pad_safety() {
     )
     .unwrap();
 
-    let err_spec: BoardSpec = toml::from_str(
-        r#"
-name = "libparts_errors"
-size_nm = [40000000, 30000000]
-footprint_libs = ["draco.pretty"]
-netlist = "errors.net"
-
-[[placements]]
-refdes = "U1"
-pos = { x = 10000000, y = 15000000 }
-
-[[placements]]
-refdes = "U2"
-pos = { x = 25000000, y = 15000000 }
-"#,
+    let (err_spec, _) = import_kicad_project(
+        &dir.join("errors.net"),
+        &KicadImportOptions {
+            board_size_nm: Some([mm(40.0), mm(30.0)]),
+            ..Default::default()
+        },
     )
-    .unwrap();
-    let err_ir = BoardIr::from_spec_with_base(&err_spec, Some(&dir))
-        .expect("extra/NPTH/unmapped libparts pins must not fail from_spec");
+    .expect("extra/NPTH/unmapped libparts pins must not fail import");
+    let err_ir = BoardIr::from_spec(&err_spec).unwrap();
     assert!(!err_ir.placements[0].pin_types.contains_key("99"));
     assert!(!err_ir.placements[0].pin_types.contains_key("MH1"));
     assert_eq!(
@@ -1514,33 +1530,43 @@ pos = { x = 25000000, y = 15000000 }
     )
     .unwrap();
 
-    let ov_toml = r#"
-name = "libparts_override"
-size_nm = [40000000, 30000000]
-footprint_libs = ["draco.pretty"]
-netlist = "clean_override.net"
-
-[footprints."draco:SOT23_3".pin_types]
-1 = "passive"
-2 = "passive"
-
-[[placements]]
-refdes = "Q1"
-pos = { x = 8000000, y = 15000000 }
-
-[[placements]]
-refdes = "U3"
-pos = { x = 18000000, y = 15000000 }
-
-[[placements]]
-refdes = "U4"
-pos = { x = 28000000, y = 15000000 }
-pin_types = { "1" = "power_in" }
-"#;
+    let (mut ov_spec, _) = import_kicad_project(
+        &clean_net,
+        &KicadImportOptions {
+            board_size_nm: Some([mm(40.0), mm(30.0)]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    if let Some(FootprintSpec::Custom { pin_types, .. }) =
+        ov_spec.footprints.get_mut("draco:SOT23_3")
+    {
+        *pin_types = BTreeMap::from([
+            ("1".into(), PinType::Passive),
+            ("2".into(), PinType::Passive),
+        ]);
+    }
+    for (refdes, pos) in [
+        ("Q1", Pt::new(mm(8.0), mm(15.0))),
+        ("U3", Pt::new(mm(18.0), mm(15.0))),
+        ("U4", Pt::new(mm(28.0), mm(15.0))),
+    ] {
+        let p = ov_spec
+            .placements
+            .iter_mut()
+            .find(|p| p.refdes == refdes)
+            .unwrap();
+        p.pos = pos;
+        p.unplaced = false;
+        p.pin_types.remove("1");
+        p.pin_types.remove("2");
+        if refdes == "U4" {
+            p.pin_types.insert("1".into(), PinType::PowerIn);
+        }
+    }
     let ov_spec_path = dir.join("override.toml");
-    fs::write(&ov_spec_path, ov_toml).unwrap();
-    let ov_ir =
-        BoardIr::from_spec_with_base(&load_spec_file(&ov_spec_path).unwrap(), Some(&dir)).unwrap();
+    save_spec_file(&ov_spec, &ov_spec_path).unwrap();
+    let ov_ir = BoardIr::from_spec(&load_spec_file(&ov_spec_path).unwrap()).unwrap();
     assert_eq!(
         ov_ir.footprints["draco:SOT23_3"].pin_types,
         BTreeMap::from([
@@ -1570,7 +1596,7 @@ pin_types = { "1" = "power_in" }
         cli_rep.violations
     );
 
-    // 3. Changing .net (libparts) pin types invalidates run_preflight and compile_board caches.
+    // 3. Re-importing changed .net (libparts) pin types invalidates run_preflight and compile_board caches.
     let cache_net = dir.join("cache_net.net");
     let make_cache_net = |u1_pin1: &str| {
         format!(
@@ -1600,27 +1626,32 @@ pin_types = { "1" = "power_in" }
 )"#
         )
     };
-    let cache_spec: BoardSpec = toml::from_str(
-        r#"
-name = "libparts_cache"
-size_nm = [30000000, 20000000]
-footprint_libs = ["draco.pretty"]
-netlist = "cache_net.net"
-
-[[placements]]
-refdes = "U1"
-pos = { x = 8000000, y = 10000000 }
-locked = true
-
-[[placements]]
-refdes = "U2"
-pos = { x = 20000000, y = 10000000 }
-locked = true
-"#,
-    )
-    .unwrap();
+    let import_placed = |net_file: &PathBuf| {
+        let (mut s, _) = import_kicad_project(
+            net_file,
+            &KicadImportOptions {
+                board_size_nm: Some([mm(30.0), mm(20.0)]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for (refdes, pos) in [
+            ("U1", Pt::new(mm(8.0), mm(10.0))),
+            ("U2", Pt::new(mm(20.0), mm(10.0))),
+        ] {
+            let p = s
+                .placements
+                .iter_mut()
+                .find(|p| p.refdes == refdes)
+                .unwrap();
+            p.pos = pos;
+            p.unplaced = false;
+            p.locked = true;
+        }
+        BoardIr::from_spec(&s).unwrap()
+    };
     fs::write(&cache_net, make_cache_net("input")).unwrap();
-    let ir_v1 = BoardIr::from_spec_with_base(&cache_spec, Some(&dir)).unwrap();
+    let ir_v1 = import_placed(&cache_net);
     assert!(run_preflight(&ir_v1, &HashSet::new()).unwrap().ok);
     let cfg = BuildOptions {
         cache_dir: dir.join("cache"),
@@ -1633,7 +1664,7 @@ locked = true
     assert!(!r1.stage_hit(StageKind::Preflight));
 
     fs::write(&cache_net, make_cache_net("output")).unwrap();
-    let ir_v2 = BoardIr::from_spec_with_base(&cache_spec, Some(&dir)).unwrap();
+    let ir_v2 = import_placed(&cache_net);
     let pf2 = run_preflight(&ir_v2, &HashSet::new()).unwrap();
     assert!(!pf2.ok);
     assert!(

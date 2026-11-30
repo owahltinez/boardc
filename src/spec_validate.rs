@@ -180,11 +180,10 @@ pub(crate) fn validate_pin_types_for_footprint(
 }
 
 pub(crate) fn finalize_footprint_pins(
-    alias_owner: &str,
     fp: &mut FootprintDef,
     pin_names: &BTreeMap<String, Vec<String>>,
 ) -> Result<(), String> {
-    validate_pin_names(alias_owner, fp, pin_names)?;
+    validate_pin_names(&fp.name, fp, pin_names)?;
     for (alias, targets) in pin_names {
         for pad in targets {
             if alias == pad {

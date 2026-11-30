@@ -457,7 +457,20 @@ pub(crate) fn write_footprints(
         let y_sign: i64 = if bottom { 1 } else { -1 };
         let crtyd_layer = if bottom { "B.CrtYd" } else { "F.CrtYd" };
 
-        let _ = writeln!(out, "\t(footprint \"{}\"", esc(&fp.name));
+        let fp_id = if fp.name == pl.footprint {
+            fp.name
+                .strip_suffix(&format!("#{}", pl.refdes))
+                .or_else(|| {
+                    fp.name
+                        .rsplit_once('#')
+                        .and_then(|(base, _)| board.footprints.contains_key(base).then_some(base))
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&fp.name)
+        } else {
+            &fp.name
+        };
+        let _ = writeln!(out, "\t(footprint \"{}\"", esc(fp_id));
         let _ = writeln!(out, "\t\t(layer \"{}\")", pl.side.cu_layer());
         let _ = writeln!(out, "\t\t(uuid \"{}\")", uuids.next());
         let _ = writeln!(

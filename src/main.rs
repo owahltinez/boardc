@@ -13,10 +13,10 @@ use boardc::impedance::{ImpedanceResult, resolve_layer_geometry};
 use boardc::ir::{
     AutoRefdes, BoardIr, BoardSpec, Constraints, FootprintSpec, LayerDef, LayerKind, MaxLengthRule,
     Nm, Placement, PourSpec, Pt, Side, ViaStitchMode, ViaStitchSpec, load_spec_file, mm, nm_to_mm,
-    save_board_json,
+    render_spec_toml, save_board_json,
 };
 use boardc::kicad_export::export_kicad_pcb;
-use boardc::kicad_io::import_kicad_pcb;
+use boardc::kicad_io::{KicadImportOptions, import_kicad_project};
 use boardc::panel::{PanelConfig, PanelMode, RailSides, panelize_board};
 use boardc::pipeline::{BuildOptions, compile_board};
 use boardc::place::{
@@ -45,6 +45,16 @@ struct Cli {
 enum SpecFormat {
     Json,
     Toml,
+}
+
+impl SpecFormat {
+    fn render(self, spec: &BoardSpec) -> Result<String, String> {
+        match self {
+            Self::Json => serde_json::to_string_pretty(spec)
+                .map_err(|e| format!("failed to serialize JSON spec: {e}")),
+            Self::Toml => render_spec_toml(spec),
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -426,14 +436,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Import read-only .kicad_pcb / .kicad_pro into canonical BoardIr JSON.
-    ImportKicad {
-        input: PathBuf,
-        #[arg(short, long)]
-        out: Option<PathBuf>,
-        #[arg(long)]
-        pro: Option<PathBuf>,
-    },
+    /// Import a KiCad project directory or files (.kicad_pcb, .kicad_pro, .net, .pretty/.kicad_mod) into a standalone BoardSpec.
+    ImportKicad(ImportKicadArgs),
     /// Export a BoardSpec or BoardIr into KiCad .kicad_pcb (and sibling .kicad_pro).
     ExportKicad {
         input: PathBuf,
@@ -542,19 +546,63 @@ fn sample_spec() -> BoardSpec {
     }
 }
 
-fn spec_base_dir(path: &Path) -> Option<&Path> {
-    path.parent().filter(|p| !p.as_os_str().is_empty())
+fn dir_has_kicad_project(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let p = e.path();
+        p.is_file()
+            && p.extension().and_then(|s| s.to_str()).is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("kicad_pcb")
+                    || ext.eq_ignore_ascii_case("kicad_pro")
+                    || ext.eq_ignore_ascii_case("net")
+                    || ext.eq_ignore_ascii_case("kicad_net")
+            })
+    })
+}
+
+fn reject_kicad_input(path: &Path) -> Result<Option<String>, String> {
+    if path.is_dir() {
+        if dir_has_kicad_project(path) {
+            return Err(format!(
+                "KiCad project directory '{}' is not accepted directly; run 'boardc import-kicad {} -o board.toml' first",
+                path.display(),
+                path.display()
+            ));
+        }
+        return Err(format!(
+            "'{}' is a directory; expected a BoardSpec (.toml/.json) or BoardIr JSON file",
+            path.display()
+        ));
+    }
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("kicad_mod") => Err(format!(
+            "KiCad footprint file '{}' cannot be compiled directly; pass it via 'boardc import-kicad <PROJECT> --footprint-lib {} -o board.toml'",
+            path.display(),
+            path.display()
+        )),
+        Some("kicad_pcb" | "kicad_pro" | "net" | "kicad_net") => Err(format!(
+            "KiCad input '{}' is not accepted directly; run 'boardc import-kicad {} -o board.toml' first",
+            path.display(),
+            path.display()
+        )),
+        _ => Ok(ext),
+    }
 }
 
 fn load_spec_as_ir(path: &Path) -> Result<BoardIr, String> {
+    reject_kicad_input(path)?;
     let spec = load_spec_file(path)?;
-    BoardIr::from_spec_with_base(&spec, spec_base_dir(path))
+    BoardIr::from_spec(&spec)
 }
 
 #[derive(Default, Deserialize)]
 struct JsonBoardProbe {
-    footprint_libs: Option<serde::de::IgnoredAny>,
-    netlist: Option<serde::de::IgnoredAny>,
     size_nm: Option<serde::de::IgnoredAny>,
     filled_pours: Option<serde::de::IgnoredAny>,
     filled_teardrops: Option<serde::de::IgnoredAny>,
@@ -581,24 +629,18 @@ fn write_text_file(path: &Path, content: &str) -> Result<(), String> {
 }
 
 fn load_board_input(path: &Path) -> Result<BoardIr, String> {
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(str::to_ascii_lowercase);
-    match ext.as_deref() {
-        Some("kicad_pcb") => return import_kicad_pcb(path, None),
-        Some("toml") => return load_spec_as_ir(path),
-        _ => {}
+    let ext = reject_kicad_input(path)?;
+    if ext.as_deref() == Some("toml") {
+        return BoardIr::from_spec(&load_spec_file(path)?);
     }
 
     let text = fs::read_to_string(path)
         .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
-    let base = spec_base_dir(path);
     if let Ok(probe) = serde_json::from_str::<JsonBoardProbe>(&text) {
-        if probe.footprint_libs.is_some() || probe.netlist.is_some() || probe.size_nm.is_some() {
+        if probe.size_nm.is_some() {
             let spec: BoardSpec = serde_json::from_str(&text)
                 .map_err(|e| format!("failed to parse JSON spec '{}': {e}", path.display()))?;
-            return BoardIr::from_spec_with_base(&spec, base);
+            return BoardIr::from_spec(&spec);
         }
         if probe.filled_pours.is_some() || probe.filled_teardrops.is_some() {
             let ir: BoardIr = serde_json::from_str(&text)
@@ -606,7 +648,7 @@ fn load_board_input(path: &Path) -> Result<BoardIr, String> {
             return validate_loaded_ir(ir, path);
         }
         match serde_json::from_str::<BoardSpec>(&text) {
-            Ok(spec) => return BoardIr::from_spec_with_base(&spec, base),
+            Ok(spec) => return BoardIr::from_spec(&spec),
             Err(spec_err) => {
                 if let Ok(ir) = serde_json::from_str::<BoardIr>(&text) {
                     return validate_loaded_ir(ir, path);
@@ -621,7 +663,7 @@ fn load_board_input(path: &Path) -> Result<BoardIr, String> {
 
     let spec: BoardSpec = toml::from_str(&text)
         .map_err(|e| format!("failed to parse spec '{}': {e}", path.display()))?;
-    BoardIr::from_spec_with_base(&spec, base)
+    BoardIr::from_spec(&spec)
 }
 
 fn to_net_set(items: Vec<String>) -> HashSet<String> {
@@ -639,16 +681,6 @@ fn print_json<T: Serialize>(value: &T, label: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn write_or_print(text: String, out: Option<PathBuf>) -> Result<(), String> {
-    if let Some(out_path) = out {
-        fs::write(&out_path, text)
-            .map_err(|e| format!("failed to write '{}': {e}", out_path.display()))?;
-    } else {
-        println!("{text}");
-    }
-    Ok(())
-}
-
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         Command::DumpSpec { input, format, out } => {
@@ -657,15 +689,14 @@ fn run(cli: Cli) -> Result<(), String> {
                 serde_json::to_string_pretty(&ir)
                     .map_err(|e| format!("failed to serialize BoardIr: {e}"))?
             } else {
-                let spec = sample_spec();
-                match format {
-                    SpecFormat::Json => serde_json::to_string_pretty(&spec)
-                        .map_err(|e| format!("failed to serialize JSON spec: {e}"))?,
-                    SpecFormat::Toml => toml::to_string_pretty(&spec)
-                        .map_err(|e| format!("failed to serialize TOML spec: {e}"))?,
-                }
+                format.render(&sample_spec())?
             };
-            write_or_print(text, out)
+            if let Some(out_path) = out {
+                write_text_file(&out_path, &text)
+            } else {
+                println!("{text}");
+                Ok(())
+            }
         }
         Command::Build {
             input,
@@ -1233,12 +1264,7 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
-        Command::ImportKicad { input, out, pro } => {
-            let ir = import_kicad_pcb(&input, pro.as_deref())?;
-            let text = serde_json::to_string_pretty(&ir)
-                .map_err(|e| format!("failed to serialize BoardIr: {e}"))?;
-            write_or_print(text, out)
-        }
+        Command::ImportKicad(args) => run_import_kicad_cmd(args),
         Command::ExportKicad { input, out, no_pro } => {
             let ir = load_board_input(&input)?;
             export_kicad_pcb(&ir, &out, !no_pro)?;
@@ -1754,6 +1780,105 @@ fn run_panel_cmd(args: PanelArgs) -> Result<(), String> {
         }
     } else {
         print_json(&panel, "BoardIr")?;
+    }
+    Ok(())
+}
+
+#[derive(Args)]
+struct ImportKicadArgs {
+    /// KiCad project directory, .kicad_pcb, .net/.kicad_net, or .kicad_pro file.
+    input: PathBuf,
+    /// Output BoardSpec path (.toml or .json); omit to print to stdout.
+    #[arg(short, long)]
+    out: Option<PathBuf>,
+    /// Explicit .kicad_pcb path (overrides directory auto-discovery).
+    #[arg(long)]
+    pcb: Option<PathBuf>,
+    /// Explicit .kicad_pro path (overrides auto-discovery).
+    #[arg(long)]
+    pro: Option<PathBuf>,
+    /// Explicit .net / .kicad_net netlist path (overrides auto-discovery).
+    #[arg(long)]
+    net: Option<PathBuf>,
+    /// Extra .pretty directory or .kicad_mod file to resolve footprints from (repeatable).
+    #[arg(long = "footprint-lib")]
+    footprint_libs: Vec<PathBuf>,
+    /// Board size in millimeters (<W>x<H>, e.g. 50x40) when importing without a .kicad_pcb.
+    #[arg(long)]
+    size_mm: Option<String>,
+    /// Output format (defaults to -o extension, or toml on stdout).
+    #[arg(long, value_enum)]
+    format: Option<SpecFormat>,
+    /// Print JSON import summary when writing to -o.
+    #[arg(long)]
+    json: bool,
+}
+
+fn parse_size_mm_pair(raw: &str) -> Result<[Nm; 2], String> {
+    let trimmed = raw.trim();
+    let (w_str, h_str) = trimmed
+        .split_once('x')
+        .or_else(|| trimmed.split_once('X'))
+        .ok_or_else(|| format!("invalid --size-mm '{raw}': expected <W>x<H> (e.g. 50x40)"))?;
+    let w: f64 = w_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid width in --size-mm '{raw}'"))?;
+    let h: f64 = h_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid height in --size-mm '{raw}'"))?;
+    Ok([parse_mm(w, "size-mm", true)?, parse_mm(h, "size-mm", true)?])
+}
+
+fn run_import_kicad_cmd(args: ImportKicadArgs) -> Result<(), String> {
+    if args.json && args.out.is_none() {
+        return Err("--json requires -o/--out".into());
+    }
+    let board_size_nm = args
+        .size_mm
+        .as_deref()
+        .map(parse_size_mm_pair)
+        .transpose()?;
+    let opts = KicadImportOptions {
+        pcb: args.pcb,
+        pro: args.pro,
+        net: args.net,
+        footprint_libs: args.footprint_libs,
+        board_size_nm,
+    };
+    let (spec, report) = import_kicad_project(&args.input, &opts)?;
+    let fmt = args.format.unwrap_or_else(|| {
+        if args
+            .out
+            .as_deref()
+            .and_then(|p| p.extension())
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        {
+            SpecFormat::Json
+        } else {
+            SpecFormat::Toml
+        }
+    });
+    let text = fmt.render(&spec)?;
+    if let Some(out_path) = args.out {
+        write_text_file(&out_path, &text)?;
+        if args.json {
+            print_json(&report, "KicadImportReport")?;
+        } else {
+            println!(
+                "Imported '{}' ({} footprints, {} placements ({} unplaced), {} nets) -> '{}'",
+                report.board_name,
+                report.footprints,
+                report.placements,
+                report.unplaced,
+                report.nets,
+                out_path.display()
+            );
+        }
+    } else {
+        println!("{text}");
     }
     Ok(())
 }

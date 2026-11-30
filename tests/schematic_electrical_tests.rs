@@ -254,6 +254,14 @@ pin_nets = { "1" = "SIG", "2" = "GND" }
 #[test]
 fn schematic_kicad_netlist_pinfunction_escaping_empty_board_and_cli() {
     let dir = temp_dir("sch_cli");
+    fs::write(
+        dir.join("SOIC8.kicad_mod"),
+        r#"(footprint "SOIC8" (layer "F.Cu")
+  (pad "1" smd rect (at -2.0 0) (size 0.6 1.2) (layers "F.Cu" "F.Mask" "F.Paste"))
+  (pad "2" smd rect (at -0.7 0) (size 0.6 1.2) (layers "F.Cu" "F.Mask" "F.Paste"))
+)"#,
+    )
+    .unwrap();
     let net_path = dir.join("design.net");
     fs::write(
         &net_path,
@@ -279,31 +287,14 @@ fn schematic_kicad_netlist_pinfunction_escaping_empty_board_and_cli() {
     )
     .unwrap();
 
+    let (mut spec, _) =
+        boardc::kicad_io::import_kicad_project(&net_path, &Default::default()).unwrap();
+    spec.name = "Net<Board>&\"1\"".into();
     let spec_path = dir.join("board.toml");
-    fs::write(
-        &spec_path,
-        r#"
-name = "Net<Board>&\"1\""
-size_nm = [20000000, 20000000]
-netlist = "design.net"
+    boardc::ir::save_spec_file(&spec, &spec_path).unwrap();
 
-[footprints.SOIC8]
-kind = "soic"
-pins = 8
-pitch_nm = 1270000
-body_width_nm = 3900000
-lead_span_nm = 6000000
-
-[[placements]]
-refdes = "U1"
-footprint = "SOIC8"
-pos = { x = 10000000, y = 10000000 }
-"#,
-    )
-    .unwrap();
-
-    let spec = boardc::ir::load_spec_file(&spec_path).unwrap();
-    let ir = BoardIr::from_spec_with_base(&spec, Some(&dir)).unwrap();
+    let loaded = boardc::ir::load_spec_file(&spec_path).unwrap();
+    let ir = BoardIr::from_spec(&loaded).unwrap();
     let svg = render_schematic_svg(&ir);
     assert!(svg.contains("VDD_IN [PWR]"));
     assert!(svg.contains("[OUT] UART_TX_PIN"));
@@ -1409,22 +1400,11 @@ fn thermal_plane_credits_filled_pours_only_and_split_pours() {
 }
 
 #[test]
-fn netlist_pin_labels_do_not_shadow_explicit_pin_names() {
-    let dir = temp_dir("pin_label_prec");
-    fs::write(
-        dir.join("n.net"),
-        r#"(export (version "E")
-  (components (comp (ref "U1") (value "V") (footprint "FP")))
-  (nets (net (code "1") (name "SIG")
-    (node (ref "U1") (pin "1") (pinfunction "NETLIST_NAME"))))
-)"#,
-    )
-    .unwrap();
+fn placement_pin_labels_override_footprint_pin_names() {
     let spec: BoardSpec = toml::from_str(
         r#"
 name = "lbl_prec"
 size_nm = [10000000, 10000000]
-netlist = "n.net"
 [footprints.FP]
 kind = "chip2_pin"
 package = "0603"
@@ -1433,14 +1413,20 @@ pin_names = { EXPLICIT_NAME = "1", OTHER = "2" }
 refdes = "U1"
 footprint = "FP"
 pos = { x = 5000000, y = 5000000 }
+pin_nets = { "1" = "SIG", "2" = "GND" }
+[[placements]]
+refdes = "U2"
+footprint = "FP"
+pos = { x = 7000000, y = 5000000 }
+pin_nets = { "1" = "SIG", "2" = "GND" }
+pin_labels = { "1" = "PL_OVERRIDE" }
 "#,
     )
     .unwrap();
-    let ir = BoardIr::from_spec_with_base(&spec, Some(&dir)).unwrap();
+    let ir = BoardIr::from_spec(&spec).unwrap();
     let svg = render_schematic_svg(&ir);
     assert!(svg.contains("EXPLICIT_NAME"));
-    assert!(!svg.contains("NETLIST_NAME"));
-    let _ = fs::remove_dir_all(&dir);
+    assert!(svg.contains("PL_OVERRIDE"));
 }
 
 #[test]

@@ -2,9 +2,7 @@ use std::fs;
 use std::process::Command;
 
 use boardc::geom::{pad_to_world_shape, polygon_area};
-use boardc::ir::{
-    Graphic, KeepoutKind, LayerKind, PadKind, PadShape, Pt, Side, load_board_json, mm,
-};
+use boardc::ir::{BoardIr, Graphic, KeepoutKind, LayerKind, PadKind, PadShape, Pt, Side, mm};
 use boardc::kicad_io::{import_kicad_pcb, parse_kicad_mod, parse_kicad_pcb};
 
 fn pad_center(shape: &boardc::geom::ResolvedShape) -> Pt {
@@ -188,12 +186,14 @@ fn parse_kicad_pcb_handles_bottom_rotations_and_stackup_thickness() {
 }
 
 #[test]
-fn cli_import_kicad_writes_valid_board_ir_json() {
+fn cli_import_kicad_writes_valid_board_spec_toml_and_json() {
     let tmp_dir = std::env::temp_dir().join("boardc_test_import_kicad");
+    let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).unwrap();
     let pcb_path = tmp_dir.join("mini.kicad_pcb");
     let pro_path = tmp_dir.join("mini.kicad_pro");
-    let out_path = tmp_dir.join("mini.ir.json");
+    let out_toml = tmp_dir.join("mini.toml");
+    let out_json = tmp_dir.join("mini.spec.json");
 
     fs::write(
         &pcb_path,
@@ -212,24 +212,27 @@ fn cli_import_kicad_writes_valid_board_ir_json() {
     )
     .unwrap();
 
-    let status = Command::new(env!("CARGO_BIN_EXE_boardc"))
-        .args([
-            "import-kicad",
-            pcb_path.to_str().unwrap(),
-            "-o",
-            out_path.to_str().unwrap(),
-            "--pro",
-            pro_path.to_str().unwrap(),
-        ])
-        .status()
-        .expect("run boardc import-kicad");
-    assert!(status.success());
+    for out_path in [&out_toml, &out_json] {
+        let status = Command::new(env!("CARGO_BIN_EXE_boardc"))
+            .args([
+                "import-kicad",
+                pcb_path.to_str().unwrap(),
+                "-o",
+                out_path.to_str().unwrap(),
+                "--pro",
+                pro_path.to_str().unwrap(),
+            ])
+            .status()
+            .expect("run boardc import-kicad");
+        assert!(status.success());
 
-    let ir = load_board_json(&out_path).expect("load output json");
-    let direct = import_kicad_pcb(&pcb_path, Some(&pro_path)).expect("direct import_kicad_pcb");
-    assert_eq!(ir, direct);
-    assert_eq!(ir.placements.len(), 1);
-    assert_eq!(ir.rules.clearance_nm, mm(0.15));
+        let spec = boardc::ir::load_spec_file(out_path).expect("load output spec");
+        let ir = BoardIr::from_spec(&spec).expect("lower imported spec");
+        let direct = import_kicad_pcb(&pcb_path, Some(&pro_path)).expect("direct import_kicad_pcb");
+        assert_eq!(ir, direct);
+        assert_eq!(ir.placements.len(), 1);
+        assert_eq!(ir.rules.clearance_nm, mm(0.15));
+    }
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }

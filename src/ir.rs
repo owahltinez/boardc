@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::spec::{
     BoardSpec, FootprintSpec, SubcircuitInstance, SubcircuitSpec, load_board_json, load_spec_file,
-    save_board_json,
+    render_spec_toml, save_board_json, save_spec_file,
 };
 
 pub fn same_named_net(a: &str, b: &str) -> bool {
@@ -1430,7 +1430,7 @@ pub struct Teardrop {
     pub poly: Vec<Pt>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct BoardIr {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

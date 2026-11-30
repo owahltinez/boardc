@@ -24,7 +24,7 @@ For coding agents, run `boardc skill install` (or read [SKILL.md](SKILL.md) dire
 ## Architecture
 
 - **Canonical Coordinates & Units**: Integer nanometers (`Nm = i64`, `1 mm = 1_000_000 nm`) in a right-handed 2D frame (`+X` right, `+Y` up, CCW rotation positive). Bottom-side placements flip across local `X` (`ly' = -ly`) before rotating CCW by `rot_deg` and remapping `Top <-> Bottom` layers. KiCad Y-down conversion is isolated strictly at the import (`src/kicad_io.rs`) and export (`src/kicad_export.rs`) file boundaries.
-- **Core IR & Parametric Footprints** (`src/ir.rs`, `src/spec.rs`, `src/spec_expand.rs`, `src/footprints.rs`, `src/footprints_extra.rs`, `src/geom.rs`, `src/shapes.rs`, `src/poly_index.rs`): JSON/TOML `BoardSpec` and canonical `BoardIr`, IPC-7351 parametric footprints (`0201`/`0402`/`0603`/`0805`/`1206`/`1210`/`2010`/`2512`, `SOIC`, `LQFP`, `BGA`, `QFN`, `SOT23`, single/multi-row `PinHeader`, plated/unplated `MountingHole`, `Fiducial`) with IPC/JEDEC default `height_nm` (overridable per footprint or placement), slotted/oval pad drills (`drill_size_nm`), custom footprints with 3D `models`, `.kicad_mod` library overlays (`pin_types`/`pin_names`/`courtyard`/`height_nm`), `pin_names` aliases, `[nets]` shorthand pin arrays, reusable `[subcircuits.<Name>]` / `[[instances]]` blocks, and exact continuous 2D shape distance primitives with flat-grid polygon indexing.
+- **Core IR & Parametric Footprints** (`src/ir.rs`, `src/spec.rs`, `src/spec_serde.rs`, `src/spec_expand.rs`, `src/footprints.rs`, `src/footprints_extra.rs`, `src/geom.rs`, `src/shapes.rs`, `src/poly_index.rs`): Self-contained JSON/TOML `BoardSpec` and canonical `BoardIr` with zero external file references, IPC-7351 parametric footprints (`0201`/`0402`/`0603`/`0805`/`1206`/`1210`/`2010`/`2512`, `SOIC`, `LQFP`, `BGA`, `QFN`, `SOT23`, single/multi-row `PinHeader`, plated/unplated `MountingHole`, `Fiducial`) with IPC/JEDEC default `height_nm` (overridable per footprint or placement), slotted/oval pad drills (`drill_size_nm`), custom footprints with 3D `models`, `pin_names` aliases, `[nets]` shorthand pin arrays, reusable `[subcircuits.<Name>]` / `[[instances]]` blocks, and exact continuous 2D shape distance primitives with flat-grid polygon indexing.
 - **Placement, Global Floorplanning & Power Vias** (`src/place.rs`, `src/place_floorplan.rs`, `src/place_floorplan_opt.rs`, `src/place_legalize.rs`, `src/place_vias.rs`): Deterministic wirelength-driven global floorplanner (for `unplaced = true` / omitted `pos` or `--floorplan`) + placement legalizer (courtyards, keepouts, edge clearance, BGA shadow rules, decoupling-capacitor proximity) and power-via / thermal-array solver supporting blind/buried/microvia spans without sealing BGA channels or pinching pours.
 - **Zone Filler, Via Stitching, Teardrops & Choke Analysis** (`src/zones.rs`, `src/stitch.rs`, `src/teardrops.rs`): Priority-ordered Clipper2 copper pours with edge/keepout/antipad clearances (round and slotted drills), thermal reliefs, dead-island and sliver pruning, copper-graph split-pour and narrow-neck choke detection, automatic grid/staggered/perimeter via stitching (`[[via_stitching]]` / `boardc stitch`) with choke avoidance, and DRC-clean copper teardrops (`[teardrops]` / `boardc teardrops`).
 - **Controlled Impedance Solver & Stackup Metadata** (`src/impedance.rs`, `src/ir.rs`, `src/fab_job.rs`): Per-dielectric `dielectric_er` and `dielectric_loss_tangent` round-tripped through KiCad `.kicad_pcb` (including multi-ply `addsublayer` series averaging) and emitted to `<name>-job.gbrjob`, plus a zero-dependency analytical solver for microstrip, embedded microstrip, symmetric/offset stripline, and edge-coupled differential pairs (forward `Z0`/`Zdiff`/`Zeven`/`Zodd`/delay and inverse `--target-ohm` width synthesis via `boardc impedance`).
@@ -38,7 +38,7 @@ For coding agents, run `boardc skill install` (or read [SKILL.md](SKILL.md) dire
 `boardc` has zero external binary dependencies (it never shells out to `kicad-cli` or `gerbv`) and never chases KiCad bug-compatibility:
 
 - **Native Fab Verification (`src/verify.rs`)**: Re-parses every emitted Gerber via `gerber_parser`, parses PTH/NPTH and blind/buried Excellon `.drl` files independently, verifies bounds and 1-to-1 drill counts/diameters/positions, and reconstructs copper islands per layer with full `%LPD*%` / `%LPC*%` polarity replay and PTH barrel connectivity to verify zero shorts and zero opens against the `BoardIr` netlist.
-- **KiCad File Interop (`import-kicad` / `export-kicad`)**: Reads `.kicad_pcb`/`.kicad_pro`/`.kicad_mod`/`.kicad_net` and writes `.kicad_pcb` + `.kicad_pro` as pure files so you can import existing designs or open outputs in KiCad externally if desired.
+- **KiCad File Interop (`import-kicad` / `export-kicad`)**: Single-boundary project importer (`boardc import-kicad`) ingests a KiCad project directory or `.kicad_pcb`/`.kicad_pro`/`.net`/`.pretty`/`.kicad_mod` files into one standalone native `BoardSpec` TOML/JSON, and `boardc export-kicad` writes `.kicad_pcb` + `.kicad_pro` as pure files for external inspection.
 
 ## CLI Subcommands
 
@@ -60,7 +60,7 @@ boardc step <INPUT> -o <OUT_STEP> [--no-drills] [--vias] [--include-dnp] [--defa
 boardc svg <INPUT> -o <OUT_SVG_OR_DIR> [--view top|bottom|assembly-top|assembly-bottom|drill-map|schematic] [--layer <LAYER>] [--no-hotspots]
 boardc schematic <INPUT> -o <OUT_SVG>
 boardc verify <INPUT> --fab-dir <FAB_DIR> [--json]
-boardc import-kicad <KICAD_PCB> [--pro <KICAD_PRO>] [-o <OUT_BOARD_JSON>]
+boardc import-kicad <DIR_OR_FILE> [--pcb <PCB>] [--pro <PRO>] [--net <NET>] [--footprint-lib <PATH>]... [--size-mm <WxH>] [--format toml|json] [-o <OUT_SPEC>] [--json]
 boardc export-kicad <INPUT> -o <OUT_KICAD_PCB> [--no-pro]
 boardc dump-spec [-i <SPEC>] [--format toml|json] [-o <OUT>]
 boardc skill <install|uninstall|show> [--to <DIR>]
@@ -68,7 +68,7 @@ boardc skill <install|uninstall|show> [--to <DIR>]
 
 ## Native BoardSpec Format (TOML/JSON)
 
-`boardc` accepts `.toml` or `.json` `BoardSpec` files as well as compiled `BoardIr` JSON and read-only `.kicad_pcb` files. Use `boardc dump-spec --format toml` to generate a starter spec:
+`boardc` subcommands operate exclusively on self-contained `.toml` or `.json` `BoardSpec` files and compiled `BoardIr` JSON (ingest KiCad projects once via `boardc import-kicad`). Use `boardc dump-spec --format toml` to generate a starter spec:
 
 ```toml
 name = "example"

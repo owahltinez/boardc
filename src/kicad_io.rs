@@ -15,6 +15,7 @@ use crate::kicad_geom::{
     parse_graphic_node, parse_kicad_sexp, parse_layers_list, parse_net_ref, parse_pt, parse_pts,
     parse_stroke_width,
 };
+pub use crate::kicad_import::{KicadImportOptions, KicadImportReport, import_kicad_project};
 pub use crate::kicad_net::{
     KicadNetlist, NetlistComponent, NetlistNet, load_kicad_net, parse_kicad_net,
 };
@@ -166,11 +167,20 @@ fn parse_model_3d(node: &SExp) -> Option<Model3d> {
     if path.is_empty() {
         return None;
     }
+    let offset_mm = parse_xyz(node, "offset", [0.0, 0.0, 0.0]);
+    let scale = parse_xyz(node, "scale", [1.0, 1.0, 1.0]);
+    let rotate_deg = parse_xyz(node, "rotate", [0.0, 0.0, 0.0]);
+    if offset_mm.iter().any(|v| !v.is_finite())
+        || scale.iter().any(|v| !v.is_finite() || *v == 0.0)
+        || rotate_deg.iter().any(|v| !v.is_finite())
+    {
+        return None;
+    }
     Some(Model3d {
         path: path.to_string(),
-        offset_mm: parse_xyz(node, "offset", [0.0, 0.0, 0.0]),
-        scale: parse_xyz(node, "scale", [1.0, 1.0, 1.0]),
-        rotate_deg: parse_xyz(node, "rotate", [0.0, 0.0, 0.0]),
+        offset_mm,
+        scale,
+        rotate_deg,
     })
 }
 
@@ -241,7 +251,10 @@ fn parse_pad(
                 .filter_map(SExp::as_f64)
                 .collect();
             match nums.as_slice() {
-                [dia] => Some((Some(mm(*dia)), None)),
+                [dia] => {
+                    let d = mm(*dia);
+                    (d > 0).then_some((Some(d), None))
+                }
                 [d1, d2, ..] => {
                     let w = mm(*d1);
                     let h = mm(*d2);

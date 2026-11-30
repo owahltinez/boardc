@@ -21,25 +21,36 @@ fn tmp_test_dir(tag: &str) -> PathBuf {
 
 #[test]
 fn issue_34_minimal_example_and_erc_drc_route() {
-    let dir = tmp_test_dir("issue34");
-    let lib = dir.join("libs");
-    fs::create_dir_all(&lib).unwrap();
-    fs::write(
-        lib.join("VFBGA169.kicad_mod"),
-        r#"(footprint "VFBGA169"
-  (version 20241229) (layer "F.Cu")
-  (pad "L11" smd circle (at -1.5 0) (size 0.35 0.35) (layers "F.Cu" "F.Mask" "F.Paste"))
-  (pad "A1" smd circle (at 0 1.0) (size 0.35 0.35) (layers "F.Cu" "F.Mask" "F.Paste"))
-  (pad "B2" smd circle (at 0 -1.0) (size 0.35 0.35) (layers "F.Cu" "F.Mask" "F.Paste"))
-  (pad "G1" smd circle (at 1.5 0) (size 0.35 0.35) (layers "F.Cu" "F.Mask" "F.Paste"))
-)"#,
-    )
-    .unwrap();
-
     let toml_spec = r#"
 name = "issue34_minimal"
 size_nm = [30000000, 20000000]
-footprint_libs = ["libs"]
+
+[footprints.VFBGA169]
+kind = "custom"
+[[footprints.VFBGA169.pads]]
+name = "L11"
+kind = "smd"
+shape = { shape = "circle", diameter = 350000 }
+pos = { x = -1500000, y = 0 }
+layers = ["F.Cu", "F.Mask", "F.Paste"]
+[[footprints.VFBGA169.pads]]
+name = "A1"
+kind = "smd"
+shape = { shape = "circle", diameter = 350000 }
+pos = { x = 0, y = 1000000 }
+layers = ["F.Cu", "F.Mask", "F.Paste"]
+[[footprints.VFBGA169.pads]]
+name = "B2"
+kind = "smd"
+shape = { shape = "circle", diameter = 350000 }
+pos = { x = 0, y = -1000000 }
+layers = ["F.Cu", "F.Mask", "F.Paste"]
+[[footprints.VFBGA169.pads]]
+name = "G1"
+kind = "smd"
+shape = { shape = "circle", diameter = 350000 }
+pos = { x = 1500000, y = 0 }
+layers = ["F.Cu", "F.Mask", "F.Paste"]
 
 [footprints.VFBGA169.pin_names]
 PB5 = "L11"
@@ -75,7 +86,7 @@ GND = ["U1.GND", "P1.GND"]
 "#;
 
     let spec: BoardSpec = toml::from_str(toml_spec).unwrap();
-    let mut ir = BoardIr::from_spec_with_base(&spec, Some(&dir)).unwrap();
+    let mut ir = BoardIr::from_spec(&spec).unwrap();
 
     assert_eq!(ir.footprints["VFBGA169"].pin_types["L11"], PinType::Out);
     assert_eq!(ir.footprints["VFBGA169"].pin_types["A1"], PinType::PowerIn);
@@ -101,7 +112,6 @@ GND = ["U1.GND", "P1.GND"]
 
     let drc = check_board_drc(&ir);
     assert!(drc.passed, "expected DRC pass, got: {:?}", drc.violations);
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -232,45 +242,47 @@ pins = ["R2.1", ["J1", "1.A"]]
 
 #[test]
 fn pin_names_all_variants_lowering_and_validation() {
-    let dir = tmp_test_dir("pin_names");
-    let lib = dir.join("custom.pretty");
-    fs::create_dir_all(&lib).unwrap();
-    fs::write(
-        lib.join("LIB_IC.kicad_mod"),
-        r#"(footprint "LIB_IC"
-  (version 20241229) (layer "F.Cu")
-  (pad "1" smd rect (at -1 0) (size 0.4 0.4) (layers "F.Cu" "F.Mask" "F.Paste"))
-  (pad "2" smd rect (at 0 0) (size 0.4 0.4) (layers "F.Cu" "F.Mask" "F.Paste"))
-  (pad "3" smd rect (at 1 0) (size 0.4 0.4) (layers "F.Cu" "F.Mask" "F.Paste"))
-  (pad "MH1" np_thru_hole circle (at 0 1.5) (size 1.0 1.0) (drill 1.0) (layers "*.Cu" "*.Mask"))
-)"#,
-    )
-    .unwrap();
-    let net_path = dir.join("board.net");
-    fs::write(
-        &net_path,
-        r#"(export (version "D")
-  (components (comp (ref "UL1") (value "IC") (footprint "custom:LIB_IC")))
-  (libparts
-    (libpart (lib "my") (part "IC")
-      (pins
-        (pin (num "1") (name "IN") (type "input"))
-        (pin (num "2") (name "OUT") (type "output"))
-        (pin (num "3") (name "GND") (type "power_in"))))))"#,
-    )
-    .unwrap();
-
-    // Test Lib (two placements sharing same lib footprint), Bga, Qfn, Chip2Pin, Sot23, PinHeader, Custom.
+    // Test Custom (two placements sharing same custom footprint with NPTH), Bga, Qfn, Chip2Pin, Sot23, PinHeader.
     let ok_toml = r#"
 name = "all_fp_kinds"
 size_nm = [50000000, 40000000]
-footprint_libs = ["custom.pretty"]
-netlist = "board.net"
+
+[footprints.LIB_IC]
+kind = "custom"
+[[footprints.LIB_IC.pads]]
+name = "1"
+kind = "smd"
+shape = { shape = "rect", width = 400000, height = 400000 }
+pos = { x = -1000000, y = 0 }
+layers = ["F.Cu", "F.Mask", "F.Paste"]
+[[footprints.LIB_IC.pads]]
+name = "2"
+kind = "smd"
+shape = { shape = "rect", width = 400000, height = 400000 }
+pos = { x = 0, y = 0 }
+layers = ["F.Cu", "F.Mask", "F.Paste"]
+[[footprints.LIB_IC.pads]]
+name = "3"
+kind = "smd"
+shape = { shape = "rect", width = 400000, height = 400000 }
+pos = { x = 1000000, y = 0 }
+layers = ["F.Cu", "F.Mask", "F.Paste"]
+[[footprints.LIB_IC.pads]]
+name = "MH1"
+kind = "npth"
+shape = { shape = "circle", diameter = 1000000 }
+pos = { x = 0, y = 1500000 }
+drill_nm = 1000000
+layers = ["*.Cu", "*.Mask"]
 
 [footprints.LIB_IC.pin_names]
 IN_A = "1"
 IN_ALIAS2 = "1"
 PWR = ["2", "3"]
+
+[footprints.LIB_IC.pin_types]
+IN_A = "in"
+PWR = "power_in"
 
 [footprints.U_BGA]
 kind = "bga"
@@ -372,13 +384,13 @@ GND = ["R1.B", "US1.SRC", "J1.P2", "D1.CATHODE"]
 "#;
 
     let spec: BoardSpec = toml::from_str(ok_toml).unwrap();
-    let ir = BoardIr::from_spec_with_base(&spec, Some(&dir)).unwrap();
-    // Placement alias overrides netlist (libparts) input -> output on UL1.1.
+    let ir = BoardIr::from_spec(&spec).unwrap();
+    // Placement alias overrides footprint input -> output on UL1.1.
     assert_eq!(ir.placements[0].pin_types["1"], PinType::Out);
     assert_eq!(ir.placements[0].pin_nets["1"], "SIG_NET");
     assert_eq!(ir.placements[0].pin_nets["2"], "VCC");
     assert_eq!(ir.placements[0].pin_nets["3"], "VCC");
-    // Second Lib placement also uses lowered alias.
+    // Second placement sharing the footprint also uses lowered alias.
     assert_eq!(ir.placements[1].pin_nets["1"], "SIG_NET");
     // Multi-pad expansion deduplicated UB1.A1 inside VDD_NET.
     assert_eq!(
@@ -431,18 +443,14 @@ GND = ["R1.B", "US1.SRC", "J1.P2", "D1.CATHODE"]
             "GND = [\"R1.B\", \"US1.SRC\", \"J1.P2\", \"D1.CATHODE\"]",
             "GND = [\"UB1.B2\", \"R1.B\", \"US1.SRC\", \"J1.P2\", \"D1.CATHODE\"]",
         ),
-        // Empty Lib overlay.
-        format!("{ok_toml}\n[footprints.EMPTY_LIB]\nkind = \"lib\"\n"),
     ];
     for (idx, bad) in bad_cases.iter().enumerate() {
         let s: BoardSpec = toml::from_str(bad).expect("valid TOML");
         assert!(
-            BoardIr::from_spec_with_base(&s, Some(&dir)).is_err(),
+            BoardIr::from_spec(&s).is_err(),
             "expected error for case #{idx}"
         );
     }
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1531,26 +1539,28 @@ pin_names = { VDD = ["A1", "B2"], SIG = "A2" }
 }
 
 #[test]
-fn spec_roundtrip_private_port_qualified_lib_and_subcircuit_drc() {
+fn spec_roundtrip_private_port_qualified_fp_and_subcircuit_drc() {
     let dir = tmp_test_dir("roundtrip_drc");
-    let lib = dir.join("custom.pretty");
-    fs::create_dir_all(&lib).unwrap();
-    fs::write(
-        lib.join("LIB_IC.kicad_mod"),
-        r#"(footprint "LIB_IC"
-  (version 20241229) (layer "F.Cu")
-  (pad "1" smd rect (at -1 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask" "F.Paste"))
-  (pad "2" smd rect (at 1 0) (size 0.5 0.5) (layers "F.Cu" "F.Mask" "F.Paste"))
-)"#,
-    )
-    .unwrap();
-
     let toml_spec = r#"
 name = "roundtrip_drc"
 size_nm = [40000000, 30000000]
-footprint_libs = ["custom.pretty"]
 
-[footprints.LIB_IC.pin_names]
+[footprints."custom:LIB_IC"]
+kind = "custom"
+[[footprints."custom:LIB_IC".pads]]
+name = "1"
+kind = "smd"
+shape = { shape = "rect", width = 500000, height = 500000 }
+pos = { x = -1000000, y = 0 }
+layers = ["F.Cu", "F.Mask", "F.Paste"]
+[[footprints."custom:LIB_IC".pads]]
+name = "2"
+kind = "smd"
+shape = { shape = "rect", width = 500000, height = 500000 }
+pos = { x = 1000000, y = 0 }
+layers = ["F.Cu", "F.Mask", "F.Paste"]
+
+[footprints."custom:LIB_IC".pin_names]
 IN = "1"
 OUT = "2"
 
@@ -1623,7 +1633,7 @@ pos = { x = 20000000, y = 15000000 }
     let spec_json: BoardSpec = serde_json::from_str(&json).unwrap();
     assert_eq!(spec_json, spec_toml);
 
-    let mut ir = BoardIr::from_spec_with_base(&spec_json, Some(&dir)).unwrap();
+    let mut ir = BoardIr::from_spec(&spec_json).unwrap();
     // Child port bound to parent's private net PRIV_BUS resolves to CH1_PRIV_BUS.
     assert_eq!(
         ir.nets["CH1_PRIV_BUS"].pins,

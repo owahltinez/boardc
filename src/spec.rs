@@ -1,6 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -10,24 +8,20 @@ use crate::ir::{
     Model3d, NetClass, NetDef, Nm, PadDef, PinType, Placement, PourSpec, Pt, Stackup,
     TeardropConfig, Track, Via, ViaStitchSpec, default_two_layer_stackup, trim_nonempty,
 };
-use crate::kicad_io::load_kicad_net;
 use crate::spec_expand::expand_subcircuits;
 pub use crate::spec_expand::{SubcircuitInstance, SubcircuitSpec};
-use crate::spec_kicad::{
-    apply_netlist_components, apply_netlist_pin_labels, apply_netlist_pin_types,
-    bare_footprint_name, resolve_footprint_from_libs, resolve_footprint_libs, resolve_spec_path,
-    sync_spec_and_netlist_nets,
+use crate::spec_serde::{deserialize_nets, deserialize_pin_names};
+pub use crate::spec_serde::{
+    load_board_json, load_spec_file, render_spec_toml, save_board_json, save_spec_file,
 };
-use crate::spec_serde::{deserialize_footprints, deserialize_nets, deserialize_pin_names};
 pub use crate::spec_validate::validate_board_ir_pins;
 use crate::spec_validate::{
-    backfill_net_names, check_subcircuit_pin_net_conflicts, finalize_footprint_pins,
-    lower_nets_pin_aliases, lower_pin_types, lower_placement_pin_nets, validate_courtyard,
-    validate_diff_pairs, validate_graphics, validate_height_nm, validate_impedance_board_refs,
-    validate_impedance_rules, validate_keepouts, validate_models, validate_net_classes,
-    validate_nets, validate_optional_rule_clearances, validate_pads,
-    validate_pin_types_for_footprint, validate_stackup, validate_teardrops, validate_via_spans,
-    validate_via_stitching,
+    check_subcircuit_pin_net_conflicts, finalize_footprint_pins, lower_nets_pin_aliases,
+    lower_pin_types, lower_placement_pin_nets, validate_courtyard, validate_diff_pairs,
+    validate_graphics, validate_height_nm, validate_impedance_board_refs, validate_impedance_rules,
+    validate_keepouts, validate_models, validate_net_classes, validate_nets,
+    validate_optional_rule_clearances, validate_pads, validate_pin_types_for_footprint,
+    validate_stackup, validate_teardrops, validate_via_spans, validate_via_stitching,
 };
 
 fn default_one() -> usize {
@@ -191,29 +185,14 @@ pub enum FootprintSpec {
     },
     Custom {
         pads: Vec<PadDef>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         courtyard: Vec<Pt>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         graphics: Vec<Graphic>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         keepouts: Vec<Keepout>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         models: Vec<Model3d>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        height_nm: Option<Nm>,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        pin_types: BTreeMap<String, PinType>,
-        #[serde(
-            default,
-            deserialize_with = "deserialize_pin_names",
-            skip_serializing_if = "BTreeMap::is_empty"
-        )]
-        pin_names: BTreeMap<String, Vec<String>>,
-    },
-    /// Pin-type, pin-alias, height, and/or courtyard overlay for a `.kicad_mod` footprint loaded from `footprint_libs`.
-    Lib {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        courtyard: Option<Vec<Pt>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         height_nm: Option<Nm>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -287,12 +266,6 @@ impl FootprintSpec {
                 ..
             }
             | Self::Custom {
-                height_nm,
-                pin_types,
-                pin_names,
-                ..
-            }
-            | Self::Lib {
                 height_nm,
                 pin_types,
                 pin_names,
@@ -387,6 +360,7 @@ impl FootprintSpec {
                 if !courtyard.is_empty() {
                     validate_courtyard(&owner, courtyard)?;
                 }
+                validate_graphics(&owner, graphics)?;
                 validate_keepouts(&owner, keepouts)?;
                 validate_models(&owner, models)?;
                 FootprintDef {
@@ -401,11 +375,6 @@ impl FootprintSpec {
                     pin_labels: BTreeMap::new(),
                 }
             }
-            Self::Lib { .. } => {
-                return Err(format!(
-                    "footprint '{name}' is a library overlay and requires footprint_libs"
-                ));
-            }
         };
         let meta = self.pin_meta();
         if let Some(h) = meta.height_nm {
@@ -414,49 +383,50 @@ impl FootprintSpec {
         }
         fp.name = name.to_string();
         fp.pin_types = meta.pin_types.clone();
-        finalize_footprint_pins(name, &mut fp, meta.pin_names)?;
+        finalize_footprint_pins(&mut fp, meta.pin_names)?;
         Ok(fp)
     }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BoardSpec {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
-    #[serde(default)]
-    pub outline: Vec<Pt>,
-    #[serde(default)]
-    pub size_nm: Option<[Nm; 2]>,
-    #[serde(default)]
-    pub cutouts: Vec<Vec<Pt>>,
-    #[serde(default)]
-    pub layers: Vec<LayerDef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub footprint_libs: Vec<String>,
+    pub outline: Vec<Pt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub netlist: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_footprints")]
+    pub size_nm: Option<[Nm; 2]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cutouts: Vec<Vec<Pt>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<LayerDef>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub footprints: BTreeMap<String, FootprintSpec>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub placements: Vec<Placement>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keepouts: Vec<Keepout>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pours: Vec<PourSpec>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tracks: Vec<Track>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vias: Vec<Via>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub via_stitching: Vec<ViaStitchSpec>,
     #[serde(default, skip_serializing_if = "TeardropConfig::is_default")]
     pub teardrops: TeardropConfig,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub net_classes: BTreeMap<String, NetClass>,
-    #[serde(default, deserialize_with = "deserialize_nets")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_nets",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub nets: BTreeMap<String, NetDef>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub subcircuits: BTreeMap<String, SubcircuitSpec>,
@@ -466,7 +436,7 @@ pub struct BoardSpec {
     pub rules: DesignRules,
     #[serde(default)]
     pub constraints: Constraints,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub graphics: Vec<Graphic>,
     #[serde(default)]
     pub stackup: Stackup,
@@ -474,13 +444,63 @@ pub struct BoardSpec {
     pub fab: FabConfig,
 }
 
-impl BoardIr {
-    pub fn from_spec(spec: &BoardSpec) -> Result<Self, String> {
-        Self::from_spec_with_base(spec, None)
+fn sync_spec_nets(placements: &mut [Placement], nets: &mut BTreeMap<String, NetDef>) {
+    let by_ref: HashMap<String, usize> = placements
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| !p.refdes.trim().is_empty())
+        .map(|(i, p)| (p.refdes.clone(), i))
+        .collect();
+
+    for (net_name, net_def) in nets.iter() {
+        if net_name.trim().is_empty() {
+            continue;
+        }
+        for (refdes, pin) in &net_def.pins {
+            if let Some(&idx) = by_ref.get(refdes.as_str()) {
+                placements[idx]
+                    .pin_nets
+                    .entry(pin.clone())
+                    .or_insert_with(|| net_name.clone());
+            }
+        }
     }
 
-    /// Resolves `BoardSpec` into `BoardIr`, resolving relative `footprint_libs` and `netlist` paths against `base_dir`.
-    pub fn from_spec_with_base(spec: &BoardSpec, base_dir: Option<&Path>) -> Result<Self, String> {
+    for p in placements.iter_mut() {
+        p.pin_nets.retain(|_, net| !net.trim().is_empty());
+    }
+
+    nets.retain(|k, _| !k.trim().is_empty());
+    for (net_name, nd) in nets.iter_mut() {
+        if nd.name.trim().is_empty() {
+            nd.name = net_name.clone();
+        }
+        nd.pins
+            .retain(|(refdes, pin)| match by_ref.get(refdes.as_str()) {
+                Some(&idx) => {
+                    placements[idx].pin_nets.get(pin).map(String::as_str) == Some(net_name.as_str())
+                }
+                None => true,
+            });
+    }
+
+    for p in placements.iter() {
+        for (pin, net_name) in &p.pin_nets {
+            let entry = nets.entry(net_name.clone()).or_insert_with(|| NetDef {
+                name: net_name.clone(),
+                ..Default::default()
+            });
+            let pair = (p.refdes.clone(), pin.clone());
+            if !entry.pins.contains(&pair) {
+                entry.pins.push(pair);
+            }
+        }
+    }
+}
+
+impl BoardIr {
+    /// Lowers a self-contained `BoardSpec` into canonical `BoardIr` with zero filesystem I/O.
+    pub fn from_spec(spec: &BoardSpec) -> Result<Self, String> {
         let outline = if !spec.outline.is_empty() {
             spec.outline.clone()
         } else if let Some([w, h]) = spec.size_nm {
@@ -512,86 +532,40 @@ impl BoardIr {
             &expanded.constraints.impedance,
             &expanded.constraints.diff_pairs,
         )?;
-        let resolved_libs = resolve_footprint_libs(&spec.footprint_libs, base_dir)?;
-        let netlist = match spec.netlist.as_deref() {
-            Some(raw_net) => Some(load_kicad_net(&resolve_spec_path(
-                raw_net, base_dir, "netlist",
-            )?)?),
-            None => None,
-        };
 
         let mut footprints = BTreeMap::new();
         let mut fp_pin_names: HashMap<String, &BTreeMap<String, Vec<String>>> = HashMap::new();
         for (name, fp_spec) in &spec.footprints {
-            if !matches!(fp_spec, FootprintSpec::Lib { .. }) {
-                let fp = fp_spec.resolve(name)?;
-                if !fp_spec.pin_names().is_empty() {
-                    fp_pin_names.insert(name.clone(), fp_spec.pin_names());
-                }
-                footprints.insert(name.clone(), fp);
+            let fp = fp_spec.resolve(name)?;
+            if !fp_spec.pin_names().is_empty() {
+                fp_pin_names.insert(name.clone(), fp_spec.pin_names());
             }
+            footprints.insert(name.clone(), fp);
         }
-        let mut matched_overlays: HashSet<&str> = HashSet::new();
         let mut placements = expanded.placements;
         let mut nets = expanded.nets;
 
-        if let Some(ref nl) = netlist {
-            apply_netlist_components(&mut placements, nl)?;
-        }
-
         for p in &mut placements {
+            if p.locked && p.unplaced {
+                return Err(format!(
+                    "placement '{}' cannot be both locked and unplaced",
+                    p.refdes
+                ));
+            }
+            if let Some(h) = p.height_nm {
+                validate_height_nm(&format!("placement '{}'", p.refdes), "height_nm", h)?;
+            }
+            p.mpn = p.mpn.take().filter(|s| !s.trim().is_empty());
+            p.lcsc = p.lcsc.take().filter(|s| !s.trim().is_empty());
             if p.footprint.trim().is_empty() {
                 return Err(format!("placement '{}' has no footprint", p.refdes));
             }
-            let nl_comp = netlist.as_ref().and_then(|nl| nl.components.get(&p.refdes));
-            if !footprints.contains_key(&p.footprint) {
-                let qual_fallback = nl_comp
-                    .map(|c| c.footprint.as_str())
-                    .filter(|sf| !sf.is_empty() && bare_footprint_name(sf) == p.footprint);
-                if let Some(mut fp) =
-                    resolve_footprint_from_libs(&p.footprint, qual_fallback, &resolved_libs)?
-                {
-                    if let Some((key, courtyard, height_nm, pin_types, pin_names)) = [
-                        Some(p.footprint.as_str()),
-                        qual_fallback,
-                        Some(bare_footprint_name(&p.footprint)),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .find_map(|k| match spec.footprints.get_key_value(k) {
-                        Some((
-                            key,
-                            FootprintSpec::Lib {
-                                courtyard,
-                                height_nm,
-                                pin_types,
-                                pin_names,
-                            },
-                        )) => Some((key.as_str(), courtyard, height_nm, pin_types, pin_names)),
-                        _ => None,
-                    }) {
-                        matched_overlays.insert(key);
-                        if let Some(cy) = courtyard {
-                            fp.courtyard = cy.clone();
-                        }
-                        if let Some(h) = height_nm {
-                            fp.height_nm = Some(*h);
-                        }
-                        fp.pin_types = pin_types.clone();
-                        finalize_footprint_pins(key, &mut fp, pin_names)?;
-                        if !pin_names.is_empty() {
-                            fp_pin_names.insert(p.footprint.clone(), pin_names);
-                        }
-                    }
-                    footprints.insert(p.footprint.clone(), fp);
-                } else {
-                    return Err(format!(
-                        "placement '{}' references unknown footprint '{}'",
-                        p.refdes, p.footprint
-                    ));
-                }
-            }
-            let fp = &footprints[&p.footprint];
+            let Some(fp) = footprints.get(&p.footprint) else {
+                return Err(format!(
+                    "placement '{}' references unknown footprint '{}'",
+                    p.refdes, p.footprint
+                ));
+            };
             if let Some(pin_names) = fp_pin_names.get(&p.footprint) {
                 lower_pin_types(
                     "placement",
@@ -605,68 +579,13 @@ impl BoardIr {
             if !p.pin_types.is_empty() {
                 validate_pin_types_for_footprint("placement", &p.refdes, fp, &p.pin_types)?;
             }
-            if let Some(comp) = nl_comp {
-                if !comp.pin_types.is_empty() {
-                    apply_netlist_pin_types(p, fp, &comp.pin_types);
-                }
-                if !comp.pin_labels.is_empty() {
-                    apply_netlist_pin_labels(p, fp, &comp.pin_labels);
-                }
-            }
-        }
-        for (name, fp_spec) in &spec.footprints {
-            if let FootprintSpec::Lib {
-                courtyard,
-                height_nm,
-                pin_types,
-                pin_names,
-            } = fp_spec
-            {
-                if courtyard.is_none()
-                    && height_nm.is_none()
-                    && pin_types.is_empty()
-                    && pin_names.is_empty()
-                {
-                    return Err(format!(
-                        "footprint '{name}' library overlay must specify courtyard, height_nm, pin_types, and/or pin_names"
-                    ));
-                }
-                if let Some(cy) = courtyard {
-                    validate_courtyard(&format!("footprint '{name}'"), cy)?;
-                }
-                if !matched_overlays.contains(name.as_str()) {
-                    return Err(format!(
-                        "footprint '{name}' library overlay did not match any library footprint placement"
-                    ));
-                }
-            }
-        }
-
-        for p in &placements {
-            if p.locked && p.unplaced {
-                return Err(format!(
-                    "placement '{}' cannot be both locked and unplaced",
-                    p.refdes
-                ));
-            }
-            if let Some(h) = p.height_nm {
-                validate_height_nm(&format!("placement '{}'", p.refdes), "height_nm", h)?;
-            }
-        }
-        for fp in footprints.values() {
-            if let Some(h) = fp.height_nm {
-                validate_height_nm(&format!("footprint '{}'", fp.name), "height_nm", h)?;
-            }
-            validate_pads(&format!("footprint '{}'", fp.name), &fp.pads)?;
-            validate_graphics(&format!("footprint '{}'", fp.name), &fp.graphics)?;
-            validate_keepouts(&format!("footprint '{}'", fp.name), &fp.keepouts)?;
         }
         validate_graphics("board", &spec.graphics)?;
         validate_keepouts("board", &spec.keepouts)?;
 
         check_subcircuit_pin_net_conflicts(&placements, &fp_pin_names, &expanded.sub_net_pins)?;
         lower_nets_pin_aliases(&placements, &fp_pin_names, &mut nets)?;
-        sync_spec_and_netlist_nets(&mut placements, &mut nets, netlist.as_ref());
+        sync_spec_nets(&mut placements, &mut nets);
         if spec.rules.track_width_nm <= 0
             || spec.rules.via_dia_nm <= 0
             || spec.rules.via_drill_nm <= 0
@@ -720,38 +639,4 @@ impl BoardIr {
             fab: spec.fab.clone(),
         })
     }
-}
-
-pub fn load_spec_file(path: &Path) -> Result<BoardSpec, String> {
-    let text = fs::read_to_string(path)
-        .map_err(|e| format!("failed to read spec '{}': {e}", path.display()))?;
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(str::to_ascii_lowercase);
-    match ext.as_deref() {
-        Some("toml") => toml::from_str(&text)
-            .map_err(|e| format!("failed to parse TOML spec '{}': {e}", path.display())),
-        Some("json") => serde_json::from_str(&text)
-            .map_err(|e| format!("failed to parse JSON spec '{}': {e}", path.display())),
-        _ => serde_json::from_str(&text)
-            .or_else(|_| toml::from_str(&text))
-            .map_err(|e| format!("failed to parse spec '{}': {e}", path.display())),
-    }
-}
-
-pub fn save_board_json(board: &BoardIr, path: &Path) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(board)
-        .map_err(|e| format!("failed to serialize board IR: {e}"))?;
-    fs::write(path, json).map_err(|e| format!("failed to write '{}': {e}", path.display()))
-}
-
-pub fn load_board_json(path: &Path) -> Result<BoardIr, String> {
-    let text = fs::read_to_string(path)
-        .map_err(|e| format!("failed to read board IR '{}': {e}", path.display()))?;
-    let mut ir: BoardIr = serde_json::from_str(&text)
-        .map_err(|e| format!("failed to parse board IR '{}': {e}", path.display()))?;
-    validate_board_ir_pins(&ir, path)?;
-    backfill_net_names(&mut ir.nets);
-    Ok(ir)
 }
