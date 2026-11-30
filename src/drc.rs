@@ -21,10 +21,11 @@ use crate::drc_mask_bridge::check_mask_bridge;
 use crate::drc_rules::{check_drill_rules, check_edge_clearances};
 use crate::drc_scene::{
     BoardEdgeIndex, DrcInputs, KeepoutItem, PadItem, collect_drc_grids, collect_drills,
-    collect_keepouts, collect_pads, collect_pours, collect_tracks, collect_vias,
+    collect_keepouts, collect_pads, collect_pours, collect_teardrops, collect_tracks, collect_vias,
     compute_max_clearance,
 };
 use crate::drc_silk::check_silkscreen;
+use crate::drc_teardrops::check_teardrop_clearances;
 use crate::drc_voltage::VoltageCtx;
 use crate::geom::SpatialGrid;
 use crate::ir::{BoardIr, Nm, Pt, Side};
@@ -216,7 +217,8 @@ fn run_drc(board: &BoardIr, static_ctx: Option<&RepairDrcStatic>, full: bool) ->
     let vias = collect_vias(board, cu_layers);
     let drills = collect_drills(board, pads, &vias, cu_layers);
     let pours = collect_pours(board);
-    let grids = collect_drc_grids(cu_layers, pad_grid, &vias, &tracks);
+    let teardrops = collect_teardrops(board, cu_layers);
+    let grids = collect_drc_grids(cu_layers, pad_grid, &vias, &tracks, &teardrops);
     let max_clr = compute_max_clearance(board, &pours);
 
     let mask_needs_openings = board.rules.mask_to_copper_nm.is_some_and(|v| v >= 0);
@@ -281,6 +283,7 @@ fn run_drc(board: &BoardIr, static_ctx: Option<&RepairDrcStatic>, full: bool) ->
         pads,
         vias: &vias,
         pours: &pours,
+        teardrops: &teardrops,
         grids: &grids,
         max_clr,
     };
@@ -296,6 +299,7 @@ fn run_drc(board: &BoardIr, static_ctx: Option<&RepairDrcStatic>, full: bool) ->
                 check_pad_to_pad_clearances(board, &inputs, voltage, &mut v);
             }
             check_via_to_via_and_pad(board, &inputs, voltage, &mut v);
+            check_teardrop_clearances(board, &inputs, voltage, &mut v);
             check_mask_to_copper(board, &inputs, mask_openings_ref, &mut v);
             if full
                 && let (Some(req), Some((top, bot))) = (
@@ -315,7 +319,9 @@ fn run_drc(board: &BoardIr, static_ctx: Option<&RepairDrcStatic>, full: bool) ->
         let h_drills = s.spawn(|| check_drill_rules(board, &inputs, &drills, voltage));
         let h_layout = s.spawn(|| {
             let mut v = Vec::new();
-            check_edge_clearances(board, &tracks, pads, &vias, &pours, edge_idx, &mut v);
+            check_edge_clearances(
+                board, &tracks, pads, &vias, &pours, &teardrops, edge_idx, &mut v,
+            );
             check_keepouts(board, &inputs, keepouts, &mut v);
             if full {
                 check_courtyards_and_component_edges(board, keepouts, edge_idx, &mut v);
@@ -330,10 +336,11 @@ fn run_drc(board: &BoardIr, static_ctx: Option<&RepairDrcStatic>, full: bool) ->
             v
         });
         let h_conn = s.spawn(|| {
-            let mut v =
-                drc_connect::check_connectivity(board, cu_layers, &tracks, pads, &vias, &pours);
+            let mut v = drc_connect::check_connectivity(
+                board, cu_layers, &tracks, pads, &vias, &pours, &teardrops,
+            );
             v.extend(drc_dangling::check_dangling(
-                board, cu_layers, &tracks, pads, &vias, &pours, &grids,
+                board, cu_layers, &tracks, pads, &vias, &pours, &teardrops, &grids,
             ));
             v
         });

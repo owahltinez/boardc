@@ -109,6 +109,18 @@ fn collect_silk_items(board: &BoardIr, side: Side) -> Vec<SilkItem> {
     items
 }
 
+pub(crate) fn collect_silk_shapes(board: &BoardIr, side: Side) -> Vec<(ResolvedShape, BBoxNm)> {
+    collect_silk_items(board, side)
+        .into_iter()
+        .flat_map(|item| {
+            item.shapes.into_iter().map(|s| {
+                let bb = s.bbox();
+                (s, bb)
+            })
+        })
+        .collect()
+}
+
 fn check_silk_to_mask(
     silk_items: &[SilkItem],
     openings: &[MaskOpening],

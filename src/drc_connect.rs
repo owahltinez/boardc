@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::drc::{Severity, Violation, ViolationKind};
 use crate::drc_scene::{
-    PadItem, PourItem, TrackItem, ViaItem, all_cu_mask, collect_pads, collect_pours,
-    collect_tracks, collect_vias,
+    PadItem, PourItem, TeardropItem, TrackItem, ViaItem, all_cu_mask, collect_pads, collect_pours,
+    collect_teardrops, collect_tracks, collect_vias,
 };
 use crate::geom::{GridQueryScratch, SpatialGrid, UnionFind};
 use crate::ir::{BBoxNm, BoardIr, Nm, PadKind, Pt, Via};
@@ -70,6 +70,7 @@ pub(crate) fn check_connectivity(
     pads: &[PadItem],
     vias: &[ViaItem],
     pours: &[PourItem<'_>],
+    teardrops: &[TeardropItem<'_>],
 ) -> Vec<Violation> {
     let use_mask = cu_layers.len() <= 64;
     let full_cu_mask = all_cu_mask(cu_layers);
@@ -164,6 +165,22 @@ pub(crate) fn check_connectivity(
             layer_mask: pour.layer_mask,
             bbox: pour.bbox,
             kind: ConnKind::Pour(&pour.indexed),
+        });
+    }
+
+    for td in teardrops {
+        if ignored(td.net) {
+            continue;
+        }
+        nodes_by_net.entry(td.net).or_default().push(ConnNode {
+            layers: if use_mask {
+                Vec::new()
+            } else {
+                vec![td.layer.to_string()]
+            },
+            layer_mask: td.layer_mask,
+            bbox: td.bbox,
+            kind: ConnKind::Shape(&td.shape),
         });
     }
 
@@ -313,8 +330,13 @@ pub(crate) fn open_net_counts(board: &BoardIr, only_locked: bool) -> HashMap<Str
     } else {
         collect_pours(board)
     };
+    let teardrops = if only_locked {
+        Vec::new()
+    } else {
+        collect_teardrops(board, &cu_layers)
+    };
     let mut counts = HashMap::new();
-    for v in check_connectivity(board, &cu_layers, &tracks, &pads, &vias, &pours) {
+    for v in check_connectivity(board, &cu_layers, &tracks, &pads, &vias, &pours, &teardrops) {
         *counts.entry(v.net_a).or_insert(0) += 1;
     }
     counts
@@ -379,7 +401,7 @@ mod tests {
         }
         let cu = board.copper_layer_names();
         let pads = collect_pads(&board, &cu);
-        let v1 = check_connectivity(&board, &cu, &[], &pads, &[], &[]);
+        let v1 = check_connectivity(&board, &cu, &[], &pads, &[], &[], &[]);
         assert_eq!(v1.len(), 3);
         let edges: Vec<(&str, Option<&str>)> = v1
             .iter()

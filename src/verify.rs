@@ -36,6 +36,8 @@ pub struct ConnectivityCheck {
     pub shorts: Vec<String>,
     pub opens: Vec<String>,
     pub missing_pad_copper: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_teardrop_copper: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +72,9 @@ pub fn verify_fab_outputs(board: &BoardIr, fab_dir: &Path) -> Result<VerifyRepor
     errors.extend(connectivity.opens.iter().cloned());
     for m in &connectivity.missing_pad_copper {
         errors.push(format!("missing pad copper in Gerbers: {m}"));
+    }
+    for m in &connectivity.missing_teardrop_copper {
+        errors.push(format!("missing teardrop copper in Gerbers: {m}"));
     }
     Ok(VerifyReport {
         passed: errors.is_empty(),

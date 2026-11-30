@@ -164,10 +164,22 @@ pub(crate) struct KeepoutItem {
     pub max_height_nm: Option<Nm>,
 }
 
+pub(crate) struct TeardropItem<'a> {
+    pub label: String,
+    pub net: &'a str,
+    pub layer: &'a str,
+    pub layer_idx: Option<usize>,
+    pub layer_mask: u64,
+    pub shape: ResolvedShape,
+    pub bbox: BBoxNm,
+    pub clr: NetClearance,
+}
+
 pub(crate) struct DrcGrids<'a> {
     pub pad_grid: &'a SpatialGrid,
     pub via_grid: SpatialGrid,
     pub track_grid: SpatialGrid,
+    pub teardrop_grid: SpatialGrid,
     pub tracks_by_layer: Vec<(Vec<usize>, SpatialGrid)>,
 }
 
@@ -177,6 +189,7 @@ pub(crate) struct DrcInputs<'a> {
     pub pads: &'a [PadItem],
     pub vias: &'a [ViaItem],
     pub pours: &'a [PourItem<'a>],
+    pub teardrops: &'a [TeardropItem<'a>],
     pub grids: &'a DrcGrids<'a>,
     pub max_clr: Nm,
 }
@@ -523,14 +536,42 @@ pub(crate) fn collect_pours(board: &BoardIr) -> Vec<PourItem<'_>> {
     })
 }
 
+pub(crate) fn collect_teardrops<'a>(
+    board: &'a BoardIr,
+    cu_layers: &[String],
+) -> Vec<TeardropItem<'a>> {
+    board
+        .filled_teardrops
+        .iter()
+        .enumerate()
+        .filter(|(_, td)| td.poly.len() >= 3)
+        .map(|(idx, td)| {
+            let shape = ResolvedShape::polygon(td.poly.clone());
+            let (layer_idx, layer_mask) = layer_mask_for_name(&td.layer, cu_layers);
+            TeardropItem {
+                label: format!("teardrop#{idx}"),
+                net: &td.net,
+                layer: &td.layer,
+                layer_idx,
+                layer_mask,
+                bbox: shape.bbox(),
+                shape,
+                clr: NetClearance::of(board, &td.net),
+            }
+        })
+        .collect()
+}
+
 pub(crate) fn collect_drc_grids<'a>(
     cu_layers: &[String],
     pad_grid: &'a SpatialGrid,
     vias: &[ViaItem],
     tracks: &[TrackItem<'_>],
+    teardrops: &[TeardropItem<'_>],
 ) -> DrcGrids<'a> {
     let via_grid = SpatialGrid::new(vias.iter().map(|v| v.bbox), 2_000_000);
     let track_grid = SpatialGrid::new(tracks.iter().map(|t| t.bbox), 2_000_000);
+    let teardrop_grid = SpatialGrid::new(teardrops.iter().map(|t| t.bbox), 2_000_000);
     let mut layer_indices: Vec<Vec<usize>> = vec![Vec::new(); cu_layers.len()];
     for (ti, tr) in tracks.iter().enumerate() {
         if let Some(li) = tr.layer_idx {
@@ -548,6 +589,7 @@ pub(crate) fn collect_drc_grids<'a>(
         pad_grid,
         via_grid,
         track_grid,
+        teardrop_grid,
         tracks_by_layer,
     }
 }

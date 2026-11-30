@@ -1023,13 +1023,14 @@ mod tests {
         let cu_layers = board.copper_layer_names();
         let pours = collect_pours(&board);
         let pad_grid = SpatialGrid::new(std::iter::empty(), 2_000_000);
-        let grids = collect_drc_grids(&cu_layers, &pad_grid, &[], &[]);
+        let grids = collect_drc_grids(&cu_layers, &pad_grid, &[], &[], &[]);
         let inputs = DrcInputs {
             cu_layers: &cu_layers,
             tracks: &[],
             pads: &[],
             vias: &[],
             pours: &pours,
+            teardrops: &[],
             grids: &grids,
             max_clr: compute_max_clearance(&board, &pours),
         };

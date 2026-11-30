@@ -1,7 +1,7 @@
 use crate::drc::{Severity, Violation, ViolationKind};
 use crate::drc_scene::{
-    BoardEdgeIndex, ClearanceHit, DrcInputs, DrillItem, PadItem, PourItem, TrackItem, ViaItem,
-    push_clearance_violation,
+    BoardEdgeIndex, ClearanceHit, DrcInputs, DrillItem, PadItem, PourItem, TeardropItem, TrackItem,
+    ViaItem, push_clearance_violation,
 };
 use crate::drc_voltage::{VoltageCtx, VoltageHit};
 use crate::geom::{EPS_NM, GridQueryScratch, SpatialGrid};
@@ -14,12 +14,13 @@ pub(crate) fn check_drill_rules(
     drills: &[DrillItem],
     voltage: Option<&VoltageCtx<'_>>,
 ) -> Vec<Violation> {
-    let (cu_layers, tracks, pads, vias, pours, grids, max_clr) = (
+    let (cu_layers, tracks, pads, vias, pours, teardrops, grids, max_clr) = (
         inputs.cu_layers,
         inputs.tracks,
         inputs.pads,
         inputs.vias,
         inputs.pours,
+        inputs.teardrops,
         inputs.grids,
         inputs.max_clr,
     );
@@ -427,16 +428,87 @@ pub(crate) fn check_drill_rules(
                 );
             }
         }
+
+        grids
+            .teardrop_grid
+            .query_with(d_exp, &mut scratch, &mut candidates);
+        for &ti in &candidates {
+            let td = &teardrops[ti];
+            if (!d.is_npth && same_named_net(&d.net, td.net))
+                || !td.bbox.intersects(d_exp)
+                || (use_mask && (d.layer_mask & td.layer_mask) == 0)
+                || (!use_mask && !d.layers.iter().any(|l| l == td.layer))
+            {
+                continue;
+            }
+            let req = d.clr.pair(td.clr, base_clr, None).max(hole_clr);
+            let pad_covers = tht_pad.is_some_and(|p| {
+                if use_mask {
+                    (p.layer_mask & td.layer_mask) != 0
+                } else {
+                    p.layers.iter().any(|l| l == td.layer)
+                }
+            });
+            let v_info = if let (Some(v), Some(_)) = (voltage, tht_pad.filter(|_| !pad_covers)) {
+                let (surf, code) = v.surface(td.layer, true, false);
+                v.pair_req(board, &d.net, td.net, surf, req)
+                    .map(|(vr, dv)| (vr, dv, code))
+            } else {
+                None
+            };
+            let eff_req = v_info.map_or(req, |(vr, _, _)| vr);
+            if !td.bbox.intersects(d.bbox.expand(eff_req)) {
+                continue;
+            }
+            let dist = d.shape.dist_to_shape(&td.shape);
+            let pos_nm = d.pos.midpoint(td.shape.center());
+            if dist < req as f64 - EPS_NM {
+                push_clearance_violation(
+                    &mut out,
+                    ClearanceHit {
+                        kind: ViolationKind::DrillToCopper,
+                        layer: td.layer,
+                        pos_nm,
+                        dist,
+                        required_nm: req,
+                        item_a: &d.label,
+                        item_b: &td.label,
+                        net_a: &d.net,
+                        net_b: td.net,
+                        prefix: "drill ",
+                    },
+                );
+            }
+            if let (Some(v), Some((v_req, dv, code))) = (voltage, v_info) {
+                v.maybe_push(
+                    &mut out,
+                    VoltageHit {
+                        layer: td.layer,
+                        pos_nm,
+                        dist,
+                        v_req,
+                        dv,
+                        code,
+                        item_a: &d.label,
+                        item_b: &td.label,
+                        net_a: &d.net,
+                        net_b: td.net,
+                    },
+                );
+            }
+        }
     }
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_edge_clearances(
     board: &BoardIr,
     tracks: &[TrackItem<'_>],
     pads: &[PadItem],
     vias: &[ViaItem],
     pours: &[PourItem<'_>],
+    teardrops: &[TeardropItem<'_>],
     edge_idx: Option<&BoardEdgeIndex>,
     out: &mut Vec<Violation>,
 ) {
@@ -530,5 +602,18 @@ pub(crate) fn check_edge_clearances(
             .indexed
             .edge_clearance(pour.poly, &edge.outline, &edge.cutouts, req);
         push_edge(dist, off, ref_pt, pour.layer, &pour.label, pour.net, out);
+    }
+    for td in teardrops {
+        let (dist, off) =
+            indexed_shape_edge_clearance(&td.shape, &edge.outline, &edge.cutouts, req);
+        push_edge(
+            dist,
+            off,
+            td.shape.center(),
+            td.layer,
+            &td.label,
+            td.net,
+            out,
+        );
     }
 }

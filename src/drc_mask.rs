@@ -37,6 +37,7 @@ enum TargetKind {
     Track { a: Pt, b: Pt },
     Via(usize),
     Pad { pad_idx: usize, pl_idx: usize },
+    Teardrop,
 }
 
 struct CopperTarget<'a> {
@@ -177,7 +178,8 @@ impl MaskIndex {
         self.grid.query_with(mq, scratch, cands);
         for &mi in cands.iter() {
             let m = &self.items[mi];
-            if !same_net(&m.net)
+            if !matches!(m.owner, MaskOwner::Graphic(_))
+                && !same_net(&m.net)
                 && m.bbox.intersects(mq)
                 && m.shape.violates_clearance(shape, m2c).is_some()
             {
@@ -327,6 +329,16 @@ pub(crate) fn check_mask_to_copper(
                 });
             }
         }
+        for td in inputs.teardrops.iter().filter(|t| t.layer == cu_layer) {
+            targets.push(CopperTarget {
+                label: &td.label,
+                net: td.net,
+                shape: &td.shape,
+                bbox: td.bbox,
+                center: td.shape.center(),
+                kind: TargetKind::Teardrop,
+            });
+        }
         let target_grid = SpatialGrid::new(targets.iter().map(|t| t.bbox), 2_000_000);
         let side_pours: Vec<&PourItem<'_>> = pours.iter().filter(|p| p.layer == cu_layer).collect();
 
@@ -371,7 +383,7 @@ pub(crate) fn check_mask_to_copper(
                             TargetKind::Track { a, b } => {
                                 closest_pt_on_segment(op.center, a, b).midpoint(op.center)
                             }
-                            TargetKind::Via(_) | TargetKind::Pad { .. } => {
+                            TargetKind::Via(_) | TargetKind::Pad { .. } | TargetKind::Teardrop => {
                                 op.center.midpoint(target.center)
                             }
                         };

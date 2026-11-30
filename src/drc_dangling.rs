@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 
 use crate::drc::{Severity, Violation, ViolationKind};
-use crate::drc_scene::{DrcGrids, PadItem, PourItem, TrackItem, ViaItem};
+use crate::drc_scene::{DrcGrids, PadItem, PourItem, TeardropItem, TrackItem, ViaItem};
 use crate::geom::{GridQueryScratch, SpatialGrid, point_to_segment_dist, segment_to_segment_dist};
 use crate::ir::{BBoxNm, BoardIr, Nm, PadKind, Pt, same_named_net};
 use crate::shapes::ResolvedShape;
@@ -19,6 +19,7 @@ pub(crate) struct CopperContext<'a> {
     via_spanned_idx: Vec<Vec<usize>>,
     pours: &'a [PourItem<'a>],
     tracks: &'a [TrackItem<'a>],
+    teardrops: &'a [TeardropItem<'a>],
     grids: &'a DrcGrids<'a>,
     scratch: GridQueryScratch,
     candidates: Vec<usize>,
@@ -27,6 +28,7 @@ pub(crate) struct CopperContext<'a> {
 }
 
 impl<'a> CopperContext<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         board: &BoardIr,
         cu_layers: &'a [String],
@@ -34,6 +36,7 @@ impl<'a> CopperContext<'a> {
         vias: &'a [ViaItem],
         pours: &'a [PourItem<'a>],
         tracks: &'a [TrackItem<'a>],
+        teardrops: &'a [TeardropItem<'a>],
         grids: &'a DrcGrids<'a>,
     ) -> Self {
         let mut tht_barrels = Vec::with_capacity(pads.len());
@@ -81,6 +84,7 @@ impl<'a> CopperContext<'a> {
             via_spanned_idx,
             pours,
             tracks,
+            teardrops,
             grids,
             scratch: GridQueryScratch::default(),
             candidates: Vec::new(),
@@ -154,7 +158,20 @@ impl<'a> CopperContext<'a> {
             })
         };
 
-        let hit_track = !hit_pad && !hit_via && !hit_pour && {
+        let hit_td = !hit_pad && !hit_via && !hit_pour && !self.teardrops.is_empty() && {
+            self.grids
+                .teardrop_grid
+                .query_with(q, &mut scratch, &mut cands);
+            cands.iter().any(|&ti| {
+                let td = &self.teardrops[ti];
+                td.layer == tr.layer
+                    && same_named_net(td.net, tr.net)
+                    && td.bbox.intersects(q)
+                    && td.shape.dist_to_point(p) <= TOUCH_TOL_NM
+            })
+        };
+
+        let hit_track = !hit_pad && !hit_via && !hit_pour && !hit_td && {
             if let Some(li) = tr.layer_idx {
                 let (layer_idxs, layer_grid) = &self.grids.tracks_by_layer[li];
                 layer_grid.query_with(q, &mut scratch, &mut cands);
@@ -185,7 +202,7 @@ impl<'a> CopperContext<'a> {
 
         self.scratch = scratch;
         self.candidates = cands;
-        hit_pad || hit_via || hit_pour || hit_track
+        hit_pad || hit_via || hit_pour || hit_td || hit_track
     }
 
     pub(crate) fn track_has_external_touch(
@@ -380,6 +397,27 @@ impl<'a> CopperContext<'a> {
             }
         }
 
+        if found.len() < 2 && !self.teardrops.is_empty() {
+            self.grids
+                .teardrop_grid
+                .query_with(q, &mut scratch, &mut cands);
+            for &ti in &cands {
+                let td = &self.teardrops[ti];
+                if !same_named_net(td.net, &via.net) || !td.bbox.intersects(q) {
+                    continue;
+                }
+                if let Some(&li) = spanned.iter().find(|&&li| self.cu_layers[li] == td.layer)
+                    && !found.contains(&li)
+                    && td.shape.dist_to_shape(&via.shape) <= TOUCH_TOL_NM
+                {
+                    found.push(li);
+                    if found.len() >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+
         self.scratch = scratch;
         self.candidates = cands;
         found
@@ -510,6 +548,7 @@ impl<'a> CopperContext<'a> {
 }
 
 /// Checks for dangling tracks (unconnected endpoints) and dangling vias (< 2 connected copper layers).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_dangling(
     board: &BoardIr,
     cu_layers: &[String],
@@ -517,9 +556,12 @@ pub(crate) fn check_dangling(
     pads: &[PadItem],
     vias: &[ViaItem],
     pours: &[PourItem<'_>],
+    teardrops: &[TeardropItem<'_>],
     grids: &DrcGrids<'_>,
 ) -> Vec<Violation> {
-    let mut ctx = CopperContext::new(board, cu_layers, pads, vias, pours, tracks, grids);
+    let mut ctx = CopperContext::new(
+        board, cu_layers, pads, vias, pours, tracks, teardrops, grids,
+    );
     let mut out = Vec::new();
 
     for (ti, tr) in tracks.iter().enumerate() {

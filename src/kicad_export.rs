@@ -6,7 +6,9 @@ use std::path::Path;
 use serde_json::json;
 
 use crate::geom::{ensure_ccw, polygon_signed_area_2};
-use crate::ir::{BoardIr, LayerKind, Nm, PourPoly, Pt, SOLDER_MASK_THICKNESS_NM, nm_to_mm};
+use crate::ir::{
+    BoardIr, LayerKind, Nm, PourPoly, Pt, SOLDER_MASK_THICKNESS_NM, TeardropTarget, nm_to_mm,
+};
 use crate::kicad_export_items::{
     UuidGen, esc, write_closed_poly_lines, write_footprints, write_graphic, write_keepout,
     write_pts,
@@ -537,6 +539,35 @@ pub fn render_kicad_pcb(board: &BoardIr) -> String {
                 }
             }
         }
+        out.push_str("\t)\n");
+    }
+
+    for td in &board.filled_teardrops {
+        if td.poly.len() < 3 {
+            continue;
+        }
+        let net_id = net_ids.get(&td.net).copied().unwrap_or(0);
+        let td_type = match td.target {
+            TeardropTarget::Via => "via",
+            TeardropTarget::Pad => "padvia",
+        };
+        let _ = writeln!(out, "\t(zone");
+        let _ = writeln!(out, "\t\t(net {net_id})");
+        let _ = writeln!(out, "\t\t(net_name \"{}\")", esc(&td.net));
+        let _ = writeln!(out, "\t\t(layer \"{}\")", esc(&td.layer));
+        let _ = writeln!(out, "\t\t(uuid \"{}\")", uuids.next());
+        let _ = writeln!(out, "\t\t(hatch edge 0.5)");
+        let _ = writeln!(out, "\t\t(connect_pads yes (clearance 0.000000))");
+        let _ = writeln!(out, "\t\t(min_thickness 0.000000)");
+        let _ = writeln!(out, "\t\t(fill yes)");
+        let _ = writeln!(out, "\t\t(attr (teardrop (type {td_type})))");
+        out.push_str("\t\t(polygon\n");
+        write_pts(&mut out, &td.poly, -1, "\t\t\t");
+        out.push_str("\t\t)\n");
+        let _ = writeln!(out, "\t\t(filled_polygon");
+        let _ = writeln!(out, "\t\t\t(layer \"{}\")", esc(&td.layer));
+        write_pts(&mut out, &td.poly, -1, "\t\t\t");
+        out.push_str("\t\t)\n");
         out.push_str("\t)\n");
     }
 

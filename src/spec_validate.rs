@@ -6,6 +6,7 @@ use crate::geom::polygon_signed_area_2;
 use crate::ir::{
     BoardIr, DesignRules, DiffPairRule, FootprintDef, Graphic, ImpedanceRule, Keepout, KeepoutKind,
     Model3d, NetClass, NetDef, Nm, PadDef, PadKind, PinType, Placement, Pt, Stackup,
+    TeardropConfig, ViaStitchSpec,
 };
 
 pub const MAX_HEIGHT_NM: Nm = 1_000_000_000;
@@ -732,9 +733,115 @@ pub(crate) fn validate_stackup(stackup: &Stackup, layer_count: usize) -> Result<
     Ok(())
 }
 
+pub(crate) fn validate_via_stitching(
+    specs: &[ViaStitchSpec],
+    cu_layers: &[String],
+    rules: &DesignRules,
+    net_classes: &BTreeMap<String, NetClass>,
+    nets: &BTreeMap<String, NetDef>,
+) -> Result<(), String> {
+    let min_ring_2x = rules.min_annular_ring_nm.saturating_mul(2);
+    for (i, s) in specs.iter().enumerate() {
+        if s.net.trim().is_empty() || s.net != s.net.trim() {
+            return Err(format!(
+                "via_stitching[{i}] net cannot be empty or have leading/trailing whitespace"
+            ));
+        }
+        if s.pitch_nm < 10_000 {
+            return Err(format!(
+                "via_stitching[{i}] pitch_nm ({}) must be >= 10000",
+                s.pitch_nm
+            ));
+        }
+        if s.via_dia_nm.is_some_and(|d| d <= 0) {
+            return Err(format!("via_stitching[{i}] via_dia_nm must be > 0"));
+        }
+        if s.via_drill_nm.is_some_and(|d| d <= 0) {
+            return Err(format!("via_stitching[{i}] via_drill_nm must be > 0"));
+        }
+        let nc = nets.get(&s.net).and_then(|nd| net_classes.get(&nd.class));
+        let base_drill = nc.map_or(rules.via_drill_nm, |c| c.via_drill_nm);
+        let base_dia = nc
+            .map_or(rules.via_dia_nm, |c| c.via_dia_nm)
+            .max(base_drill.saturating_add(min_ring_2x));
+        let eff_drill = s.via_drill_nm.unwrap_or(base_drill);
+        let eff_dia = s.via_dia_nm.unwrap_or(base_dia);
+        if s.via_dia_nm.is_some()
+            && (eff_dia <= eff_drill || eff_dia < eff_drill.saturating_add(min_ring_2x))
+        {
+            return Err(format!(
+                "via_stitching[{i}] via_dia_nm ({eff_dia}) must exceed drill ({eff_drill}) by at least 2 * min_annular_ring_nm ({min_ring_2x})"
+            ));
+        }
+        if s.clearance_nm.is_some_and(|c| c < 0) {
+            return Err(format!("via_stitching[{i}] clearance_nm must be >= 0"));
+        }
+        if s.edge_offset_nm.is_some_and(|o| o < 0) {
+            return Err(format!("via_stitching[{i}] edge_offset_nm must be >= 0"));
+        }
+        if !s.layers.is_empty() {
+            let mut distinct: HashSet<&str> = HashSet::new();
+            for l in &s.layers {
+                if !cu_layers.contains(l) {
+                    return Err(format!(
+                        "via_stitching[{i}] references unknown copper layer '{l}'"
+                    ));
+                }
+                distinct.insert(l.as_str());
+            }
+            if distinct.len() < 2 {
+                return Err(format!(
+                    "via_stitching[{i}] layers must include at least 2 distinct copper layers"
+                ));
+            }
+        }
+        if !s.region.is_empty() {
+            if s.region.len() < 3 {
+                return Err(format!(
+                    "via_stitching[{i}] region must have at least 3 vertices"
+                ));
+            }
+            if polygon_signed_area_2(&s.region) == 0 {
+                return Err(format!(
+                    "via_stitching[{i}] region polygon must have non-zero area"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_teardrops(cfg: &TeardropConfig) -> Result<(), String> {
+    if !cfg.length_ratio.is_finite() || cfg.length_ratio <= 0.0 || cfg.length_ratio > 5.0 {
+        return Err(format!(
+            "teardrops.length_ratio ({}) must be finite and in (0, 5.0]",
+            cfg.length_ratio
+        ));
+    }
+    if !cfg.width_ratio.is_finite() || cfg.width_ratio <= 0.0 || cfg.width_ratio > 1.0 {
+        return Err(format!(
+            "teardrops.width_ratio ({}) must be finite and in (0, 1.0]",
+            cfg.width_ratio
+        ));
+    }
+    if cfg.max_length_nm <= 0 || cfg.max_width_nm <= 0 {
+        return Err("teardrops max_length_nm and max_width_nm must be > 0".into());
+    }
+    Ok(())
+}
+
 pub fn validate_board_ir_pins(ir: &BoardIr, path: &Path) -> Result<(), String> {
     validate_optional_rule_clearances(&ir.rules)
         .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
+    validate_via_stitching(
+        &ir.via_stitching,
+        &ir.copper_layer_names(),
+        &ir.rules,
+        &ir.net_classes,
+        &ir.nets,
+    )
+    .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
+    validate_teardrops(&ir.teardrops).map_err(|e| format!("board IR '{}': {e}", path.display()))?;
     validate_net_classes(&ir.net_classes)
         .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
     validate_diff_pairs(&ir.constraints.diff_pairs)

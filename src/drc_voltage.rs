@@ -119,6 +119,18 @@ impl<'a> VoltageCtx<'a> {
         (v_req > rule_req).then_some((v_req, dv))
     }
 
+    pub(crate) fn clamp_req(
+        &self,
+        board: &BoardIr,
+        net_a: &str,
+        net_b: &str,
+        surface: ConductorSurface,
+        req: Nm,
+    ) -> Nm {
+        self.pair_req(board, net_a, net_b, surface, req)
+            .map_or(req, |(vr, _)| vr)
+    }
+
     pub(crate) fn maybe_push(&self, out: &mut Vec<Violation>, hit: VoltageHit<'_>) {
         if hit.dist < hit.v_req as f64 - EPS_NM {
             let meas = hit.dist.max(0.0).round() as Nm;

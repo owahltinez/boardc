@@ -12,7 +12,8 @@ use boardc::fab::{FabOptions, export_fab};
 use boardc::impedance::{ImpedanceResult, resolve_layer_geometry};
 use boardc::ir::{
     AutoRefdes, BoardIr, BoardSpec, Constraints, FootprintSpec, LayerDef, LayerKind, MaxLengthRule,
-    Nm, Placement, PourSpec, Pt, Side, load_spec_file, mm, nm_to_mm, save_board_json,
+    Nm, Placement, PourSpec, Pt, Side, ViaStitchMode, ViaStitchSpec, load_spec_file, mm, nm_to_mm,
+    save_board_json,
 };
 use boardc::kicad_export::export_kicad_pcb;
 use boardc::kicad_io::import_kicad_pcb;
@@ -25,7 +26,9 @@ use boardc::preflight::run_preflight;
 use boardc::route::{RouteOptions, route_board_ir};
 use boardc::schematic::render_schematic_svg;
 use boardc::step::{MAX_HEIGHT_NM, StepOptions, export_board_step};
+use boardc::stitch::{ViaStitchReport, stitch_vias_with_options};
 use boardc::svg::{SvgOptions, SvgView, render_board_svg, write_board_svgs};
+use boardc::teardrops::{TeardropReport, generate_teardrops_with_options};
 use boardc::tune::{TuneOptions, tune_match_groups, validate_tune_targets};
 use boardc::verify::{VerifyReport, verify_fab_outputs};
 use boardc::zones::fill_zones;
@@ -41,6 +44,23 @@ struct Cli {
 enum SpecFormat {
     Json,
     Toml,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ViaStitchModeArg {
+    Grid,
+    Staggered,
+    Perimeter,
+}
+
+impl From<ViaStitchModeArg> for ViaStitchMode {
+    fn from(v: ViaStitchModeArg) -> Self {
+        match v {
+            ViaStitchModeArg::Grid => Self::Grid,
+            ViaStitchModeArg::Staggered => Self::Staggered,
+            ViaStitchModeArg::Perimeter => Self::Perimeter,
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -189,6 +209,10 @@ enum Command {
         #[arg(long)]
         report: Option<PathBuf>,
     },
+    /// Add same-net via stitching or board-perimeter ground via fencing.
+    Stitch(StitchArgs),
+    /// Generate DRC-clean copper teardrops at track-to-pad and track-to-via junctions.
+    Teardrops(TeardropsArgs),
     /// Run electrical rules check (single-pin nets, driver conflicts, undriven/unconnected pins).
     Erc {
         input: PathBuf,
@@ -415,6 +439,7 @@ struct JsonBoardProbe {
     netlist: Option<serde::de::IgnoredAny>,
     size_nm: Option<serde::de::IgnoredAny>,
     filled_pours: Option<serde::de::IgnoredAny>,
+    filled_teardrops: Option<serde::de::IgnoredAny>,
 }
 
 fn validate_loaded_ir(mut ir: BoardIr, path: &Path) -> Result<BoardIr, String> {
@@ -457,7 +482,7 @@ fn load_board_input(path: &Path) -> Result<BoardIr, String> {
                 .map_err(|e| format!("failed to parse JSON spec '{}': {e}", path.display()))?;
             return BoardIr::from_spec_with_base(&spec, base);
         }
-        if probe.filled_pours.is_some() {
+        if probe.filled_pours.is_some() || probe.filled_teardrops.is_some() {
             let ir: BoardIr = serde_json::from_str(&text)
                 .map_err(|e| format!("failed to parse board IR '{}': {e}", path.display()))?;
             return validate_loaded_ir(ir, path);
@@ -555,8 +580,15 @@ fn run(cli: Cli) -> Result<(), String> {
                     .iter()
                     .filter(|v| v.severity == Severity::Error)
                     .count();
+                let mut extras = String::new();
+                if let Some(ref st) = report.stitch {
+                    extras.push_str(&format!(", {} stitch vias", st.total_vias_added));
+                }
+                if let Some(ref td) = report.teardrops {
+                    extras.push_str(&format!(", {} teardrops", td.teardrops_added));
+                }
                 println!(
-                    "Build {}: {}/{} nets routed ({} unconnected), {} chokes, {} ERC errors, {} DRC errors, {}/{} stages cached ({}ms)",
+                    "Build {}: {}/{} nets routed ({} unconnected){extras}, {} chokes, {} ERC errors, {} DRC errors, {}/{} stages cached ({}ms)",
                     if report.ok { "OK" } else { "FAILED" },
                     report.route.routed_nets,
                     report.route.routable_nets,
@@ -744,6 +776,8 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
+        Command::Stitch(args) => run_stitch_cmd(args),
+        Command::Teardrops(args) => run_teardrops_cmd(args),
         Command::Erc { input, json } => {
             let ir = load_board_input(&input)?;
             let report = check_board_erc(&ir);
@@ -1098,6 +1132,190 @@ fn run_skill(action: SkillAction) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+#[derive(Args)]
+struct StitchArgs {
+    input: PathBuf,
+    #[arg(short, long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    net: Option<String>,
+    #[arg(long, value_enum)]
+    mode: Option<ViaStitchModeArg>,
+    #[arg(long, allow_negative_numbers = true)]
+    pitch_mm: Option<f64>,
+    #[arg(long, allow_negative_numbers = true)]
+    edge_offset_mm: Option<f64>,
+    #[arg(long, allow_negative_numbers = true)]
+    clearance_mm: Option<f64>,
+    #[arg(long, allow_negative_numbers = true)]
+    via_dia_mm: Option<f64>,
+    #[arg(long, allow_negative_numbers = true)]
+    via_drill_mm: Option<f64>,
+    #[arg(long, value_delimiter = ',')]
+    layers: Vec<String>,
+    #[arg(long)]
+    untented: bool,
+    #[arg(long)]
+    no_refill: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct TeardropsArgs {
+    input: PathBuf,
+    #[arg(short, long)]
+    out: Option<PathBuf>,
+    #[arg(long, allow_negative_numbers = true)]
+    length_ratio: Option<f64>,
+    #[arg(long, allow_negative_numbers = true)]
+    width_ratio: Option<f64>,
+    #[arg(long, allow_negative_numbers = true)]
+    max_length_mm: Option<f64>,
+    #[arg(long, allow_negative_numbers = true)]
+    max_width_mm: Option<f64>,
+    #[arg(long)]
+    no_pads: bool,
+    #[arg(long)]
+    no_vias: bool,
+    #[arg(long)]
+    no_refill: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+fn parse_mm_opt(val: Option<f64>, flag: &str, positive: bool) -> Result<Option<Nm>, String> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    let ok = v.is_finite() && v <= 1e6 && if positive { v > 0.0 } else { v >= 0.0 };
+    if !ok {
+        let cmp = if positive { "> 0" } else { ">= 0" };
+        return Err(format!("--{flag} ({v}) must be finite, <= 1e6, and {cmp}"));
+    }
+    Ok(Some(mm(v)))
+}
+
+fn run_stitch_cmd(args: StitchArgs) -> Result<(), String> {
+    let pitch_nm = parse_mm_opt(args.pitch_mm, "pitch-mm", true)?;
+    let edge_offset_nm = parse_mm_opt(args.edge_offset_mm, "edge-offset-mm", false)?;
+    let clearance_nm = parse_mm_opt(args.clearance_mm, "clearance-mm", false)?;
+    let via_dia_nm = parse_mm_opt(args.via_dia_mm, "via-dia-mm", true)?;
+    let via_drill_nm = parse_mm_opt(args.via_drill_mm, "via-drill-mm", true)?;
+    let layers_clean: Vec<String> = args
+        .layers
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut ir = load_board_input(&args.input)?;
+    let mut specs = if let Some(net) = args.net {
+        vec![ViaStitchSpec {
+            net,
+            pitch_nm: 2_500_000,
+            ..Default::default()
+        }]
+    } else if !ir.via_stitching.is_empty() {
+        ir.via_stitching.clone()
+    } else {
+        return Err("board has no via_stitching specs (pass --net <NET>)".into());
+    };
+    for s in &mut specs {
+        if let Some(m) = args.mode {
+            s.mode = m.into();
+        }
+        if let Some(p) = pitch_nm {
+            s.pitch_nm = p;
+        }
+        if let Some(e) = edge_offset_nm {
+            s.edge_offset_nm = Some(e);
+        }
+        if let Some(c) = clearance_nm {
+            s.clearance_nm = Some(c);
+        }
+        if let Some(d) = via_dia_nm {
+            s.via_dia_nm = Some(d);
+        }
+        if let Some(d) = via_drill_nm {
+            s.via_drill_nm = Some(d);
+        }
+        if !layers_clean.is_empty() {
+            s.layers = layers_clean.clone();
+        }
+        if args.untented {
+            s.tented = false;
+        }
+    }
+    let report: ViaStitchReport = stitch_vias_with_options(&mut ir, &specs, args.no_refill)?;
+    if !args.no_refill && !ir.pours.is_empty() {
+        fill_zones(&mut ir);
+    }
+    if let Some(out_path) = args.out {
+        save_board_json(&ir, &out_path)?;
+    }
+    if args.json {
+        print_json(&report, "ViaStitchReport")?;
+    } else {
+        println!(
+            "Stitch: {} via(s) added across {} spec(s), {} chokes ({}ms)",
+            report.total_vias_added,
+            report.specs.len(),
+            report.chokes_after,
+            report.elapsed_ms,
+        );
+    }
+    Ok(())
+}
+
+fn run_teardrops_cmd(args: TeardropsArgs) -> Result<(), String> {
+    let max_len = parse_mm_opt(args.max_length_mm, "max-length-mm", true)?;
+    let max_wid = parse_mm_opt(args.max_width_mm, "max-width-mm", true)?;
+    let mut ir = load_board_input(&args.input)?;
+    let mut cfg = ir.teardrops.clone();
+    cfg.enabled = true;
+    if let Some(r) = args.length_ratio {
+        cfg.length_ratio = r;
+    }
+    if let Some(r) = args.width_ratio {
+        cfg.width_ratio = r;
+    }
+    if let Some(v) = max_len {
+        cfg.max_length_nm = v;
+    }
+    if let Some(v) = max_wid {
+        cfg.max_width_nm = v;
+    }
+    if args.no_pads {
+        cfg.pads = false;
+    }
+    if args.no_vias {
+        cfg.vias = false;
+    }
+    let report: TeardropReport = generate_teardrops_with_options(&mut ir, &cfg, args.no_refill)?;
+    if !args.no_refill && !ir.pours.is_empty() {
+        fill_zones(&mut ir);
+    }
+    if let Some(out_path) = args.out {
+        save_board_json(&ir, &out_path)?;
+    }
+    if args.json {
+        print_json(&report, "TeardropReport")?;
+    } else {
+        println!(
+            "Teardrops: {} added ({} pad, {} via, {} shrunk, {} skipped clearance, {} skipped too wide) ({}ms)",
+            report.teardrops_added,
+            report.pad_teardrops,
+            report.via_teardrops,
+            report.shrunk_count,
+            report.skipped_clearance,
+            report.skipped_too_wide,
+            report.elapsed_ms,
+        );
+    }
+    Ok(())
 }
 
 #[derive(Args)]

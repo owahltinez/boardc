@@ -398,6 +398,12 @@ fn draw_copper_layer(
             );
         }
     }
+    for td in &board.filled_teardrops {
+        if td.layer == layer && td.poly.len() >= 3 {
+            let d = poly_path_d(&td.poly, mirror_x);
+            let _ = writeln!(out, r#"  <path d="{d}" fill="{color}" />"#);
+        }
+    }
     if let Some(li) = layer_idx {
         for &si in &pads.by_layer[li] {
             render_shape_svg(out, &pads.shapes[si], color, mirror_x);

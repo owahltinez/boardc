@@ -464,6 +464,45 @@ pub(crate) fn collect_layer_scene(
         }
     }
 
+    for (idx, td) in board.filled_teardrops.iter().enumerate() {
+        if td.layer != layer || td.poly.len() < 3 {
+            continue;
+        }
+        if !pour_net.is_empty() && td.net == pour_net {
+            let mut pts = td.poly.clone();
+            ensure_ccw(&mut pts);
+            let bbox = BBoxNm::from_pts(&pts);
+            let poly = pts_to_path64(&pts);
+            terminals.push(Terminal {
+                label: format!("teardrop#{idx}:{}", td.net),
+                center: td.anchor,
+                pts,
+                poly,
+                bbox,
+                axes: (1.0, 0.0),
+                thermal_relief: false,
+            });
+        } else {
+            let clr = board.pour_pair_clearance(pour_net, pour_clr_opt, &td.net);
+            let shape = ResolvedShape::polygon(td.poly.clone());
+            if outline_bbox.is_some_and(|ob| !inflated_shape_intersects(&shape, clr, ob)) {
+                continue;
+            }
+            let pts = shape_inflated_poly(&shape, clr);
+            if pts.len() >= 3 {
+                let cleared_bbox = BBoxNm::from_pts(&pts);
+                obstacles.push(Obstacle {
+                    kind: BlockerKind::Track,
+                    net: td.net.clone(),
+                    label: format!("teardrop#{idx}:{}", td.net),
+                    pos: shape.center(),
+                    cleared_poly: pts_to_path64(&pts),
+                    cleared_bbox,
+                });
+            }
+        }
+    }
+
     LayerScene {
         terminals,
         obstacles,

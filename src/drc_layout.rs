@@ -161,6 +161,27 @@ pub(crate) fn check_keepouts(
                 }
             }
         }
+        if ko.kind.blocks_tracks() || ko.kind.blocks_copper() {
+            grids
+                .teardrop_grid
+                .query_with(ko.bbox, &mut scratch, &mut candidates);
+            for &ti in &candidates {
+                let td = &inputs.teardrops[ti];
+                if keepout_matches_layer(&ko.layers, td.layer)
+                    && td.bbox.intersects(ko.bbox)
+                    && td.shape.violates_clearance(&ko.shape, 0).is_some()
+                {
+                    push_keepout(
+                        out,
+                        td.layer,
+                        td.shape.center(),
+                        td.label.clone(),
+                        &ko.label,
+                        td.net,
+                    );
+                }
+            }
+        }
     }
 }
 

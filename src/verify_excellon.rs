@@ -443,6 +443,49 @@ pub(crate) fn check_gerber_connectivity(
         }
     }
 
+    let mut missing_teardrop_copper = Vec::new();
+    for (idx, td) in board.filled_teardrops.iter().enumerate() {
+        if td.poly.len() < 3 {
+            continue;
+        }
+        let td_shape = ResolvedShape::polygon(td.poly.clone());
+        let qbb = td_shape.bbox().expand(5_000);
+        if let Some((idxs, grid)) = by_layer.get(td.layer.as_str()) {
+            grid.query_with(qbb, &mut scratch, &mut cands);
+            if !td.net.is_empty() {
+                for &li in &cands {
+                    let idx_isl = idxs[li];
+                    if island_near_shape(&td_shape, &islands[idx_isl], 5_000.0) {
+                        comp_nets
+                            .entry(uf.find(idx_isl))
+                            .or_default()
+                            .insert(td.net.clone());
+                    }
+                }
+            }
+            let n = td.poly.len();
+            let all_covered = (0..n).all(|i| {
+                let a = td.poly[i];
+                let b = td.poly[(i + 1) % n];
+                [0.0_f64, 0.25, 0.50, 0.75, 0.85].into_iter().all(|t| {
+                    let pt = Pt::new(
+                        a.x + ((b.x - a.x) as f64 * t).round() as Nm,
+                        a.y + ((b.y - a.y) as f64 * t).round() as Nm,
+                    );
+                    cands
+                        .iter()
+                        .any(|&li| island_contains_or_near(pt, &islands[idxs[li]], 5_000.0))
+                })
+            });
+            if !all_covered {
+                missing_teardrop_copper
+                    .push(format!("teardrop#{idx} ({}) on {}", td.net, td.layer));
+            }
+        } else {
+            missing_teardrop_copper.push(format!("teardrop#{idx} ({}) on {}", td.net, td.layer));
+        }
+    }
+
     let mut shorts = Vec::new();
     for nets in comp_nets.values() {
         if nets.len() > 1 {
@@ -469,7 +512,10 @@ pub(crate) fn check_gerber_connectivity(
         }
     }
 
-    let passed = shorts.is_empty() && opens.is_empty() && missing_pad_copper.is_empty();
+    let passed = shorts.is_empty()
+        && opens.is_empty()
+        && missing_pad_copper.is_empty()
+        && missing_teardrop_copper.is_empty();
     ConnectivityCheck {
         passed,
         island_count: islands.len(),
@@ -477,6 +523,7 @@ pub(crate) fn check_gerber_connectivity(
         shorts,
         opens,
         missing_pad_copper,
+        missing_teardrop_copper,
     }
 }
 

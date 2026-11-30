@@ -15,7 +15,7 @@ use crate::ir::{
     BgaShadowRule, BoardIr, CapProximityRule, Constraints, DesignRules, DiffPairRule, FabConfig,
     FilledPour, FootprintDef, Graphic, Keepout, LayerDef, LayerKind, MatchGroupRule, MaxLengthRule,
     MaxViasRule, MinViasRule, NetClass, NetDef, Nm, PadKind, Placement, PourSpec, Pt, Stackup,
-    Track, Via, fnv1a_128, safe_slug, save_board_json,
+    Teardrop, TeardropConfig, Track, Via, ViaStitchSpec, fnv1a_128, safe_slug, save_board_json,
 };
 use crate::pipeline_repair::route_with_repair_and_zones;
 use crate::place::{
@@ -28,10 +28,12 @@ use crate::preflight::{
 };
 use crate::route::{RouteOptions, RouteSummary};
 use crate::shapes::transform_pad_local_pt;
+use crate::stitch::{ViaStitchReport, stitch_vias};
 use crate::svg::write_board_svgs;
+use crate::teardrops::{TeardropReport, generate_teardrops};
 use crate::zones::{ZoneChoke, ZoneReport, fill_zones};
 
-const CACHE_SCHEMA: &str = "v18";
+const CACHE_SCHEMA: &str = "v19";
 static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Pipeline stage identifier in execution order.
@@ -94,6 +96,10 @@ pub struct BuildReport {
     pub power_via: PowerViaReport,
     pub preflight: PreflightSummary,
     pub route: RouteSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stitch: Option<ViaStitchReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teardrops: Option<TeardropReport>,
     pub zones: ZoneReport,
     pub drc: DrcReport,
     #[serde(skip_serializing)]
@@ -279,6 +285,7 @@ struct PreflightKeyInput<'a> {
     power_via_key: &'a str,
     ignored_nets: &'a BTreeSet<String>,
     filled_pours: &'a [FilledPour],
+    filled_teardrops: &'a [Teardrop],
 }
 
 #[derive(Serialize)]
@@ -291,6 +298,7 @@ struct RouteKeyInput<'a> {
     #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
     diff_pairs: &'a [DiffPairRule],
     filled_pours: &'a [FilledPour],
+    filled_teardrops: &'a [Teardrop],
     cfg: &'a RouteOptions,
     repair_passes: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -317,11 +325,22 @@ struct ZonesKeyInput<'a> {
     pours: &'a [PourSpec],
     tracks: &'a [Track],
     vias: &'a [Via],
+    via_stitching: &'a [ViaStitchSpec],
+    teardrops: &'a TeardropConfig,
+    filled_teardrops: &'a [Teardrop],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fab: Option<&'a FabConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    graphics: Option<&'a [Graphic]>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct ZonesCache {
+    vias: Vec<Via>,
+    filled_teardrops: Vec<Teardrop>,
     filled_pours: Vec<FilledPour>,
+    stitch: Option<ViaStitchReport>,
+    teardrops: Option<TeardropReport>,
     report: ZoneReport,
 }
 
@@ -532,6 +551,7 @@ pub fn compile_board(mut board: BoardIr, cfg: &BuildOptions) -> Result<BuildRepo
         power_via_key: &power_via_key,
         ignored_nets: &eff_ignored_sorted,
         filled_pours: &board.filled_pours,
+        filled_teardrops: &board.filled_teardrops,
     })?;
     let preflight = run_cached_stage(
         cfg,
@@ -562,11 +582,16 @@ pub fn compile_board(mut board: BoardIr, cfg: &BuildOptions) -> Result<BuildRepo
     let mut base_route_cfg = eff_route_cfg.clone();
     base_route_cfg.reroute_nets = None;
     base_route_cfg.reroute_pad_mm = None;
-    // Clear stale filled_pours before repair when dynamic pours exist; keep pre-baked pours when board.pours is empty.
+    // Clear stale filled_pours/filled_teardrops when dynamic stages will regenerate them.
     let route_filled_pours: &[FilledPour] = if board.pours.is_empty() {
         &board.filled_pours
     } else {
         &[]
+    };
+    let route_filled_teardrops: &[Teardrop] = if board.teardrops.enabled {
+        &[]
+    } else {
+        &board.filled_teardrops
     };
     let route_key_for = |route_cfg: &RouteOptions, passes: usize, seed_hash: Option<&str>| {
         content_hash_hex(&RouteKeyInput {
@@ -577,6 +602,7 @@ pub fn compile_board(mut board: BoardIr, cfg: &BuildOptions) -> Result<BuildRepo
             match_groups: &board.constraints.match_groups,
             diff_pairs: &board.constraints.diff_pairs,
             filled_pours: route_filled_pours,
+            filled_teardrops: route_filled_teardrops,
             cfg: route_cfg,
             repair_passes: passes,
             seed_hash,
@@ -617,6 +643,9 @@ pub fn compile_board(mut board: BoardIr, cfg: &BuildOptions) -> Result<BuildRepo
             if !board.pours.is_empty() && cfg.repair_passes > 0 {
                 board.filled_pours.clear();
             }
+            if board.teardrops.enabled {
+                board.filled_teardrops.clear();
+            }
             let repaired =
                 route_with_repair_and_zones(&mut board, &eff_route_cfg, cfg.repair_passes)?;
             precomputed_zones = repaired.zones;
@@ -642,13 +671,22 @@ pub fn compile_board(mut board: BoardIr, cfg: &BuildOptions) -> Result<BuildRepo
     board.vias = route_cache.vias;
     let route_summary = route_cache.summary;
 
-    // 5. Zones (Clipper2 pour fill + choke check).
+    // 5. Zones (via stitching + teardrops + Clipper2 pour fill + choke check).
+    let any_untented = board.via_stitching.iter().any(|s| !s.tented);
+    let stitch_needs_fab = any_untented && board.rules.silk_to_mask_nm.is_some();
+    let stitch_needs_graphics = any_untented
+        && (board.rules.min_mask_bridge_nm.is_some() || board.rules.silk_to_mask_nm.is_some());
     let zones_key = content_hash_hex(&ZonesKeyInput {
         schema: CACHE_SCHEMA,
         route_key: &route_key,
         pours: &board.pours,
         tracks: &board.tracks,
         vias: &board.vias,
+        via_stitching: &board.via_stitching,
+        teardrops: &board.teardrops,
+        filled_teardrops: &board.filled_teardrops,
+        fab: stitch_needs_fab.then_some(&board.fab),
+        graphics: stitch_needs_graphics.then_some(board.graphics.as_slice()),
     })?;
     let zones_cache = run_cached_stage(
         cfg,
@@ -656,20 +694,45 @@ pub fn compile_board(mut board: BoardIr, cfg: &BuildOptions) -> Result<BuildRepo
         zones_key.clone(),
         &mut stages,
         || {
-            if let Some((filled_pours, report)) = precomputed_zones.take() {
+            if board.via_stitching.is_empty()
+                && !board.teardrops.enabled
+                && let Some((filled_pours, report)) = precomputed_zones.take()
+            {
                 return Ok(ZonesCache {
+                    vias: board.vias.clone(),
+                    filled_teardrops: board.filled_teardrops.clone(),
                     filled_pours,
+                    stitch: None,
+                    teardrops: None,
                     report,
                 });
             }
+            let stitch = if !board.via_stitching.is_empty() {
+                Some(stitch_vias(&mut board)?)
+            } else {
+                None
+            };
+            let teardrops = if board.teardrops.enabled {
+                Some(generate_teardrops(&mut board)?)
+            } else {
+                None
+            };
             let report = fill_zones(&mut board);
             Ok(ZonesCache {
+                vias: board.vias.clone(),
+                filled_teardrops: board.filled_teardrops.clone(),
                 filled_pours: board.filled_pours.clone(),
+                stitch,
+                teardrops,
                 report,
             })
         },
     )?;
+    board.vias = zones_cache.vias;
+    board.filled_teardrops = zones_cache.filled_teardrops;
     board.filled_pours = zones_cache.filled_pours;
+    let stitch_report = zones_cache.stitch;
+    let teardrop_report = zones_cache.teardrops;
     let zone_report = zones_cache.report;
 
     // 6. DRC (exact continuous DRC + spatial hotspot clustering).
@@ -721,6 +784,8 @@ pub fn compile_board(mut board: BoardIr, cfg: &BuildOptions) -> Result<BuildRepo
         power_via: pv_report,
         preflight,
         route: route_summary,
+        stitch: stitch_report,
+        teardrops: teardrop_report,
         zones: zone_report,
         drc: drc_report,
         board,

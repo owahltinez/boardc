@@ -335,8 +335,17 @@ fn prune_dead_end_stubs(
         };
         let tracks = collect_tracks(board, &cu_layers);
         let pad_grid = SpatialGrid::new(pads.iter().map(|p| p.bbox), 2_000_000);
-        let grids = collect_drc_grids(&cu_layers, &pad_grid, &vias, &tracks);
-        let mut ctx = CopperContext::new(board, &cu_layers, &pads, &vias, &pours, &tracks, &grids);
+        let grids = collect_drc_grids(&cu_layers, &pad_grid, &vias, &tracks, &[]);
+        let mut ctx = CopperContext::new(
+            board,
+            &cu_layers,
+            &pads,
+            &vias,
+            &pours,
+            &tracks,
+            &[],
+            &grids,
+        );
         let mut pruned_at: HashMap<(&str, &str, Pt), f64> = HashMap::new();
 
         loop {

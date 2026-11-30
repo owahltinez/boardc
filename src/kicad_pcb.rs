@@ -4,12 +4,12 @@ use std::path::Path;
 
 use viahop::sexp::SExp;
 
-use crate::geom::{ensure_ccw, local_to_board, polygon_area};
+use crate::geom::{ensure_ccw, local_to_board, pad_copper_layers, point_in_polygon, polygon_area};
 use crate::ir::{
-    BoardIr, Constraints, DEFAULT_DIELECTRIC_ER, DEFAULT_DIELECTRIC_LOSS_TANGENT, DesignRules,
-    FilledPour, FootprintDef, Keepout, LayerDef, LayerKind, NetDef, Nm, Placement, PourPoly,
-    PourSpec, Pt, Side, Stackup, Track, Via, default_net_class, default_two_layer_stackup, mm,
-    trim_nonempty,
+    BBoxNm, BoardIr, Constraints, DEFAULT_DIELECTRIC_ER, DEFAULT_DIELECTRIC_LOSS_TANGENT,
+    DesignRules, FilledPour, FootprintDef, Keepout, LayerDef, LayerKind, NetDef, Nm, PadKind,
+    Placement, PourPoly, PourSpec, Pt, Side, Stackup, Teardrop, TeardropConfig, TeardropTarget,
+    Track, Via, default_net_class, default_two_layer_stackup, mm, trim_nonempty,
 };
 use crate::kicad_geom::{
     atom_at, chain_segments, child_atom, collect_poly_or_segment, discretize_arc, f64_at,
@@ -66,6 +66,7 @@ pub fn parse_kicad_pcb(src: &str, pro_json_opt: Option<&str>) -> Result<BoardIr,
     let mut keepouts = Vec::new();
     let mut pours = Vec::new();
     let mut filled_pours = Vec::new();
+    let mut filled_teardrops = Vec::new();
     let mut tracks = Vec::new();
     let mut parsed_vias = Vec::new();
     let mut graphics = Vec::new();
@@ -124,6 +125,7 @@ pub fn parse_kicad_pcb(src: &str, pro_json_opt: Option<&str>) -> Result<BoardIr,
                 &mut keepouts,
                 &mut pours,
                 &mut filled_pours,
+                &mut filled_teardrops,
             ),
             Some("gr_line") | Some("gr_arc") | Some("gr_rect") | Some("gr_circle")
             | Some("gr_poly") | Some("gr_text") => {
@@ -213,6 +215,7 @@ pub fn parse_kicad_pcb(src: &str, pro_json_opt: Option<&str>) -> Result<BoardIr,
         .map(|t| &t.net)
         .chain(vias.iter().map(|v| &v.net))
         .chain(pours.iter().map(|p| &p.net))
+        .chain(filled_teardrops.iter().map(|t| &t.net))
     {
         if !net_name.is_empty() {
             nets.entry(net_name.clone()).or_insert_with(|| NetDef {
@@ -223,6 +226,84 @@ pub fn parse_kicad_pcb(src: &str, pro_json_opt: Option<&str>) -> Result<BoardIr,
                     .unwrap_or_else(default_net_class),
                 ..Default::default()
             });
+        }
+    }
+
+    let cu_names: Vec<String> = layers.iter().map(|l| l.name.clone()).collect();
+    if filled_teardrops.iter().any(|td| td.layer == "*.Cu") {
+        let mut expanded = Vec::with_capacity(filled_teardrops.len());
+        for td in filled_teardrops {
+            if td.layer == "*.Cu" {
+                for l in &cu_names {
+                    let mut copy = td.clone();
+                    copy.layer = l.clone();
+                    expanded.push(copy);
+                }
+            } else {
+                expanded.push(td);
+            }
+        }
+        filled_teardrops = expanded;
+    }
+
+    let mut pad_anchors: Vec<(String, Vec<String>, Pt)> = Vec::new();
+    for pl in &placements {
+        let Some(fp) = footprints.get(&pl.footprint) else {
+            continue;
+        };
+        for pad in &fp.pads {
+            if pad.kind == PadKind::Npth {
+                continue;
+            }
+            let Some(net) = pl.pin_nets.get(&pad.name) else {
+                continue;
+            };
+            let center = local_to_board(pad.pos, pl.pos.x, pl.pos.y, pl.rot_deg, pl.side);
+            let p_layers = pad_copper_layers(pad, pl.side, &cu_names);
+            pad_anchors.push((net.clone(), p_layers, center));
+        }
+    }
+
+    for td in &mut filled_teardrops {
+        let td_bb = BBoxNm::from_pts(&td.poly);
+        let find_pad = || {
+            pad_anchors
+                .iter()
+                .find(|(p_net, p_layers, center)| {
+                    p_net == &td.net
+                        && p_layers.iter().any(|l| l == &td.layer)
+                        && td_bb.contains_pt(*center)
+                        && point_in_polygon(*center, &td.poly)
+                })
+                .map(|(_, _, c)| *c)
+        };
+        let find_via = || {
+            vias.iter()
+                .find(|v| {
+                    v.net == td.net
+                        && v.touches_layer(&td.layer, &layers)
+                        && td_bb.contains_pt(v.pos)
+                        && point_in_polygon(v.pos, &td.poly)
+                })
+                .map(|v| v.pos)
+        };
+        match td.target {
+            TeardropTarget::Via => {
+                if let Some(pos) = find_via() {
+                    td.anchor = pos;
+                } else if let Some(pos) = find_pad() {
+                    td.target = TeardropTarget::Pad;
+                    td.anchor = pos;
+                }
+            }
+            TeardropTarget::Pad => {
+                if let Some(pos) = find_pad() {
+                    td.anchor = pos;
+                } else if let Some(pos) = find_via() {
+                    td.target = TeardropTarget::Via;
+                    td.anchor = pos;
+                }
+            }
         }
     }
 
@@ -240,6 +321,9 @@ pub fn parse_kicad_pcb(src: &str, pro_json_opt: Option<&str>) -> Result<BoardIr,
         filled_pours,
         tracks,
         vias,
+        via_stitching: Vec::new(),
+        teardrops: TeardropConfig::default(),
+        filled_teardrops,
         net_classes,
         nets,
         rules,
@@ -256,6 +340,7 @@ fn parse_board_zone(
     keepouts: &mut Vec<Keepout>,
     pours: &mut Vec<PourSpec>,
     filled_pours: &mut Vec<FilledPour>,
+    filled_teardrops: &mut Vec<Teardrop>,
 ) {
     if let Some(ko) = parse_keepout_zone(node, None) {
         keepouts.push(ko);
@@ -263,6 +348,49 @@ fn parse_board_zone(
     }
     let net = parse_net_ref(node, net_id_map);
     let layers = parse_layers_list(node, None);
+    if let Some(td_attr) = node
+        .find_child("attr")
+        .and_then(|a| a.find_child("teardrop"))
+    {
+        let type_str = child_atom(td_attr, "type").unwrap_or("padvia");
+        let target = if type_str == "via" {
+            TeardropTarget::Via
+        } else {
+            TeardropTarget::Pad
+        };
+        let push_td = |layer: String, mut poly: Vec<Pt>, out: &mut Vec<Teardrop>| -> bool {
+            if poly.len() >= 3 {
+                ensure_ccw(&mut poly);
+                let anchor = BBoxNm::from_pts(&poly).center();
+                out.push(Teardrop {
+                    net: net.clone(),
+                    layer,
+                    target,
+                    anchor,
+                    poly,
+                });
+                return true;
+            }
+            false
+        };
+        let mut emitted = false;
+        for fp in node.children_with_tag("filled_polygon") {
+            let Some(layer) = child_atom(fp, "layer") else {
+                continue;
+            };
+            emitted |= push_td(layer.to_string(), parse_pts(fp, -1), filled_teardrops);
+        }
+        if !emitted {
+            let poly = node
+                .find_child("polygon")
+                .map(|p| parse_pts(p, -1))
+                .unwrap_or_default();
+            for layer in layers {
+                push_td(layer, poly.clone(), filled_teardrops);
+            }
+        }
+        return;
+    }
     let mut outline = node
         .find_child("polygon")
         .map(|p| parse_pts(p, -1))

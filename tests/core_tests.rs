@@ -307,6 +307,8 @@ fn json_and_toml_spec_roundtrip_and_board_ir_io() {
         }],
         tracks: vec![],
         vias: vec![],
+        via_stitching: vec![],
+        teardrops: Default::default(),
         net_classes,
         nets,
         subcircuits: Default::default(),

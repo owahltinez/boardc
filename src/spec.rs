@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::footprints;
 use crate::ir::{
     BoardIr, Constraints, DesignRules, FabConfig, FootprintDef, Graphic, Keepout, LayerDef,
-    Model3d, NetClass, NetDef, Nm, PadDef, PinType, Placement, PourSpec, Pt, Stackup, Track, Via,
-    default_two_layer_stackup, trim_nonempty,
+    Model3d, NetClass, NetDef, Nm, PadDef, PinType, Placement, PourSpec, Pt, Stackup,
+    TeardropConfig, Track, Via, ViaStitchSpec, default_two_layer_stackup, trim_nonempty,
 };
 use crate::kicad_io::load_kicad_net;
 use crate::spec_expand::expand_subcircuits;
@@ -26,7 +26,7 @@ use crate::spec_validate::{
     validate_diff_pairs, validate_graphics, validate_height_nm, validate_impedance_board_refs,
     validate_impedance_rules, validate_keepouts, validate_models, validate_net_classes,
     validate_nets, validate_optional_rule_clearances, validate_pads,
-    validate_pin_types_for_footprint, validate_stackup,
+    validate_pin_types_for_footprint, validate_stackup, validate_teardrops, validate_via_stitching,
 };
 
 fn default_one() -> usize {
@@ -449,6 +449,10 @@ pub struct BoardSpec {
     pub tracks: Vec<Track>,
     #[serde(default)]
     pub vias: Vec<Via>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub via_stitching: Vec<ViaStitchSpec>,
+    #[serde(default, skip_serializing_if = "TeardropConfig::is_default")]
+    pub teardrops: TeardropConfig,
     #[serde(default)]
     pub net_classes: BTreeMap<String, NetClass>,
     #[serde(default, deserialize_with = "deserialize_nets")]
@@ -665,6 +669,14 @@ impl BoardIr {
             );
         }
         validate_optional_rule_clearances(&spec.rules)?;
+        validate_via_stitching(
+            &spec.via_stitching,
+            &copper_layers,
+            &spec.rules,
+            &spec.net_classes,
+            &nets,
+        )?;
+        validate_teardrops(&spec.teardrops)?;
         validate_stackup(&spec.stackup, layers.len())?;
         spec.fab.validate()?;
         let mut rules = spec.rules.clone();
@@ -688,6 +700,9 @@ impl BoardIr {
             filled_pours: Vec::new(),
             tracks: spec.tracks.clone(),
             vias: spec.vias.clone(),
+            via_stitching: spec.via_stitching.clone(),
+            teardrops: spec.teardrops.clone(),
+            filled_teardrops: Vec::new(),
             net_classes: spec.net_classes.clone(),
             nets,
             rules,

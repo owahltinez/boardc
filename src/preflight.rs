@@ -12,7 +12,7 @@ use crate::drc_layout::{
 use crate::drc_rules::check_edge_clearances;
 use crate::drc_scene::{
     BoardEdgeIndex, DrcInputs, collect_drc_grids, collect_keepouts, collect_pads, collect_pours,
-    collect_tracks, collect_vias,
+    collect_teardrops, collect_tracks, collect_vias,
 };
 use crate::erc::{ErcViolation, check_board_erc};
 use crate::geom::SpatialGrid;
@@ -99,6 +99,7 @@ pub fn run_preflight(
     let tracks = collect_tracks(board, &cu_layers);
     let vias = collect_vias(board, &cu_layers);
     let pours = collect_pours(board);
+    let teardrops = collect_teardrops(board, &cu_layers);
     let keepouts = collect_keepouts(board);
     let edge_idx = BoardEdgeIndex::new(board);
 
@@ -112,13 +113,14 @@ pub fn run_preflight(
     check_height_clearances(board, &keepouts, false, &mut layout_violations);
     if !keepouts.is_empty() {
         let pad_grid = SpatialGrid::new(pads.iter().map(|p| p.bbox), 2_000_000);
-        let grids = collect_drc_grids(&cu_layers, &pad_grid, &vias, &tracks);
+        let grids = collect_drc_grids(&cu_layers, &pad_grid, &vias, &tracks, &teardrops);
         let drc_inputs = DrcInputs {
             cu_layers: &cu_layers,
             tracks: &tracks,
             pads: &pads,
             vias: &vias,
             pours: &pours,
+            teardrops: &teardrops,
             grids: &grids,
             max_clr: 0,
         };
@@ -130,6 +132,7 @@ pub fn run_preflight(
         &pads,
         &vias,
         &pours,
+        &teardrops,
         edge_idx.as_ref(),
         &mut layout_violations,
     );

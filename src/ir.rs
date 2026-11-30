@@ -166,6 +166,16 @@ impl BBoxNm {
         )
     }
 
+    pub fn intersect(self, other: Self) -> Option<Self> {
+        let b = Self::new(
+            self.min_x.max(other.min_x),
+            self.min_y.max(other.min_y),
+            self.max_x.min(other.max_x),
+            self.max_y.min(other.max_y),
+        );
+        (b.min_x <= b.max_x && b.min_y <= b.max_y).then_some(b)
+    }
+
     pub fn intersects(self, other: Self) -> bool {
         self.min_x <= other.max_x
             && self.max_x >= other.min_x
@@ -1105,6 +1115,103 @@ impl Constraints {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViaStitchMode {
+    #[default]
+    Grid,
+    Staggered,
+    Perimeter,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViaStitchSpec {
+    pub net: String,
+    pub mode: ViaStitchMode,
+    pub pitch_nm: Nm,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via_dia_nm: Option<Nm>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via_drill_nm: Option<Nm>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clearance_nm: Option<Nm>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edge_offset_nm: Option<Nm>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub region: Vec<Pt>,
+    pub tented: bool,
+    pub avoid_plane_chokes: bool,
+}
+
+impl Default for ViaStitchSpec {
+    fn default() -> Self {
+        Self {
+            net: String::new(),
+            mode: ViaStitchMode::Grid,
+            pitch_nm: 2_500_000,
+            via_dia_nm: None,
+            via_drill_nm: None,
+            clearance_nm: None,
+            edge_offset_nm: None,
+            layers: Vec::new(),
+            region: Vec::new(),
+            tented: true,
+            avoid_plane_chokes: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TeardropConfig {
+    pub enabled: bool,
+    pub pads: bool,
+    pub vias: bool,
+    pub length_ratio: f64,
+    pub width_ratio: f64,
+    pub max_length_nm: Nm,
+    pub max_width_nm: Nm,
+}
+
+impl Default for TeardropConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            pads: true,
+            vias: true,
+            length_ratio: 0.5,
+            width_ratio: 0.9,
+            max_length_nm: 1_000_000,
+            max_width_nm: 2_000_000,
+        }
+    }
+}
+
+impl TeardropConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeardropTarget {
+    Pad,
+    Via,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Teardrop {
+    pub net: String,
+    pub layer: String,
+    pub target: TeardropTarget,
+    pub anchor: Pt,
+    pub poly: Vec<Pt>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BoardIr {
     pub name: String,
@@ -1128,6 +1235,12 @@ pub struct BoardIr {
     pub tracks: Vec<Track>,
     #[serde(default)]
     pub vias: Vec<Via>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub via_stitching: Vec<ViaStitchSpec>,
+    #[serde(default, skip_serializing_if = "TeardropConfig::is_default")]
+    pub teardrops: TeardropConfig,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filled_teardrops: Vec<Teardrop>,
     #[serde(default)]
     pub net_classes: BTreeMap<String, NetClass>,
     #[serde(default)]
@@ -1496,7 +1609,8 @@ impl BoardIr {
             .chain(self.tracks.iter().map(|t| t.net.as_str()))
             .chain(self.vias.iter().map(|v| v.net.as_str()))
             .chain(self.pours.iter().map(|p| p.net.as_str()))
-            .chain(self.filled_pours.iter().map(|fp| fp.net.as_str()));
+            .chain(self.filled_pours.iter().map(|fp| fp.net.as_str()))
+            .chain(self.filled_teardrops.iter().map(|t| t.net.as_str()));
         for name in iter {
             if !name.is_empty() {
                 names.insert(name);

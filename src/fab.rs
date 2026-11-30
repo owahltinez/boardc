@@ -190,6 +190,11 @@ fn emit_copper_layer(
             b.flash_circle(via.pos, via.diameter);
         }
     }
+    for td in &board.filled_teardrops {
+        if &td.layer == layer && td.poly.len() >= 3 {
+            b.fill_region(&td.poly, Polarity::Dark);
+        }
+    }
     b.write_file(out_path)
 }
 
