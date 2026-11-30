@@ -13,7 +13,7 @@ use gerber_types::{
 };
 
 use crate::geom::{ensure_ccw, local_to_board, polygon_area};
-use crate::ir::{BBoxNm, Graphic, Nm, PadDef, PadShape, Placement, Pt, nm_to_mm, safe_slug};
+use crate::ir::{BBoxNm, Graphic, Nm, PadDef, PadShape, Placement, Pt, Side, nm_to_mm, safe_slug};
 use crate::shapes::{
     ResolvedShape, circle_poly, pad_to_world_shape, paths64_to_polys, pts_to_path64,
     shape_to_world_shape,
@@ -483,4 +483,12 @@ pub(crate) fn pad_world_shape_with_margin(
 
 pub(crate) fn pad_anchor_world(pad: &PadDef, pl: &Placement) -> Pt {
     local_to_board(pad.pos, pl.pos.x, pl.pos.y, pl.rot_deg, pl.side)
+}
+
+pub(crate) fn pad_world_rotation_deg(pad: &PadDef, pl: &Placement) -> f64 {
+    let raw = match pl.side {
+        Side::Top => pl.rot_deg + pad.rot_deg,
+        Side::Bottom => pl.rot_deg - pad.rot_deg,
+    };
+    raw.rem_euclid(360.0)
 }

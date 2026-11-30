@@ -64,7 +64,8 @@ pub(crate) fn emit_gbrjob(
         }));
     }
 
-    let mut files_attrs = Vec::with_capacity(cu_layers.len() + 7);
+    let has_vscore = board.has_vscore();
+    let mut files_attrs = Vec::with_capacity(cu_layers.len() + 7 + usize::from(has_vscore));
     for (idx, layer_name) in cu_layers.iter().enumerate() {
         let side = if idx == 0 {
             "Top"
@@ -92,6 +93,13 @@ pub(crate) fn emit_gbrjob(
             "Path": path,
             "FileFunction": func,
             "FilePolarity": polarity,
+        }));
+    }
+    if has_vscore {
+        files_attrs.push(json!({
+            "Path": "V_Score.gbr",
+            "FileFunction": "VCut",
+            "FilePolarity": "Positive",
         }));
     }
 
@@ -222,11 +230,12 @@ pub(crate) fn verify_gbrjob(
             job_path.display()
         )
     })?;
-    if files_attr.len() != cu_layers.len() + 7 {
+    let has_vscore = board.has_vscore();
+    let expected_files = cu_layers.len() + 7 + usize::from(has_vscore);
+    if files_attr.len() != expected_files {
         return Err(format!(
-            "Gerber job '{}' FilesAttributes count mismatch (expected {})",
-            job_path.display(),
-            cu_layers.len() + 7
+            "Gerber job '{}' FilesAttributes count mismatch (expected {expected_files})",
+            job_path.display()
         ));
     }
     for entry in files_attr {

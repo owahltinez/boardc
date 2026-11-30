@@ -9,8 +9,9 @@ use crate::fab_silk::{is_silk_layer, refdes_world_segments};
 use crate::geom::{local_to_board, pad_copper_layers, remap_layer_for_side};
 use crate::ir::{
     BBoxNm, BoardIr, DEFAULT_REFDES_STROKE_NM, Graphic, MIN_REFDES_STROKE_NM, PadKind, Pt, Side,
-    mm, nm_to_mm, safe_slug,
+    VSCORE_LAYER, mm, nm_to_mm, safe_slug,
 };
+use crate::panel::PANEL_FP_PREFIX;
 use crate::schematic::render_schematic_svg;
 use crate::shapes::{ResolvedShape, capsule_poly, pad_drill_world_shape, pad_to_world_shape};
 use crate::stroke_text::text_graphic_segments;
@@ -50,10 +51,21 @@ impl Default for SvgOptions {
 }
 
 pub(crate) fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch < '\u{20}' && !matches!(ch, '\t' | '\n' | '\r') {
+            continue;
+        }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 pub(crate) fn svg_pt(pt: Pt, mirror_x: bool) -> (f64, f64) {
@@ -301,6 +313,35 @@ pub(crate) fn begin_svg(title: &str, min_x: f64, min_y: f64, vw: f64, vh: f64, b
     out
 }
 
+pub(crate) fn render_vscore_svg(out: &mut String, board: &BoardIr, mirror_x: bool) {
+    let mut opened = false;
+    for g in &board.graphics {
+        if g.layer() != VSCORE_LAYER {
+            continue;
+        }
+        if !opened {
+            out.push_str(
+                r##"  <g id="vscore" stroke="#06b6d4" stroke-width="0.12" stroke-dasharray="0.8,0.4" fill="none">"##,
+            );
+            out.push('\n');
+            opened = true;
+        }
+        if let Graphic::Line { a, b, .. } = g {
+            let (ax, ay) = svg_pt(*a, mirror_x);
+            let (bx, by) = svg_pt(*b, mirror_x);
+            let _ = writeln!(
+                out,
+                r#"  <line x1="{ax:.4}" y1="{ay:.4}" x2="{bx:.4}" y2="{by:.4}" />"#
+            );
+        } else {
+            render_graphic_svg(out, g, None, "#06b6d4", mirror_x);
+        }
+    }
+    if opened {
+        out.push_str("  </g>\n");
+    }
+}
+
 pub(crate) fn write_board_outline(
     out: &mut String,
     board: &BoardIr,
@@ -439,6 +480,9 @@ fn render_board_svg_with_pads(
 
     let mut out = begin_svg(&board.name, min_x, min_y, vw, vh, "#0d1117");
     write_board_outline(&mut out, board, mirror_x, "#14291d", "#facc15", "0.12");
+    if matches!(cfg.view, SvgView::Top | SvgView::Bottom) {
+        render_vscore_svg(&mut out, board, mirror_x);
+    }
 
     let mut draw_order: Vec<(Option<usize>, &str, f64)> = Vec::new();
     match &cfg.view {
@@ -529,7 +573,7 @@ fn render_board_svg_with_pads(
                         render_graphic_svg(&mut out, g, Some(pl), "#f1f5f9", mirror_x);
                     }
                 }
-                if pl.side == side && !pl.dnp {
+                if pl.side == side && !pl.dnp && !pl.footprint.starts_with(PANEL_FP_PREFIX) {
                     for (wa, wb) in refdes_world_segments(fp, pl, board.fab.auto_refdes, stroke_nm)
                     {
                         let (ax, ay) = svg_pt(wa, mirror_x);

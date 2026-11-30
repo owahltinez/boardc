@@ -7,7 +7,8 @@ use crate::shapes::{
 };
 use crate::svg::{
     begin_svg, board_svg_bounds, poly_path_d, render_drill_svg, render_graphic_svg,
-    render_shape_svg, sanitize_margin_mm, svg_pt, write_board_outline, xml_escape,
+    render_shape_svg, render_vscore_svg, sanitize_margin_mm, svg_pt, write_board_outline,
+    xml_escape,
 };
 
 const FALLBACK_FP_BBOX: BBoxNm = BBoxNm::new(-500_000, -500_000, 500_000, 500_000);
@@ -119,6 +120,7 @@ pub(crate) fn render_assembly_svg(board: &BoardIr, side: Side, margin_mm: f64) -
         xml_escape(&title_text)
     );
     write_board_outline(&mut out, board, mirror_x, "#f8fafc", "#111827", "0.15");
+    render_vscore_svg(&mut out, board, mirror_x);
 
     // Subtle pad outlines on this side help verify pin-1 and orientation against component bodies.
     out.push_str("  <g id=\"pads\" opacity=\"0.85\">\n");

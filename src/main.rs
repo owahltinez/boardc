@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use boardc::drc::{Severity, check_board_drc};
 use boardc::erc::check_board_erc;
-use boardc::fab::{FabOptions, export_fab};
+use boardc::fab::{AssemblyPreset, FabOptions, export_fab};
 use boardc::impedance::{ImpedanceResult, resolve_layer_geometry};
 use boardc::ir::{
     AutoRefdes, BoardIr, BoardSpec, Constraints, FootprintSpec, LayerDef, LayerKind, MaxLengthRule,
@@ -17,6 +17,7 @@ use boardc::ir::{
 };
 use boardc::kicad_export::export_kicad_pcb;
 use boardc::kicad_io::import_kicad_pcb;
+use boardc::panel::{PanelConfig, PanelMode, RailSides, panelize_board};
 use boardc::pipeline::{BuildOptions, compile_board};
 use boardc::place::{
     PlaceOptions, PlaceReport, PowerViaOptions, PowerViaReport, legalize_placement,
@@ -78,6 +79,94 @@ impl From<AutoRefdesArg> for AutoRefdes {
             AutoRefdesArg::Off => Self::Off,
         }
     }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum AssemblyPresetArg {
+    Jlcpcb,
+    Pcbway,
+    Macrofab,
+    Ipc,
+}
+
+impl From<AssemblyPresetArg> for AssemblyPreset {
+    fn from(v: AssemblyPresetArg) -> Self {
+        match v {
+            AssemblyPresetArg::Jlcpcb => Self::Jlcpcb,
+            AssemblyPresetArg::Pcbway => Self::Pcbway,
+            AssemblyPresetArg::Macrofab => Self::Macrofab,
+            AssemblyPresetArg::Ipc => Self::Ipc,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum PanelModeArg {
+    Vscore,
+    Tabs,
+}
+
+impl From<PanelModeArg> for PanelMode {
+    fn from(v: PanelModeArg) -> Self {
+        match v {
+            PanelModeArg::Vscore => Self::VScore,
+            PanelModeArg::Tabs => Self::Tabs,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum RailSidesArg {
+    TopBottom,
+    LeftRight,
+    All,
+    None,
+}
+
+impl From<RailSidesArg> for RailSides {
+    fn from(v: RailSidesArg) -> Self {
+        match v {
+            RailSidesArg::TopBottom => Self::TopBottom,
+            RailSidesArg::LeftRight => Self::LeftRight,
+            RailSidesArg::All => Self::All,
+            RailSidesArg::None => Self::None,
+        }
+    }
+}
+
+#[derive(Args)]
+struct PanelArgs {
+    input: PathBuf,
+    #[arg(short, long)]
+    out: Option<PathBuf>,
+    #[arg(long, default_value_t = 2)]
+    rows: usize,
+    #[arg(long, default_value_t = 2)]
+    cols: usize,
+    #[arg(long, value_enum, default_value_t = PanelModeArg::Vscore)]
+    mode: PanelModeArg,
+    #[arg(long, allow_negative_numbers = true)]
+    spacing_mm: Option<f64>,
+    #[arg(long, default_value_t = 5.0)]
+    rail_mm: f64,
+    #[arg(long, value_enum, default_value_t = RailSidesArg::TopBottom)]
+    rail_sides: RailSidesArg,
+    #[arg(long, default_value_t = 4.0)]
+    tab_width_mm: f64,
+    #[arg(long, default_value_t = 2)]
+    tabs_per_edge: usize,
+    #[arg(long, default_value_t = 0.5)]
+    mouse_bite_drill_mm: f64,
+    #[arg(long, default_value_t = 0.8)]
+    mouse_bite_pitch_mm: f64,
+    #[arg(long, default_value_t = 2.0)]
+    tooling_hole_mm: f64,
+    #[arg(long)]
+    no_tooling_holes: bool,
+    #[arg(long)]
+    no_fiducials: bool,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -270,9 +359,26 @@ enum Command {
         /// Emit 3D STEP AP214 assembly (<name>.step).
         #[arg(long)]
         step: bool,
+        /// Bundle Gerbers, drills, Gerber job, and optional IPC-D-356A into <name>-gerbers.zip.
+        #[arg(long)]
+        zip: bool,
+        /// Emit IPC-D-356A bare-board test netlist (<name>.ipc).
+        #[arg(long)]
+        ipc356: bool,
+        /// Emit IPC-2581B XML manufacturing package (<name>-ipc2581.xml).
+        #[arg(long)]
+        ipc2581: bool,
+        /// BOM CSV column preset (jlcpcb, pcbway, macrofab, ipc).
+        #[arg(long, value_enum)]
+        bom_format: Option<AssemblyPresetArg>,
+        /// CPL CSV column preset (jlcpcb, pcbway, macrofab, ipc).
+        #[arg(long, value_enum)]
+        cpl_format: Option<AssemblyPresetArg>,
         #[arg(long)]
         json: bool,
     },
+    /// Tile a board into a V-score or mouse-bite tab-routed manufacturing panel.
+    Panel(PanelArgs),
     /// Export 3D mechanical STEP AP214 (ISO 10303-21) model of the PCB and populated components.
     Step {
         input: PathBuf,
@@ -880,6 +986,11 @@ fn run(cli: Cli) -> Result<(), String> {
             drill_map,
             drill_report,
             step,
+            zip,
+            ipc356,
+            ipc2581,
+            bom_format,
+            cpl_format,
             json,
         } => {
             let ir = load_board_input(&input)?;
@@ -897,8 +1008,14 @@ fn run(cli: Cli) -> Result<(), String> {
                     drill_map,
                     drill_report,
                     step,
+                    zip,
+                    ipc356,
+                    ipc2581,
+                    bom_preset: bom_format.map(Into::into),
+                    cpl_preset: cpl_format.map(Into::into),
                     auto_refdes: resolved_auto_refdes,
                     refdes_stroke_nm,
+                    ..Default::default()
                 },
             )?;
             if json {
@@ -925,6 +1042,15 @@ fn run(cli: Cli) -> Result<(), String> {
                 if let Some(ref p) = manifest.step_file {
                     extras.push_str(&format!(", step={}", p.display()));
                 }
+                if let Some(ref p) = manifest.ipc356_file {
+                    extras.push_str(&format!(", ipc356={}", p.display()));
+                }
+                if let Some(ref p) = manifest.ipc2581_file {
+                    extras.push_str(&format!(", ipc2581={}", p.display()));
+                }
+                if let Some(ref p) = manifest.zip_file {
+                    extras.push_str(&format!(", zip={}", p.display()));
+                }
                 println!(
                     "Fab exported to '{}': {} gerbers, {} drills, job={}, BOM={}, CPL={}{extras}",
                     out.display(),
@@ -937,6 +1063,7 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
+        Command::Panel(args) => run_panel_cmd(args),
         Command::Step {
             input,
             out,
@@ -1223,16 +1350,17 @@ struct TeardropsArgs {
     json: bool,
 }
 
-fn parse_mm_opt(val: Option<f64>, flag: &str, positive: bool) -> Result<Option<Nm>, String> {
-    let Some(v) = val else {
-        return Ok(None);
-    };
+fn parse_mm(v: f64, flag: &str, positive: bool) -> Result<Nm, String> {
     let ok = v.is_finite() && v <= 1e6 && if positive { v > 0.0 } else { v >= 0.0 };
     if !ok {
         let cmp = if positive { "> 0" } else { ">= 0" };
         return Err(format!("--{flag} ({v}) must be finite, <= 1e6, and {cmp}"));
     }
-    Ok(Some(mm(v)))
+    Ok(mm(v))
+}
+
+fn parse_mm_opt(val: Option<f64>, flag: &str, positive: bool) -> Result<Option<Nm>, String> {
+    val.map(|v| parse_mm(v, flag, positive)).transpose()
 }
 
 fn run_stitch_cmd(args: StitchArgs) -> Result<(), String> {
@@ -1584,6 +1712,48 @@ fn run_impedance_cmd(args: ImpedanceArgs) -> Result<(), String> {
                 );
             }
         }
+    }
+    Ok(())
+}
+
+fn run_panel_cmd(args: PanelArgs) -> Result<(), String> {
+    let spacing_nm = parse_mm_opt(args.spacing_mm, "spacing-mm", false)?;
+    let cfg = PanelConfig {
+        rows: args.rows,
+        cols: args.cols,
+        mode: args.mode.into(),
+        spacing_nm,
+        rail_width_nm: parse_mm(args.rail_mm, "rail-mm", false)?,
+        rail_sides: args.rail_sides.into(),
+        tab_width_nm: parse_mm(args.tab_width_mm, "tab-width-mm", false)?,
+        tabs_per_edge: args.tabs_per_edge,
+        mouse_bite_drill_nm: parse_mm(args.mouse_bite_drill_mm, "mouse-bite-drill-mm", false)?,
+        mouse_bite_pitch_nm: parse_mm(args.mouse_bite_pitch_mm, "mouse-bite-pitch-mm", false)?,
+        tooling_holes: !args.no_tooling_holes,
+        tooling_hole_drill_nm: parse_mm(args.tooling_hole_mm, "tooling-hole-mm", false)?,
+        fiducials: !args.no_fiducials,
+        ..Default::default()
+    };
+    let ir = load_board_input(&args.input)?;
+    let (panel, report) = panelize_board(&ir, &cfg)?;
+    if let Some(out_path) = args.out {
+        save_board_json(&panel, &out_path)?;
+        if args.json {
+            print_json(&report, "PanelReport")?;
+        } else {
+            println!(
+                "Panelized '{}' ({}x{}, {:?}): {:.2} x {:.2} mm -> '{}'",
+                report.panel_name,
+                report.rows,
+                report.cols,
+                report.mode,
+                nm_to_mm(report.panel_width_nm),
+                nm_to_mm(report.panel_height_nm),
+                out_path.display()
+            );
+        }
+    } else {
+        print_json(&panel, "BoardIr")?;
     }
     Ok(())
 }

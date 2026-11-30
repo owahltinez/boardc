@@ -717,7 +717,7 @@ impl BoardIr {
             constraints: expanded.constraints,
             graphics: spec.graphics.clone(),
             stackup,
-            fab: spec.fab,
+            fab: spec.fab.clone(),
         })
     }
 }

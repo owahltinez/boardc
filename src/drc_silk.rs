@@ -45,7 +45,7 @@ fn push_silk_item(
 
 fn collect_silk_items(board: &BoardIr, side: Side) -> Vec<SilkItem> {
     let mut items = Vec::new();
-    for_each_silk_element(board, side, board.fab, |elem| match elem {
+    for_each_silk_element(board, side, &board.fab, |elem| match elem {
         SilkElement::Graphic { pl, idx, graphic } => {
             let mut shapes = Vec::new();
             push_graphic_mask_shapes(graphic, pl.map(|(_, p)| p), &mut shapes);

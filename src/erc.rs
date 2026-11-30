@@ -4,7 +4,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::drc::Severity;
-use crate::ir::{BoardIr, PadKind, PinType, Pt};
+use crate::ir::{BoardIr, PadDef, PadKind, PinType, Placement, Pt};
 use crate::shapes::transform_pad_local_pt;
 
 /// Categories of electrical rule check (ERC) violations.
@@ -104,6 +104,24 @@ pub(crate) fn net_def_pin_index(board: &BoardIr) -> HashMap<(&str, &str), &str> 
         }
     }
     index
+}
+
+pub(crate) fn resolve_pad_net<'a>(
+    pl: &'a Placement,
+    pad: &PadDef,
+    pin_index: &HashMap<(&'a str, &'a str), &'a str>,
+) -> Option<&'a str> {
+    if pad.kind == PadKind::Npth || pad.name.is_empty() {
+        return None;
+    }
+    if let Some(net) = pl.pin_nets.get(&pad.name).map(String::as_str)
+        && !net.is_empty()
+    {
+        return Some(net);
+    }
+    pin_index
+        .get(&(pl.refdes.as_str(), pad.name.as_str()))
+        .copied()
 }
 
 /// Runs native electrical rules checks across nets and optional footprint/placement pin types.

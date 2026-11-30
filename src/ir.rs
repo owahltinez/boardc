@@ -69,6 +69,7 @@ pub const DEFAULT_DIELECTRIC_LOSS_TANGENT: f64 = 0.02;
 pub const DEFAULT_IMPEDANCE_TOLERANCE_PCT: f64 = 10.0;
 pub const DEFAULT_TEMP_RISE_C: f64 = 10.0;
 pub const DEFAULT_VIA_PLATING_NM: Nm = 25_000;
+pub const VSCORE_LAYER: &str = "V.Score";
 
 pub fn mm(v: f64) -> Nm {
     (v * MM as f64).round() as Nm
@@ -230,6 +231,13 @@ impl Side {
         }
     }
 
+    pub fn paste_layer(self) -> &'static str {
+        match self {
+            Self::Top => "F.Paste",
+            Self::Bottom => "B.Paste",
+        }
+    }
+
     pub fn silk_layer(self) -> &'static str {
         match self {
             Self::Top => "F.SilkS",
@@ -343,12 +351,100 @@ impl<'de> Deserialize<'de> for AutoRefdes {
     }
 }
 
-/// Fabrication silkscreen settings (`[fab]` in `BoardSpec` and `BoardIr`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Preset BOM/CPL CSV column layouts for common PCB assemblers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssemblyPreset {
+    #[default]
+    Jlcpcb,
+    Pcbway,
+    Macrofab,
+    Ipc,
+}
+
+impl AssemblyPreset {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Supported fields for custom BOM CSV column templates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BomField {
+    Item,
+    Designator,
+    Qty,
+    Value,
+    Comment,
+    Footprint,
+    Mpn,
+    Lcsc,
+    MountType,
+    Side,
+    Dnp,
+    Populate,
+    Subcircuit,
+}
+
+/// Supported fields for custom CPL/pick-and-place CSV column templates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CplField {
+    Designator,
+    Value,
+    Footprint,
+    Mpn,
+    Lcsc,
+    XMm,
+    YMm,
+    XMil,
+    YMil,
+    Layer,
+    LayerShort,
+    SideLower,
+    Rotation,
+    MountType,
+    MountTypeShort,
+    WidthMm,
+    HeightMm,
+    WidthMil,
+    HeightMil,
+    Populate,
+}
+
+/// Custom BOM CSV column mapping header text to a `BomField`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BomColumnSpec {
+    pub header: String,
+    pub field: BomField,
+}
+
+/// Custom CPL CSV column mapping header text to a `CplField`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CplColumnSpec {
+    pub header: String,
+    pub field: CplField,
+}
+
+/// Fabrication silkscreen and assembly CSV settings (`[fab]` in `BoardSpec` and `BoardIr`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FabConfig {
     pub auto_refdes: AutoRefdes,
     pub refdes_stroke_nm: Nm,
+    #[serde(default, skip_serializing_if = "AssemblyPreset::is_default")]
+    pub bom_preset: AssemblyPreset,
+    #[serde(default, skip_serializing_if = "AssemblyPreset::is_default")]
+    pub cpl_preset: AssemblyPreset,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bom_columns: Vec<BomColumnSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cpl_columns: Vec<CplColumnSpec>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bom_include_dnp: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cpl_include_dnp: bool,
 }
 
 impl Default for FabConfig {
@@ -356,6 +452,12 @@ impl Default for FabConfig {
         Self {
             auto_refdes: AutoRefdes::default(),
             refdes_stroke_nm: DEFAULT_REFDES_STROKE_NM,
+            bom_preset: AssemblyPreset::default(),
+            cpl_preset: AssemblyPreset::default(),
+            bom_columns: Vec::new(),
+            cpl_columns: Vec::new(),
+            bom_include_dnp: false,
+            cpl_include_dnp: false,
         }
     }
 }
@@ -371,6 +473,16 @@ impl FabConfig {
                 "fab.refdes_stroke_nm ({}) must be >= {MIN_REFDES_STROKE_NM}",
                 self.refdes_stroke_nm
             ));
+        }
+        for (idx, col) in self.bom_columns.iter().enumerate() {
+            if col.header.trim().is_empty() {
+                return Err(format!("fab.bom_columns[{idx}].header must not be empty"));
+            }
+        }
+        for (idx, col) in self.cpl_columns.iter().enumerate() {
+            if col.header.trim().is_empty() {
+                return Err(format!("fab.cpl_columns[{idx}].header must not be empty"));
+            }
         }
         Ok(())
     }
@@ -1412,6 +1524,10 @@ impl BoardIr {
 
     pub fn pofv_enabled(&self) -> bool {
         self.stackup.pofv || self.rules.via_at_smd
+    }
+
+    pub fn has_vscore(&self) -> bool {
+        self.graphics.iter().any(|g| g.layer() == VSCORE_LAYER)
     }
 
     pub fn effective_placement_height_nm(&self, pl: &Placement) -> Option<Nm> {

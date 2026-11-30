@@ -12,7 +12,7 @@ use crate::erc::ErcViolation;
 use crate::fab::{FabOptions, export_fab};
 use crate::geom::point_in_polygon;
 use crate::ir::{
-    BgaShadowRule, BoardIr, CapProximityRule, Constraints, DesignRules, DiffPairRule, FabConfig,
+    AutoRefdes, BgaShadowRule, BoardIr, CapProximityRule, Constraints, DesignRules, DiffPairRule,
     FilledPour, FootprintDef, Graphic, Keepout, LayerDef, LayerKind, MatchGroupRule, MaxLengthRule,
     MaxViasRule, MinViasRule, NetClass, NetDef, Nm, PadKind, Placement, PourSpec, Pt, Stackup,
     Teardrop, TeardropConfig, Track, Via, ViaStitchSpec, fnv1a_128, safe_slug, save_board_json,
@@ -33,7 +33,7 @@ use crate::svg::write_board_svgs;
 use crate::teardrops::{TeardropReport, generate_teardrops};
 use crate::zones::{ZoneChoke, ZoneReport, fill_zones};
 
-const CACHE_SCHEMA: &str = "v20";
+const CACHE_SCHEMA: &str = "v21";
 static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Pipeline stage identifier in execution order.
@@ -327,6 +327,12 @@ struct RouteSeed {
 }
 
 #[derive(Serialize)]
+struct SilkFabKey {
+    auto_refdes: AutoRefdes,
+    refdes_stroke_nm: Nm,
+}
+
+#[derive(Serialize)]
 struct ZonesKeyInput<'a> {
     schema: &'static str,
     route_key: &'a str,
@@ -337,7 +343,7 @@ struct ZonesKeyInput<'a> {
     teardrops: &'a TeardropConfig,
     filled_teardrops: &'a [Teardrop],
     #[serde(skip_serializing_if = "Option::is_none")]
-    fab: Option<&'a FabConfig>,
+    fab: Option<SilkFabKey>,
     #[serde(skip_serializing_if = "Option::is_none")]
     graphics: Option<&'a [Graphic]>,
 }
@@ -360,7 +366,7 @@ struct DrcKeyInput<'a> {
     rules: &'a DesignRules,
     stackup: &'a Stackup,
     #[serde(skip_serializing_if = "Option::is_none")]
-    fab: Option<&'a FabConfig>,
+    fab: Option<SilkFabKey>,
     #[serde(skip_serializing_if = "Option::is_none")]
     graphics: Option<&'a [Graphic]>,
 }
@@ -712,7 +718,10 @@ pub fn compile_board(mut board: BoardIr, cfg: &BuildOptions) -> Result<BuildRepo
         via_stitching: &board.via_stitching,
         teardrops: &board.teardrops,
         filled_teardrops: &board.filled_teardrops,
-        fab: stitch_needs_fab.then_some(&board.fab),
+        fab: stitch_needs_fab.then_some(SilkFabKey {
+            auto_refdes: board.fab.auto_refdes,
+            refdes_stroke_nm: board.fab.refdes_stroke_nm,
+        }),
         graphics: stitch_needs_graphics.then_some(board.graphics.as_slice()),
     })?;
     let zones_cache = run_cached_stage(
@@ -773,7 +782,10 @@ pub fn compile_board(mut board: BoardIr, cfg: &BuildOptions) -> Result<BuildRepo
         constraints: &board.constraints,
         rules: &board.rules,
         stackup: &board.stackup,
-        fab: fab_drc_active.then_some(&board.fab),
+        fab: fab_drc_active.then_some(SilkFabKey {
+            auto_refdes: board.fab.auto_refdes,
+            refdes_stroke_nm: board.fab.refdes_stroke_nm,
+        }),
         graphics: graphics_drc_active.then_some(board.graphics.as_slice()),
     })?;
     let drc_report = run_cached_stage(cfg, StageKind::Drc, drc_key, &mut stages, || {

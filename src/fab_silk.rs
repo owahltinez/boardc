@@ -14,6 +14,7 @@ use crate::ir::{
     AutoRefdes, BBoxNm, BoardIr, FabConfig, FootprintDef, Graphic, Nm, Placement, PourPoly, Pt,
     Side,
 };
+use crate::panel::PANEL_FP_PREFIX;
 use crate::shapes::{ResolvedShape, circle_poly};
 use crate::stroke_text::{text_graphic_segments, text_stroke_segments};
 use crate::zone_scene::{paths_to_pour_polys, pour_poly_area, shape_inflated_poly};
@@ -45,7 +46,7 @@ pub(crate) enum SilkElement<'a> {
 pub(crate) fn for_each_silk_element<'a>(
     board: &'a BoardIr,
     side: Side,
-    fab: FabConfig,
+    fab: &FabConfig,
     mut visit: impl FnMut(SilkElement<'a>),
 ) {
     for (pl_idx, pl) in board.placements.iter().enumerate() {
@@ -67,7 +68,11 @@ pub(crate) fn for_each_silk_element<'a>(
                 graphic,
             });
         }
-        if pl.side == side && !pl.dnp && fab.auto_refdes != AutoRefdes::Off {
+        if pl.side == side
+            && !pl.dnp
+            && fab.auto_refdes != AutoRefdes::Off
+            && !pl.footprint.starts_with(PANEL_FP_PREFIX)
+        {
             if !has_silk_dot && let Some(center) = pin1_dot_world(fp, pl) {
                 visit(SilkElement::Pin1Dot {
                     pl_idx,
@@ -463,7 +468,7 @@ pub(crate) fn emit_silk_layer(
     board: &BoardIr,
     side: Side,
     mask_openings: &[ResolvedShape],
-    fab: FabConfig,
+    fab: &FabConfig,
 ) {
     let clr = board.rules.silk_clearance_nm.max(0);
     let mut raw_segs: Vec<(Pt, Pt, Nm)> = Vec::new();
@@ -638,7 +643,7 @@ mod tests {
                 pos: gerber_types::Position::Top,
                 index: None,
             });
-            emit_silk_layer(&mut b, &board, Side::Top, openings, board.fab);
+            emit_silk_layer(&mut b, &board, Side::Top, openings, &board.fab);
             b.write_file(&tmp).unwrap();
             let s = std::fs::read_to_string(&tmp).unwrap();
             let _ = std::fs::remove_file(&tmp);
@@ -740,7 +745,7 @@ mod tests {
             fab: FabConfig::default(),
         };
         let mut dots = Vec::new();
-        for_each_silk_element(&board, Side::Top, board.fab, |elem| {
+        for_each_silk_element(&board, Side::Top, &board.fab, |elem| {
             if let SilkElement::Pin1Dot { refdes, .. } = elem {
                 dots.push(refdes.to_string());
             }
