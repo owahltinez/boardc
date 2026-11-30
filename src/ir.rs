@@ -212,6 +212,20 @@ impl Side {
             Self::Bottom => "B.Cu",
         }
     }
+
+    pub fn mask_layer(self) -> &'static str {
+        match self {
+            Self::Top => "F.Mask",
+            Self::Bottom => "B.Mask",
+        }
+    }
+
+    pub fn silk_layer(self) -> &'static str {
+        match self {
+            Self::Top => "F.SilkS",
+            Self::Bottom => "B.SilkS",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -919,9 +933,13 @@ pub struct DesignRules {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mask_to_copper_nm: Option<Nm>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_mask_bridge_nm: Option<Nm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub silk_to_mask_nm: Option<Nm>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub silk_to_edge_nm: Option<Nm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silk_to_silk_nm: Option<Nm>,
     pub paste_margin_nm: Nm,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_top_height_nm: Option<Nm>,
@@ -949,8 +967,10 @@ impl Default for DesignRules {
             via_at_smd: false,
             mask_expansion_nm: 50_000,
             mask_to_copper_nm: None,
+            min_mask_bridge_nm: None,
             silk_to_mask_nm: None,
             silk_to_edge_nm: None,
+            silk_to_silk_nm: None,
             paste_margin_nm: 0,
             max_top_height_nm: None,
             max_bottom_height_nm: None,

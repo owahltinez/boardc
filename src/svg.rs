@@ -505,13 +505,14 @@ fn render_board_svg_with_pads(
             _ => None,
         };
         if let Some(side) = silk_side {
-            let stroke_mm = nm_to_mm(if board.fab.refdes_stroke_nm >= MIN_REFDES_STROKE_NM {
+            let stroke_nm = if board.fab.refdes_stroke_nm >= MIN_REFDES_STROKE_NM {
                 board.fab.refdes_stroke_nm
             } else if board.fab.refdes_stroke_nm > 0 {
                 MIN_REFDES_STROKE_NM
             } else {
                 DEFAULT_REFDES_STROKE_NM
-            });
+            };
+            let stroke_mm = nm_to_mm(stroke_nm);
             out.push_str("  <g id=\"silkscreen\">\n");
             for pl in &board.placements {
                 let Some(fp) = board.footprints.get(&pl.footprint) else {
@@ -523,7 +524,8 @@ fn render_board_svg_with_pads(
                     }
                 }
                 if pl.side == side && !pl.dnp {
-                    for (wa, wb) in refdes_world_segments(fp, pl, board.fab.auto_refdes) {
+                    for (wa, wb) in refdes_world_segments(fp, pl, board.fab.auto_refdes, stroke_nm)
+                    {
                         let (ax, ay) = svg_pt(wa, mirror_x);
                         let (bx, by) = svg_pt(wb, mirror_x);
                         let _ = writeln!(

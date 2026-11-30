@@ -6,7 +6,7 @@ use crate::fab_gerber::pad_world_shape_with_margin;
 use crate::fab_silk::push_graphic_mask_shapes;
 use crate::geom::{
     EPS_NM, GridQueryScratch, SpatialGrid, closest_pt_on_segment, pad_world_layers,
-    polys_overlap_area, remap_layer_for_side,
+    remap_layer_for_side,
 };
 use crate::ir::{BBoxNm, BoardIr, Graphic, Nm, PadKind, Placement, Pt, Side, same_named_net};
 use crate::shapes::ResolvedShape;
@@ -17,6 +17,7 @@ pub(crate) enum MaskOwner {
         pad_idx: usize,
         pl_idx: usize,
         mask_only: bool,
+        is_npth: bool,
     },
     Via(usize),
     Graphic(usize),
@@ -24,6 +25,7 @@ pub(crate) enum MaskOwner {
 
 pub(crate) struct MaskOpening {
     pub(crate) label: String,
+    pub(crate) pad_name: String,
     pub(crate) net: String,
     pub(crate) center: Pt,
     pub(crate) shape: ResolvedShape,
@@ -52,10 +54,7 @@ pub(crate) fn collect_pad_mask_openings(
     pads: &[PadItem],
     side: Side,
 ) -> Vec<MaskOpening> {
-    let mask_name = match side {
-        Side::Top => "F.Mask",
-        Side::Bottom => "B.Mask",
-    };
+    let mask_name = side.mask_layer();
     let mut out = Vec::new();
     let mut pad_cursor = 0usize;
     for (pl_idx, pl) in board.placements.iter().enumerate() {
@@ -81,6 +80,7 @@ pub(crate) fn collect_pad_mask_openings(
                 };
                 out.push(MaskOpening {
                     label: item.label.clone(),
+                    pad_name: pad.name.clone(),
                     net,
                     center: item.center,
                     bbox: shape.bbox(),
@@ -89,6 +89,7 @@ pub(crate) fn collect_pad_mask_openings(
                         pad_idx,
                         pl_idx,
                         mask_only: pad.kind != PadKind::Npth && item.layers.is_empty(),
+                        is_npth: pad.kind == PadKind::Npth,
                     },
                 });
             }
@@ -114,6 +115,7 @@ pub(crate) fn append_via_mask_openings(
                 };
                 out.push(MaskOpening {
                     label: item.label.clone(),
+                    pad_name: String::new(),
                     net: item.net.clone(),
                     center: via.pos,
                     bbox: shape.bbox(),
@@ -177,7 +179,7 @@ impl MaskIndex {
             let m = &self.items[mi];
             if !same_net(&m.net)
                 && m.bbox.intersects(mq)
-                && shape_violates_mask(&m.shape, shape, m2c).is_some()
+                && m.shape.violates_clearance(shape, m2c).is_some()
             {
                 return true;
             }
@@ -194,10 +196,7 @@ pub(crate) fn collect_mask_openings(
     side: Side,
     include_graphics: bool,
 ) -> Vec<MaskOpening> {
-    let mask_name = match side {
-        Side::Top => "F.Mask",
-        Side::Bottom => "B.Mask",
-    };
+    let mask_name = side.mask_layer();
     let mut openings = collect_pad_mask_openings(board, cu_layers, pads, side);
     append_via_mask_openings(board, vias, side, &mut openings);
     if include_graphics {
@@ -214,6 +213,7 @@ pub(crate) fn collect_mask_openings(
             for sh in shapes.drain(..) {
                 openings.push(MaskOpening {
                     label: label.clone(),
+                    pad_name: String::new(),
                     net: String::new(),
                     center: sh.center(),
                     bbox: sh.bbox(),
@@ -239,23 +239,6 @@ pub(crate) fn collect_mask_openings(
         }
     }
     openings
-}
-
-pub(crate) fn shape_violates_mask(a: &ResolvedShape, b: &ResolvedShape, req: Nm) -> Option<f64> {
-    let dist = a.dist_to_shape(b);
-    if dist < req as f64 - EPS_NM {
-        return Some(dist);
-    }
-    // Polygon distance bottoms out at 0.0, so req == 0 needs an explicit area overlap check.
-    if req == 0
-        && dist <= EPS_NM
-        && let (ResolvedShape::Poly { verts: va, .. }, ResolvedShape::Poly { verts: vb, .. }) =
-            (a, b)
-        && polys_overlap_area(va, vb) > 0.0
-    {
-        return Some(0.0);
-    }
-    None
 }
 
 fn pour_violates_mask(pour: &PourItem<'_>, shape: &ResolvedShape, req: Nm) -> Option<f64> {
@@ -366,6 +349,7 @@ pub(crate) fn check_mask_to_copper(
                                 pad_idx: opi,
                                 pl_idx: opl,
                                 mask_only,
+                                ..
                             },
                             TargetKind::Pad {
                                 pad_idx: tpi,
@@ -382,7 +366,7 @@ pub(crate) fn check_mask_to_copper(
                         }
                         _ => {}
                     }
-                    if let Some(dist) = shape_violates_mask(&op.shape, target.shape, req) {
+                    if let Some(dist) = op.shape.violates_clearance(target.shape, req) {
                         let pos_nm = match target.kind {
                             TargetKind::Track { a, b } => {
                                 closest_pt_on_segment(op.center, a, b).midpoint(op.center)

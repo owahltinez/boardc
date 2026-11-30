@@ -586,6 +586,43 @@ pub fn render_kicad_pro(board: &BoardIr) -> String {
         }
         assignments.insert(net_name.clone(), json!([class_name]));
     }
+    let mut rules_obj = serde_json::Map::from_iter([
+        ("min_clearance".into(), json!(nm_to_mm(r.clearance_nm))),
+        ("min_track_width".into(), json!(nm_to_mm(r.track_width_nm))),
+        ("min_via_diameter".into(), json!(nm_to_mm(r.via_dia_nm))),
+        (
+            "min_via_annular_width".into(),
+            json!(nm_to_mm(r.min_annular_ring_nm)),
+        ),
+        (
+            "min_through_hole_diameter".into(),
+            json!(nm_to_mm(r.via_drill_nm)),
+        ),
+        (
+            "min_hole_to_hole".into(),
+            json!(nm_to_mm(r.hole_to_hole_nm)),
+        ),
+        (
+            "min_hole_clearance".into(),
+            json!(nm_to_mm(r.effective_hole_clearance_nm())),
+        ),
+        (
+            "min_copper_edge_clearance".into(),
+            json!(nm_to_mm(r.edge_clearance_nm)),
+        ),
+        (
+            "min_silk_clearance".into(),
+            json!(nm_to_mm(r.silk_clearance_nm)),
+        ),
+        ("min_connection".into(), json!(0.0)),
+        ("min_resolved_spokes".into(), json!(1)),
+    ]);
+    if let Some(v) = r.min_mask_bridge_nm {
+        rules_obj.insert("solder_mask_min_width".into(), json!(nm_to_mm(v)));
+    }
+    if let Some(v) = r.mask_to_copper_nm {
+        rules_obj.insert("solder_mask_to_copper_clearance".into(), json!(nm_to_mm(v)));
+    }
     let doc = json!({
         "meta": { "filename": format!("{}.kicad_pro", board.name), "version": 1 },
         "board": {
@@ -602,7 +639,8 @@ pub fn render_kicad_pro(board: &BoardIr) -> String {
                     "keepout": "error",
                     "rule_area": "error",
                     "shorting_items": "error",
-                    "solder_mask_bridge": if r.mask_to_copper_nm.is_some() { "error" } else { "ignore" },
+                    "silk_overlap": if r.silk_to_silk_nm.is_some() { "error" } else { "ignore" },
+                    "solder_mask_bridge": if r.mask_to_copper_nm.is_some() || r.min_mask_bridge_nm.is_some() { "error" } else { "ignore" },
                     "track_dangling": "error",
                     "track_width": "error",
                     "tracks_crossing": "error",
@@ -610,20 +648,7 @@ pub fn render_kicad_pro(board: &BoardIr) -> String {
                     "via_dangling": "error",
                     "zone_to_zone": "error"
                 },
-                "rules": {
-                    "min_clearance": nm_to_mm(r.clearance_nm),
-                    "min_track_width": nm_to_mm(r.track_width_nm),
-                    "min_via_diameter": nm_to_mm(r.via_dia_nm),
-                    "min_via_annular_width": nm_to_mm(r.min_annular_ring_nm),
-                    "min_through_hole_diameter": nm_to_mm(r.via_drill_nm),
-                    "min_hole_to_hole": nm_to_mm(r.hole_to_hole_nm),
-                    "min_hole_clearance": nm_to_mm(r.effective_hole_clearance_nm()),
-                    "min_copper_edge_clearance": nm_to_mm(r.edge_clearance_nm),
-                    "min_silk_clearance": nm_to_mm(r.silk_clearance_nm),
-                    "min_connection": 0.0,
-                    "min_resolved_spokes": 1,
-                    "solder_mask_to_copper_clearance": r.mask_to_copper_nm.map(nm_to_mm).unwrap_or(0.0)
-                }
+                "rules": serde_json::Value::Object(rules_obj)
             }
         },
         "net_settings": {

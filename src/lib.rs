@@ -10,6 +10,7 @@ mod drc_electrical;
 mod drc_impedance;
 mod drc_layout;
 mod drc_mask;
+mod drc_mask_bridge;
 mod drc_rules;
 mod drc_scene;
 mod drc_silk;

@@ -1,25 +1,46 @@
 use std::collections::BTreeMap;
 
 use crate::drc::{Severity, Violation, ViolationKind};
-use crate::drc_mask::{MaskOpening, MaskOwner, shape_violates_mask};
+use crate::drc_mask::{MaskOpening, MaskOwner};
 use crate::drc_scene::{BoardEdgeIndex, ClearanceHit, push_clearance_violation};
 use crate::fab_silk::{SilkElement, for_each_silk_element, push_graphic_mask_shapes};
-use crate::geom::{
-    EPS_NM, GridQueryScratch, SpatialGrid, closest_pt_on_segment, segment_pair_midpoint,
-};
-use crate::ir::{BoardIr, Nm, Pt, Side};
+use crate::geom::{EPS_NM, GridQueryScratch, SpatialGrid};
+use crate::ir::{BBoxNm, BoardIr, Graphic, Nm, Pt, Side};
 use crate::poly_index::{IndexedRing, indexed_shape_edge_clearance};
 use crate::shapes::ResolvedShape;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SilkOwner {
+    FootprintArt(usize),
+    FootprintText(usize, usize),
+    Pin1Dot(usize),
+    Refdes(usize),
+    BoardArt,
+    BoardText(usize),
+}
+
 struct SilkItem {
     label: String,
+    owner: SilkOwner,
+    bbox: BBoxNm,
     shapes: Vec<ResolvedShape>,
 }
 
-fn push_silk_item(items: &mut Vec<SilkItem>, label: String, shapes: Vec<ResolvedShape>) {
-    if !shapes.is_empty() {
-        items.push(SilkItem { label, shapes });
-    }
+fn push_silk_item(
+    items: &mut Vec<SilkItem>,
+    label: String,
+    owner: SilkOwner,
+    shapes: Vec<ResolvedShape>,
+) {
+    let Some(bbox) = shapes.iter().map(ResolvedShape::bbox).reduce(BBoxNm::union) else {
+        return;
+    };
+    items.push(SilkItem {
+        label,
+        owner,
+        bbox,
+        shapes,
+    });
 }
 
 fn collect_silk_items(board: &BoardIr, side: Side) -> Vec<SilkItem> {
@@ -27,14 +48,30 @@ fn collect_silk_items(board: &BoardIr, side: Side) -> Vec<SilkItem> {
     for_each_silk_element(board, side, board.fab, |elem| match elem {
         SilkElement::Graphic { pl, idx, graphic } => {
             let mut shapes = Vec::new();
-            push_graphic_mask_shapes(graphic, pl, &mut shapes);
-            let label = match pl {
-                Some(pl) => format!("{}.silk#{idx}", pl.refdes),
-                None => format!("silk#{idx}"),
+            push_graphic_mask_shapes(graphic, pl.map(|(_, p)| p), &mut shapes);
+            let is_text = matches!(graphic, Graphic::Text { .. });
+            let (label, owner) = match pl {
+                Some((pi, pl)) => (
+                    format!("{}.silk#{idx}", pl.refdes),
+                    if is_text {
+                        SilkOwner::FootprintText(pi, idx)
+                    } else {
+                        SilkOwner::FootprintArt(pi)
+                    },
+                ),
+                None => (
+                    format!("silk#{idx}"),
+                    if is_text {
+                        SilkOwner::BoardText(idx)
+                    } else {
+                        SilkOwner::BoardArt
+                    },
+                ),
             };
-            push_silk_item(&mut items, label, shapes);
+            push_silk_item(&mut items, label, owner, shapes);
         }
         SilkElement::Pin1Dot {
+            pl_idx,
             refdes,
             center,
             radius,
@@ -42,10 +79,12 @@ fn collect_silk_items(board: &BoardIr, side: Side) -> Vec<SilkItem> {
             push_silk_item(
                 &mut items,
                 format!("{refdes}.pin1_dot"),
+                SilkOwner::Pin1Dot(pl_idx),
                 vec![ResolvedShape::Circle { center, radius }],
             );
         }
         SilkElement::Refdes {
+            pl_idx,
             refdes,
             segs,
             stroke_nm,
@@ -59,7 +98,12 @@ fn collect_silk_items(board: &BoardIr, side: Side) -> Vec<SilkItem> {
                     radius: ref_r,
                 })
                 .collect();
-            push_silk_item(&mut items, format!("{refdes}.refdes"), shapes);
+            push_silk_item(
+                &mut items,
+                format!("{refdes}.refdes"),
+                SilkOwner::Refdes(pl_idx),
+                shapes,
+            );
         }
     });
     items
@@ -89,20 +133,8 @@ fn check_silk_to_mask(
                 if !op.bbox.intersects(q) {
                     continue;
                 }
-                if let Some(dist) = shape_violates_mask(sh, &op.shape, req) {
-                    let pos_nm = match (sh, &op.shape) {
-                        (
-                            ResolvedShape::Capsule { a, b, .. },
-                            ResolvedShape::Capsule { a: oa, b: ob, .. },
-                        ) => segment_pair_midpoint(*a, *b, *oa, *ob),
-                        (ResolvedShape::Capsule { a, b, .. }, _) => {
-                            closest_pt_on_segment(op.center, *a, *b).midpoint(op.center)
-                        }
-                        (_, ResolvedShape::Capsule { a: oa, b: ob, .. }) => {
-                            closest_pt_on_segment(sh.center(), *oa, *ob).midpoint(sh.center())
-                        }
-                        _ => sh.center().midpoint(op.center),
-                    };
+                if let Some(dist) = sh.violates_clearance(&op.shape, req) {
+                    let pos_nm = sh.pair_midpoint(&op.shape);
                     best_by_mask
                         .entry(op.owner)
                         .and_modify(|e| {
@@ -131,6 +163,65 @@ fn check_silk_to_mask(
                     prefix: "silk ",
                 },
             );
+        }
+    }
+}
+
+fn check_silk_overlap(
+    silk_items: &[SilkItem],
+    silk_layer: &str,
+    req: Nm,
+    out: &mut Vec<Violation>,
+) {
+    if silk_items.len() < 2 {
+        return;
+    }
+    let grid = SpatialGrid::new(silk_items.iter().map(|s| s.bbox), 2_000_000);
+    let mut scratch = GridQueryScratch::default();
+    let mut candidates = Vec::new();
+    for (i, a) in silk_items.iter().enumerate() {
+        let q = a.bbox.expand(req);
+        grid.query_with(q, &mut scratch, &mut candidates);
+        for &j in &candidates {
+            if j <= i {
+                continue;
+            }
+            let b = &silk_items[j];
+            if a.owner == b.owner || !q.intersects(b.bbox) {
+                continue;
+            }
+            let mut best: Option<(f64, Pt)> = None;
+            for sa in &a.shapes {
+                let sq = sa.bbox().expand(req);
+                if !sq.intersects(b.bbox) {
+                    continue;
+                }
+                for sb in &b.shapes {
+                    if sq.intersects(sb.bbox())
+                        && let Some(dist) = sa.violates_clearance(sb, req)
+                        && best.is_none_or(|(bd, _)| dist < bd)
+                    {
+                        best = Some((dist, sa.pair_midpoint(sb)));
+                    }
+                }
+            }
+            if let Some((dist, pos_nm)) = best {
+                push_clearance_violation(
+                    out,
+                    ClearanceHit {
+                        kind: ViolationKind::SilkOverlap,
+                        layer: silk_layer,
+                        pos_nm,
+                        dist,
+                        required_nm: req,
+                        item_a: &a.label,
+                        item_b: &b.label,
+                        net_a: "",
+                        net_b: "",
+                        prefix: "silk ",
+                    },
+                );
+            }
         }
     }
 }
@@ -188,8 +279,10 @@ pub(crate) fn check_silkscreen(
 ) {
     let mask_req = board.rules.silk_to_mask_nm.filter(|&v| v >= 0);
     let edge_req = board.rules.silk_to_edge_nm.filter(|&v| v >= 0);
+    let silk_req = board.rules.silk_to_silk_nm.filter(|&v| v >= 0);
     if (mask_req.is_none() || shared_openings.is_none())
         && (edge_req.is_none() || edge_idx.is_none())
+        && silk_req.is_none()
     {
         return;
     }
@@ -199,10 +292,7 @@ pub(crate) fn check_silkscreen(
         if silk_items.is_empty() {
             continue;
         }
-        let silk_layer = match side {
-            Side::Top => "F.SilkS",
-            Side::Bottom => "B.SilkS",
-        };
+        let silk_layer = side.silk_layer();
         if let (Some(req), Some((top, bot))) = (mask_req, shared_openings) {
             let openings = match side {
                 Side::Top => top,
@@ -212,6 +302,9 @@ pub(crate) fn check_silkscreen(
         }
         if let (Some(req), Some(e)) = (edge_req, edge_idx) {
             check_silk_to_edge(&silk_items, &e.outline, &e.cutouts, silk_layer, req, out);
+        }
+        if let Some(req) = silk_req {
+            check_silk_overlap(&silk_items, silk_layer, req, out);
         }
     }
 }

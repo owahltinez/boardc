@@ -4,12 +4,9 @@ use crate::drc_scene::{
     push_clearance_violation,
 };
 use crate::drc_voltage::{VoltageCtx, VoltageHit};
-use crate::geom::{
-    EPS_NM, GridQueryScratch, SpatialGrid, closest_pt_on_segment, segment_pair_midpoint,
-};
+use crate::geom::{EPS_NM, GridQueryScratch, SpatialGrid};
 use crate::ir::{BoardIr, Nm, PadKind, Pt, same_named_net};
 use crate::poly_index::indexed_shape_edge_clearance;
-use crate::shapes::ResolvedShape;
 
 pub(crate) fn check_drill_rules(
     board: &BoardIr,
@@ -156,10 +153,7 @@ pub(crate) fn check_drill_rules(
                 continue;
             }
             let dist = d.shape.dist_to_capsule(t.a, t.b, t.width / 2);
-            let pos_nm = match d.shape {
-                ResolvedShape::Capsule { a, b, .. } => segment_pair_midpoint(a, b, t.a, t.b),
-                _ => closest_pt_on_segment(d.pos, t.a, t.b).midpoint(d.pos),
-            };
+            let pos_nm = d.shape.pair_midpoint(&t.shape);
             if dist < req as f64 - EPS_NM {
                 push_clearance_violation(
                     &mut out,

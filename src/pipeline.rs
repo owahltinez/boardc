@@ -31,7 +31,7 @@ use crate::shapes::transform_pad_local_pt;
 use crate::svg::write_board_svgs;
 use crate::zones::{ZoneChoke, ZoneReport, fill_zones};
 
-const CACHE_SCHEMA: &str = "v17";
+const CACHE_SCHEMA: &str = "v18";
 static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Pipeline stage identifier in execution order.
@@ -673,16 +673,18 @@ pub fn compile_board(mut board: BoardIr, cfg: &BuildOptions) -> Result<BuildRepo
     let zone_report = zones_cache.report;
 
     // 6. DRC (exact continuous DRC + spatial hotspot clustering).
-    let silk_drc_active =
-        board.rules.silk_to_mask_nm.is_some() || board.rules.silk_to_edge_nm.is_some();
+    let fab_drc_active = board.rules.silk_to_mask_nm.is_some()
+        || board.rules.silk_to_edge_nm.is_some()
+        || board.rules.silk_to_silk_nm.is_some();
+    let graphics_drc_active = fab_drc_active || board.rules.min_mask_bridge_nm.is_some();
     let drc_key = content_hash_hex(&DrcKeyInput {
         schema: CACHE_SCHEMA,
         zones_key: &zones_key,
         constraints: &board.constraints,
         rules: &board.rules,
         stackup: &board.stackup,
-        fab: silk_drc_active.then_some(&board.fab),
-        graphics: silk_drc_active.then_some(board.graphics.as_slice()),
+        fab: fab_drc_active.then_some(&board.fab),
+        graphics: graphics_drc_active.then_some(board.graphics.as_slice()),
     })?;
     let drc_report = run_cached_stage(cfg, StageKind::Drc, drc_key, &mut stages, || {
         Ok(check_board_drc(&board))

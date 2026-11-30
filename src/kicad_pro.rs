@@ -11,6 +11,20 @@ fn json_mm(val: &Value, key: &str) -> Option<Nm> {
         .map(mm)
 }
 
+fn json_opt_mm_under_sev(val: &Value, key: &str, sev: Option<&str>) -> Option<Nm> {
+    if sev == Some("ignore") {
+        return None;
+    }
+    let v = val.get(key).and_then(Value::as_f64)?;
+    if v > 0.0 {
+        Some(mm(v))
+    } else if v == 0.0 && matches!(sev, Some("error" | "warning")) {
+        Some(0)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn parse_kicad_pro(
     src: &str,
     rules: &mut DesignRules,
@@ -21,12 +35,19 @@ pub(crate) fn parse_kicad_pro(
         serde_json::from_str(src).map_err(|e| format!("failed to parse .kicad_pro JSON: {e}"))?;
     let mut has_min_via_dia = false;
     let mut has_min_via_drill = false;
-    let mask_bridge_sev = root
+    let rule_sevs = root
         .get("board")
         .and_then(|b| b.get("design_settings"))
-        .and_then(|d| d.get("rule_severities"))
+        .and_then(|d| d.get("rule_severities"));
+    let mask_bridge_sev = rule_sevs
         .and_then(|s| s.get("solder_mask_bridge"))
         .and_then(Value::as_str);
+    let silk_overlap_sev = rule_sevs
+        .and_then(|s| s.get("silk_overlap"))
+        .and_then(Value::as_str);
+    if matches!(silk_overlap_sev, Some("error" | "warning")) {
+        rules.silk_to_silk_nm = Some(0);
+    }
     if let Some(r) = root
         .get("board")
         .and_then(|b| b.get("design_settings"))
@@ -55,16 +76,13 @@ pub(crate) fn parse_kicad_pro(
         if let Some(v) = json_mm(r, "min_hole_clearance") {
             rules.hole_clearance_nm = Some(v);
         }
-        if mask_bridge_sev != Some("ignore")
-            && let Some(v) = r
-                .get("solder_mask_to_copper_clearance")
-                .and_then(Value::as_f64)
+        if let Some(v) =
+            json_opt_mm_under_sev(r, "solder_mask_to_copper_clearance", mask_bridge_sev)
         {
-            if v > 0.0 {
-                rules.mask_to_copper_nm = Some(mm(v));
-            } else if v == 0.0 && matches!(mask_bridge_sev, Some("error" | "warning")) {
-                rules.mask_to_copper_nm = Some(0);
-            }
+            rules.mask_to_copper_nm = Some(v);
+        }
+        if let Some(v) = json_opt_mm_under_sev(r, "solder_mask_min_width", mask_bridge_sev) {
+            rules.min_mask_bridge_nm = Some(v);
         }
     }
     if let Some(ns) = root.get("net_settings") {

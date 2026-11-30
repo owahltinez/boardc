@@ -24,16 +24,18 @@ const MIN_FILLED_AREA_NM2: f64 = 50_000.0 * 50_000.0;
 
 pub(crate) enum SilkElement<'a> {
     Graphic {
-        pl: Option<&'a Placement>,
+        pl: Option<(usize, &'a Placement)>,
         idx: usize,
         graphic: &'a Graphic,
     },
     Pin1Dot {
+        pl_idx: usize,
         refdes: &'a str,
         center: Pt,
         radius: Nm,
     },
     Refdes {
+        pl_idx: usize,
         refdes: &'a str,
         segs: Vec<(Pt, Pt)>,
         stroke_nm: Nm,
@@ -46,7 +48,7 @@ pub(crate) fn for_each_silk_element<'a>(
     fab: FabConfig,
     mut visit: impl FnMut(SilkElement<'a>),
 ) {
-    for pl in &board.placements {
+    for (pl_idx, pl) in board.placements.iter().enumerate() {
         let Some(fp) = board.footprints.get(&pl.footprint) else {
             continue;
         };
@@ -60,7 +62,7 @@ pub(crate) fn for_each_silk_element<'a>(
                 has_silk_dot = true;
             }
             visit(SilkElement::Graphic {
-                pl: Some(pl),
+                pl: Some((pl_idx, pl)),
                 idx,
                 graphic,
             });
@@ -68,14 +70,16 @@ pub(crate) fn for_each_silk_element<'a>(
         if pl.side == side && !pl.dnp && fab.auto_refdes != AutoRefdes::Off {
             if !has_silk_dot && let Some(center) = pin1_dot_world(fp, pl) {
                 visit(SilkElement::Pin1Dot {
+                    pl_idx,
                     refdes: &pl.refdes,
                     center,
                     radius: PIN1_DOT_RADIUS_NM,
                 });
             }
-            let segs = refdes_world_segments(fp, pl, fab.auto_refdes);
+            let segs = refdes_world_segments(fp, pl, fab.auto_refdes, fab.refdes_stroke_nm);
             if !segs.is_empty() {
                 visit(SilkElement::Refdes {
+                    pl_idx,
                     refdes: &pl.refdes,
                     segs,
                     stroke_nm: fab.refdes_stroke_nm,
@@ -252,12 +256,23 @@ pub(crate) fn refdes_world_segments(
     fp: &FootprintDef,
     pl: &Placement,
     mode: AutoRefdes,
+    stroke_nm: Nm,
 ) -> Vec<(Pt, Pt)> {
     if mode == AutoRefdes::Off || pl.refdes.is_empty() {
         return Vec::new();
     }
     let b = placement_local_bbox(fp);
-    let local_center = Pt::new((b.min_x + b.max_x) / 2, b.max_y + 450_000);
+    let mut silk_shapes = Vec::new();
+    for g in &fp.graphics {
+        if is_silk_layer(g.layer(), Side::Top) {
+            push_graphic_mask_shapes(g, None, &mut silk_shapes);
+        }
+    }
+    let own_silk_max_y = silk_shapes.iter().map(|s| s.bbox().max_y).max();
+    let center_y = (b.max_y + 450_000).max(own_silk_max_y.map_or(i64::MIN, |sy| {
+        sy + 200_000 + 350_000 + stroke_nm.max(10_000) / 2
+    }));
+    let local_center = Pt::new((b.min_x + b.max_x) / 2, center_y);
     let world_center = local_to_board(local_center, pl.pos.x, pl.pos.y, pl.rot_deg, pl.side);
     let eff_rot = if mode == AutoRefdes::Upright && needs_upright_flip(pl.rot_deg, pl.side) {
         pl.rot_deg + 180.0
@@ -457,6 +472,7 @@ pub(crate) fn emit_silk_layer(
 
     for_each_silk_element(board, side, fab, |elem| match elem {
         SilkElement::Graphic { pl, graphic, .. } => {
+            let pl = pl.map(|(_, p)| p);
             if let Some(sh) = graphic_world_geom(graphic, pl, &mut raw_segs) {
                 filled_graphics.push((graphic, pl, sh));
             }

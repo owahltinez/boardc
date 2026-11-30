@@ -404,8 +404,10 @@ pub(crate) fn backfill_net_names(nets: &mut BTreeMap<String, NetDef>) {
 pub(crate) fn validate_optional_rule_clearances(rules: &DesignRules) -> Result<(), String> {
     for (name, val) in [
         ("mask_to_copper_nm", rules.mask_to_copper_nm),
+        ("min_mask_bridge_nm", rules.min_mask_bridge_nm),
         ("silk_to_mask_nm", rules.silk_to_mask_nm),
         ("silk_to_edge_nm", rules.silk_to_edge_nm),
+        ("silk_to_silk_nm", rules.silk_to_silk_nm),
     ] {
         if val.is_some_and(|v| v < 0) {
             return Err(format!("design rules {name} must be >= 0"));

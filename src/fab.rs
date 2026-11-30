@@ -200,9 +200,10 @@ fn emit_mask_layer(
     out_path: &Path,
     collect_openings: bool,
 ) -> Result<Vec<ResolvedShape>, String> {
-    let (mask_name, pos) = match side {
-        Side::Top => ("F.Mask", Position::Top),
-        Side::Bottom => ("B.Mask", Position::Bottom),
+    let mask_name = side.mask_layer();
+    let pos = match side {
+        Side::Top => Position::Top,
+        Side::Bottom => Position::Bottom,
     };
     let mut b = GerberBuilder::new(FileFunction::SolderMask { pos, index: None });
     let mut openings = Vec::new();

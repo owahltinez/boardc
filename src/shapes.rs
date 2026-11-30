@@ -3,9 +3,10 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use clipper2_rust::{Path64, Paths64, Point64};
 
 use crate::geom::{
-    ensure_ccw, local_to_board, pad_query_bbox, point_in_polygon, point_to_polygon_dist,
-    point_to_polygon_edge_dist, point_to_segment_dist, point_to_segment_dist_sq,
-    polygon_to_polygon_dist, rotate_pt, segment_to_polygon_dist, segment_to_polygon_edge_dist,
+    EPS_NM, closest_pt_on_segment, ensure_ccw, local_to_board, pad_query_bbox, point_in_polygon,
+    point_to_polygon_dist, point_to_polygon_edge_dist, point_to_segment_dist,
+    point_to_segment_dist_sq, polygon_to_polygon_dist, polys_overlap_area, rotate_pt,
+    segment_pair_midpoint, segment_to_polygon_dist, segment_to_polygon_edge_dist,
     segment_to_segment_dist,
 };
 use crate::ir::{BBoxNm, FootprintDef, Graphic, Nm, PadDef, PadShape, Placement, Pt};
@@ -183,6 +184,35 @@ impl ResolvedShape {
             (Self::Poly { verts: av, .. }, Self::Poly { verts: bv, .. }) => {
                 polygon_to_polygon_dist(av, bv)
             }
+        }
+    }
+
+    pub(crate) fn violates_clearance(&self, other: &Self, req: Nm) -> Option<f64> {
+        let dist = self.dist_to_shape(other);
+        if dist < req as f64 - EPS_NM {
+            return Some(dist);
+        }
+        // Polygon distance bottoms out at 0.0, so req == 0 needs an explicit area overlap check.
+        if req == 0
+            && dist <= EPS_NM
+            && let (Self::Poly { verts: va, .. }, Self::Poly { verts: vb, .. }) = (self, other)
+            && polys_overlap_area(va, vb) > 0.0
+        {
+            return Some(0.0);
+        }
+        None
+    }
+
+    pub(crate) fn pair_midpoint(&self, other: &Self) -> Pt {
+        match (self, other) {
+            (Self::Capsule { a: aa, b: ab, .. }, Self::Capsule { a: ba, b: bb, .. }) => {
+                segment_pair_midpoint(*aa, *ab, *ba, *bb)
+            }
+            (Self::Capsule { a: aa, b: ab, .. }, o) | (o, Self::Capsule { a: aa, b: ab, .. }) => {
+                let oc = o.center();
+                closest_pt_on_segment(oc, *aa, *ab).midpoint(oc)
+            }
+            _ => self.center().midpoint(other.center()),
         }
     }
 

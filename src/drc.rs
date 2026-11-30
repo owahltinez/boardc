@@ -17,6 +17,7 @@ use crate::drc_mask::{
     MaskOpening, MaskOpeningSides, append_via_mask_openings, check_mask_to_copper,
     collect_mask_openings, collect_pad_mask_openings,
 };
+use crate::drc_mask_bridge::check_mask_bridge;
 use crate::drc_rules::{check_drill_rules, check_edge_clearances};
 use crate::drc_scene::{
     BoardEdgeIndex, DrcInputs, KeepoutItem, PadItem, collect_drc_grids, collect_drills,
@@ -35,6 +36,7 @@ pub const DEFAULT_CLUSTER_RADIUS_NM: Nm = 2_000_000;
 pub enum ViolationKind {
     Clearance,
     SolderMaskToCopper,
+    SolderMaskBridge,
     HoleToHole,
     DrillToCopper,
     MinAnnularRing,
@@ -42,6 +44,7 @@ pub enum ViolationKind {
     EdgeClearance,
     SilkOverCopper,
     SilkEdgeClearance,
+    SilkOverlap,
     Keepout,
     HeightClearance,
     ViaAtSmd,
@@ -218,12 +221,14 @@ fn run_drc(board: &BoardIr, static_ctx: Option<&RepairDrcStatic>, full: bool) ->
 
     let mask_needs_openings = board.rules.mask_to_copper_nm.is_some_and(|v| v >= 0);
     let silk_needs_openings = full && board.rules.silk_to_mask_nm.is_some_and(|v| v >= 0);
+    let bridge_needs_openings = full && board.rules.min_mask_bridge_nm.is_some_and(|v| v >= 0);
+    let shared_needs_openings = silk_needs_openings || bridge_needs_openings;
     let mut full_openings: Option<(Vec<MaskOpening>, Vec<MaskOpening>)> = None;
     let mut via_openings: Option<(Vec<MaskOpening>, Vec<MaskOpening>)> = None;
     let top_slices: [&[MaskOpening]; 2];
     let bot_slices: [&[MaskOpening]; 2];
-    let (mask_openings_ref, silk_openings_ref) = if let Some(ctx) = static_ctx
-        && !silk_needs_openings
+    let (mask_openings_ref, shared_openings_ref) = if let Some(ctx) = static_ctx
+        && !shared_needs_openings
     {
         if mask_needs_openings && let Some((top_s, bot_s)) = ctx.mask_openings.as_ref() {
             let mut vt = Vec::new();
@@ -247,32 +252,16 @@ fn run_drc(board: &BoardIr, static_ctx: Option<&RepairDrcStatic>, full: bool) ->
         } else {
             (None, None)
         }
-    } else if mask_needs_openings || silk_needs_openings {
-        let top = if cu_layers.iter().any(|l| l == "F.Cu") || silk_needs_openings {
-            collect_mask_openings(
-                board,
-                cu_layers,
-                pads,
-                &vias,
-                Side::Top,
-                silk_needs_openings,
-            )
-        } else {
-            Vec::new()
+    } else if mask_needs_openings || shared_needs_openings {
+        let collect_side = |side: Side| {
+            if cu_layers.iter().any(|l| l == side.cu_layer()) || shared_needs_openings {
+                collect_mask_openings(board, cu_layers, pads, &vias, side, shared_needs_openings)
+            } else {
+                Vec::new()
+            }
         };
-        let bot = if cu_layers.iter().any(|l| l == "B.Cu") || silk_needs_openings {
-            collect_mask_openings(
-                board,
-                cu_layers,
-                pads,
-                &vias,
-                Side::Bottom,
-                silk_needs_openings,
-            )
-        } else {
-            Vec::new()
-        };
-        let (t_ref, b_ref) = full_openings.insert((top, bot));
+        let (t_ref, b_ref) =
+            full_openings.insert((collect_side(Side::Top), collect_side(Side::Bottom)));
         top_slices = [t_ref.as_slice(), &[]];
         bot_slices = [b_ref.as_slice(), &[]];
         (
@@ -280,7 +269,7 @@ fn run_drc(board: &BoardIr, static_ctx: Option<&RepairDrcStatic>, full: bool) ->
                 top: &top_slices[..1],
                 bot: &bot_slices[..1],
             }),
-            silk_needs_openings.then_some((t_ref.as_slice(), b_ref.as_slice())),
+            shared_needs_openings.then_some((t_ref.as_slice(), b_ref.as_slice())),
         )
     } else {
         (None, None)
@@ -308,6 +297,14 @@ fn run_drc(board: &BoardIr, static_ctx: Option<&RepairDrcStatic>, full: bool) ->
             }
             check_via_to_via_and_pad(board, &inputs, voltage, &mut v);
             check_mask_to_copper(board, &inputs, mask_openings_ref, &mut v);
+            if full
+                && let (Some(req), Some((top, bot))) = (
+                    board.rules.min_mask_bridge_nm.filter(|&v| v >= 0),
+                    shared_openings_ref,
+                )
+            {
+                check_mask_bridge(req, top, bot, &mut v);
+            }
             v
         });
         let h_pours = s.spawn(|| {
@@ -326,7 +323,7 @@ fn run_drc(board: &BoardIr, static_ctx: Option<&RepairDrcStatic>, full: bool) ->
                 check_constraints(board, pads, &mut v);
                 check_impedance_and_ref_planes(board, &inputs, &mut v);
                 check_electrical_rules(board, &inputs, &mut v);
-                check_silkscreen(board, edge_idx, silk_openings_ref, &mut v);
+                check_silkscreen(board, edge_idx, shared_openings_ref, &mut v);
             } else {
                 check_repair_constraints(board, pads, &mut v);
             }

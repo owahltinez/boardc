@@ -82,6 +82,18 @@ fn build_action_hint(
                 )
             }
         }
+        ViolationKind::SolderMaskBridge => {
+            if others.is_empty() {
+                format!(
+                    "Shrink mask expansion or increase pad spacing around {root_item}{net_suffix} to maintain solder mask bridge"
+                )
+            } else {
+                format!(
+                    "Shrink mask expansion or increase pad spacing between {root_item}{net_suffix} and {} to maintain solder mask bridge",
+                    others.join(", ")
+                )
+            }
+        }
         ViolationKind::HoleToHole | ViolationKind::MinAnnularRing => {
             format!("Adjust drill size or move {root_item}{net_suffix} to satisfy drill rules")
         }
@@ -95,6 +107,9 @@ fn build_action_hint(
             format!(
                 "Adjust silkscreen around {root_item}{net_suffix} to clear exposed mask openings"
             )
+        }
+        ViolationKind::SilkOverlap => {
+            format!("Move or resize silkscreen around {root_item} to resolve overlap")
         }
         ViolationKind::SilkEdgeClearance => {
             format!("Move silkscreen {root_item} inward from board/cutout edge")
