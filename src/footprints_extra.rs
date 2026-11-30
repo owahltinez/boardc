@@ -247,6 +247,7 @@ pub fn soic(
         keepouts: Vec::new(),
         models: Vec::new(),
         pin_types: BTreeMap::new(),
+        pin_labels: Default::default(),
     })
 }
 
@@ -319,6 +320,7 @@ pub fn lqfp(
         keepouts: Vec::new(),
         models: Vec::new(),
         pin_types: BTreeMap::new(),
+        pin_labels: Default::default(),
     })
 }
 
@@ -399,6 +401,7 @@ pub fn mounting_hole(
         keepouts,
         models: Vec::new(),
         pin_types: BTreeMap::new(),
+        pin_labels: Default::default(),
     })
 }
 
@@ -439,5 +442,6 @@ pub fn fiducial(pad_dia_nm: Nm, mask_dia_nm: Nm) -> Result<FootprintDef, String>
         keepouts: vec![keepout_circle(ko_kind, "F.Cu", mask_dia_nm)],
         models: Vec::new(),
         pin_types: BTreeMap::new(),
+        pin_labels: Default::default(),
     })
 }

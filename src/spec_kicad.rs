@@ -265,6 +265,23 @@ pub(crate) fn apply_netlist_pin_types(
     }
 }
 
+pub(crate) fn apply_netlist_pin_labels(
+    placement: &mut Placement,
+    fp: &FootprintDef,
+    netlist_pin_labels: &BTreeMap<String, String>,
+) {
+    for pad in &fp.pads {
+        if pad.kind != PadKind::Npth
+            && !pad.name.is_empty()
+            && !fp.pin_labels.contains_key(&pad.name)
+            && !placement.pin_labels.contains_key(&pad.name)
+            && let Some(lbl) = netlist_pin_labels.get(&pad.name)
+        {
+            placement.pin_labels.insert(pad.name.clone(), lbl.clone());
+        }
+    }
+}
+
 pub(crate) fn sync_spec_and_netlist_nets(
     placements: &mut [Placement],
     nets: &mut BTreeMap<String, NetDef>,

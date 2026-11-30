@@ -140,6 +140,7 @@ pub(crate) fn parse_footprint_node(
             keepouts,
             models,
             pin_types: BTreeMap::new(),
+            pin_labels: Default::default(),
         },
         pad_nets,
     ))

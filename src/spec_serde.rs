@@ -48,6 +48,10 @@ struct SpecNetDef {
     pins: Vec<(String, String)>,
     ignore_route: bool,
     power_driven: bool,
+    max_current_ma: Option<f64>,
+    max_temp_rise_c: Option<f64>,
+    voltage_v: Option<f64>,
+    min_voltage_v: Option<f64>,
 }
 
 impl Default for SpecNetDef {
@@ -58,6 +62,10 @@ impl Default for SpecNetDef {
             pins: Vec::new(),
             ignore_route: false,
             power_driven: false,
+            max_current_ma: None,
+            max_temp_rise_c: None,
+            voltage_v: None,
+            min_voltage_v: None,
         }
     }
 }
@@ -70,6 +78,10 @@ impl From<SpecNetDef> for NetDef {
             pins: s.pins,
             ignore_route: s.ignore_route,
             power_driven: s.power_driven,
+            max_current_ma: s.max_current_ma,
+            max_temp_rise_c: s.max_temp_rise_c,
+            voltage_v: s.voltage_v,
+            min_voltage_v: s.min_voltage_v,
         }
     }
 }

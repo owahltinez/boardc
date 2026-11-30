@@ -719,6 +719,8 @@ fn parse_placed_footprint(
         allow_edge_overhang: false,
         pin_nets,
         pin_types: BTreeMap::new(),
+        pin_labels: BTreeMap::new(),
+        subcircuit: None,
         mpn,
         lcsc,
         dnp,

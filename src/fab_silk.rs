@@ -656,6 +656,7 @@ mod tests {
             keepouts: Vec::new(),
             models: Vec::new(),
             pin_types: BTreeMap::new(),
+            pin_labels: Default::default(),
         };
         let mut footprints = BTreeMap::new();
         footprints.insert("FID".into(), fiducial(mm(1.0), mm(2.0)).unwrap());

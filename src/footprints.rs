@@ -138,6 +138,7 @@ pub fn chip_2pin(package: &str) -> Result<FootprintDef, String> {
         keepouts: Vec::new(),
         models: Vec::new(),
         pin_types: BTreeMap::new(),
+        pin_labels: Default::default(),
     })
 }
 
@@ -199,6 +200,7 @@ pub fn bga(
         keepouts: Vec::new(),
         models: Vec::new(),
         pin_types: BTreeMap::new(),
+        pin_labels: Default::default(),
     })
 }
 
@@ -274,6 +276,7 @@ pub fn qfn(
         keepouts: Vec::new(),
         models: Vec::new(),
         pin_types: BTreeMap::new(),
+        pin_labels: Default::default(),
     })
 }
 
@@ -337,6 +340,7 @@ pub fn sot23(pin_count: usize) -> Result<FootprintDef, String> {
         keepouts: Vec::new(),
         models: Vec::new(),
         pin_types: BTreeMap::new(),
+        pin_labels: Default::default(),
     })
 }
 
@@ -467,5 +471,6 @@ pub fn pin_header_grid(
         keepouts: Vec::new(),
         models: Vec::new(),
         pin_types: BTreeMap::new(),
+        pin_labels: Default::default(),
     })
 }

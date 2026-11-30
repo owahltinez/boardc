@@ -218,6 +218,10 @@ fn json_and_toml_spec_roundtrip_and_board_ir_io() {
             via_drill_nm: mm(0.3),
             diff_pair_width_nm: None,
             diff_pair_gap_nm: None,
+            max_current_ma: None,
+            max_temp_rise_c: None,
+            voltage_v: None,
+            min_voltage_v: None,
         },
     );
     let mut nets = BTreeMap::new();
@@ -637,6 +641,7 @@ pos = { x = 10_000_000, y = 12_000_000 }
                 keepouts: Vec::new(),
                 models: Vec::new(),
                 pin_types: BTreeMap::new(),
+                pin_labels: Default::default(),
             },
         );
         assert!(boardc::spec::validate_board_ir_pins(&bad_fp_ir, &ir_path).is_err());

@@ -67,6 +67,8 @@ pub const INNER_COPPER_THICKNESS_NM: Nm = 17_500;
 pub const DEFAULT_DIELECTRIC_ER: f64 = 4.5;
 pub const DEFAULT_DIELECTRIC_LOSS_TANGENT: f64 = 0.02;
 pub const DEFAULT_IMPEDANCE_TOLERANCE_PCT: f64 = 10.0;
+pub const DEFAULT_TEMP_RISE_C: f64 = 10.0;
+pub const DEFAULT_VIA_PLATING_NM: Nm = 25_000;
 
 pub fn mm(v: f64) -> Nm {
     (v * MM as f64).round() as Nm
@@ -148,10 +150,10 @@ impl BBoxNm {
 
     pub fn expand(self, margin: Nm) -> Self {
         Self::new(
-            self.min_x - margin,
-            self.min_y - margin,
-            self.max_x + margin,
-            self.max_y + margin,
+            self.min_x.saturating_sub(margin),
+            self.min_y.saturating_sub(margin),
+            self.max_x.saturating_add(margin),
+            self.max_y.saturating_add(margin),
         )
     }
 
@@ -551,6 +553,8 @@ pub struct FootprintDef {
     pub models: Vec<Model3d>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pin_types: BTreeMap<String, PinType>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pin_labels: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -573,6 +577,10 @@ pub struct Placement {
     pub pin_nets: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pin_types: BTreeMap<String, PinType>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pin_labels: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subcircuit: Option<String>,
     #[serde(default)]
     pub mpn: Option<String>,
     #[serde(default)]
@@ -822,7 +830,7 @@ impl Via {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NetClass {
     pub name: String,
     pub track_width_nm: Nm,
@@ -833,13 +841,21 @@ pub struct NetClass {
     pub diff_pair_width_nm: Option<Nm>,
     #[serde(default)]
     pub diff_pair_gap_nm: Option<Nm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_current_ma: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_temp_rise_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voltage_v: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_voltage_v: Option<f64>,
 }
 
 pub(crate) fn default_net_class() -> String {
     "Default".into()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NetDef {
     pub name: String,
@@ -848,6 +864,14 @@ pub struct NetDef {
     pub ignore_route: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub power_driven: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_current_ma: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_temp_rise_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voltage_v: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_voltage_v: Option<f64>,
 }
 
 impl Default for NetDef {
@@ -858,6 +882,10 @@ impl Default for NetDef {
             pins: Vec::new(),
             ignore_route: false,
             power_driven: false,
+            max_current_ma: None,
+            max_temp_rise_c: None,
+            voltage_v: None,
+            min_voltage_v: None,
         }
     }
 }
@@ -1206,10 +1234,68 @@ impl BoardIr {
         }
     }
 
+    fn effective_net_class(&self, net: &str) -> Option<&NetClass> {
+        if net.is_empty() {
+            return None;
+        }
+        let cls = self
+            .nets
+            .get(net)
+            .filter(|nd| !nd.class.is_empty())
+            .map_or("Default", |nd| nd.class.as_str());
+        self.net_classes.get(cls)
+    }
+
     pub fn net_class(&self, net: &str) -> Option<&NetClass> {
         self.nets
             .get(net)
             .and_then(|nd| self.net_classes.get(&nd.class))
+    }
+
+    pub fn net_max_current_ma(&self, net: &str) -> Option<f64> {
+        self.nets
+            .get(net)
+            .and_then(|nd| nd.max_current_ma)
+            .or_else(|| {
+                self.effective_net_class(net)
+                    .and_then(|nc| nc.max_current_ma)
+            })
+    }
+
+    pub fn net_max_temp_rise_c(&self, net: &str) -> f64 {
+        self.nets
+            .get(net)
+            .and_then(|nd| nd.max_temp_rise_c)
+            .or_else(|| {
+                self.effective_net_class(net)
+                    .and_then(|nc| nc.max_temp_rise_c)
+            })
+            .unwrap_or(DEFAULT_TEMP_RISE_C)
+    }
+
+    pub fn net_voltage_range_v(&self, net: &str) -> Option<(f64, f64)> {
+        if let Some(nd) = self.nets.get(net)
+            && let Some(hi) = nd.voltage_v
+        {
+            return Some((nd.min_voltage_v.unwrap_or(hi), hi));
+        }
+        if let Some(nc) = self.effective_net_class(net)
+            && let Some(hi) = nc.voltage_v
+        {
+            return Some((nc.min_voltage_v.unwrap_or(hi), hi));
+        }
+        None
+    }
+
+    pub fn pair_voltage_diff_v(&self, net_a: &str, net_b: &str) -> Option<f64> {
+        let ra = self.net_voltage_range_v(net_a);
+        let rb = self.net_voltage_range_v(net_b);
+        if ra.is_none() && rb.is_none() {
+            return None;
+        }
+        let (a_lo, a_hi) = ra.unwrap_or((0.0, 0.0));
+        let (b_lo, b_hi) = rb.unwrap_or((0.0, 0.0));
+        Some((a_hi - b_lo).abs().max((b_hi - a_lo).abs()))
     }
 
     pub fn explicit_net_class_clearance(&self, net: &str) -> Option<Nm> {

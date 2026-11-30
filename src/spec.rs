@@ -14,8 +14,8 @@ use crate::kicad_io::load_kicad_net;
 use crate::spec_expand::expand_subcircuits;
 pub use crate::spec_expand::{SubcircuitInstance, SubcircuitSpec};
 use crate::spec_kicad::{
-    apply_netlist_components, apply_netlist_pin_types, bare_footprint_name,
-    resolve_footprint_from_libs, resolve_footprint_libs, resolve_spec_path,
+    apply_netlist_components, apply_netlist_pin_labels, apply_netlist_pin_types,
+    bare_footprint_name, resolve_footprint_from_libs, resolve_footprint_libs, resolve_spec_path,
     sync_spec_and_netlist_nets,
 };
 use crate::spec_serde::{deserialize_footprints, deserialize_nets, deserialize_pin_names};
@@ -24,7 +24,7 @@ use crate::spec_validate::{
     backfill_net_names, check_subcircuit_pin_net_conflicts, finalize_footprint_pins,
     lower_nets_pin_aliases, lower_pin_types, lower_placement_pin_nets, validate_courtyard,
     validate_diff_pairs, validate_graphics, validate_impedance_board_refs,
-    validate_impedance_rules, validate_models, validate_net_classes,
+    validate_impedance_rules, validate_models, validate_net_classes, validate_nets,
     validate_optional_rule_clearances, validate_pads, validate_pin_types_for_footprint,
     validate_stackup,
 };
@@ -339,6 +339,7 @@ impl FootprintSpec {
                         keepouts: keepouts.clone(),
                         models: models.clone(),
                         pin_types: BTreeMap::new(),
+                        pin_labels: BTreeMap::new(),
                     },
                     pin_types,
                 )
@@ -435,6 +436,7 @@ impl BoardIr {
 
         let expanded = expand_subcircuits(spec)?;
         validate_net_classes(&spec.net_classes)?;
+        validate_nets(&spec.nets)?;
         validate_diff_pairs(&expanded.constraints.diff_pairs)?;
         validate_impedance_rules(&expanded.constraints.impedance)?;
         let copper_layers: Vec<String> = layers.iter().map(|l| l.name.clone()).collect();
@@ -533,10 +535,13 @@ impl BoardIr {
             if !p.pin_types.is_empty() {
                 validate_pin_types_for_footprint("placement", &p.refdes, fp, &p.pin_types)?;
             }
-            if let Some(comp) = nl_comp
-                && !comp.pin_types.is_empty()
-            {
-                apply_netlist_pin_types(p, fp, &comp.pin_types);
+            if let Some(comp) = nl_comp {
+                if !comp.pin_types.is_empty() {
+                    apply_netlist_pin_types(p, fp, &comp.pin_types);
+                }
+                if !comp.pin_labels.is_empty() {
+                    apply_netlist_pin_labels(p, fp, &comp.pin_labels);
+                }
             }
         }
         for (name, fp_spec) in &spec.footprints {

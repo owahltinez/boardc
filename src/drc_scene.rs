@@ -89,6 +89,7 @@ pub(crate) struct PadItem {
     pub bbox: BBoxNm,
     pub layers: Vec<String>,
     pub layer_mask: u64,
+    pub drill_size_nm: Option<[Nm; 2]>,
     pub drill_shape: Option<ResolvedShape>,
     pub annular_ring_nm: Option<Nm>,
     pub min_dim_nm: Nm,
@@ -121,6 +122,7 @@ pub(crate) struct ViaItem {
     pub bbox: BBoxNm,
     pub layers: (String, String),
     pub layer_mask: u64,
+    pub tented: bool,
     pub clr: NetClearance,
 }
 
@@ -336,6 +338,7 @@ pub(crate) fn collect_pads(board: &BoardIr, cu_layers: &[String]) -> Vec<PadItem
                 bbox,
                 layers,
                 layer_mask,
+                drill_size_nm,
                 drill_shape,
                 annular_ring_nm,
                 min_dim_nm,
@@ -399,6 +402,7 @@ pub(crate) fn collect_vias(board: &BoardIr, cu_layers: &[String]) -> Vec<ViaItem
                 shape,
                 layers: v.layers.clone(),
                 layer_mask,
+                tented: v.tented,
                 clr: NetClearance::of(board, &v.net),
             }
         })

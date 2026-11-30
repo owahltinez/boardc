@@ -1015,6 +1015,10 @@ fn net_class_filters_and_ignore_route_respected() {
                 via_drill_nm: mm(0.2),
                 diff_pair_width_nm: None,
                 diff_pair_gap_nm: None,
+                max_current_ma: None,
+                max_temp_rise_c: None,
+                voltage_v: None,
+                min_voltage_v: None,
             },
         )]),
         nets: BTreeMap::from([
@@ -1026,6 +1030,7 @@ fn net_class_filters_and_ignore_route_respected() {
                     pins: Vec::new(),
                     ignore_route: false,
                     power_driven: false,
+                    ..Default::default()
                 },
             ),
             (
@@ -1036,6 +1041,7 @@ fn net_class_filters_and_ignore_route_respected() {
                     pins: Vec::new(),
                     ignore_route: false,
                     power_driven: false,
+                    ..Default::default()
                 },
             ),
             (
@@ -1046,6 +1052,7 @@ fn net_class_filters_and_ignore_route_respected() {
                     pins: Vec::new(),
                     ignore_route: true,
                     power_driven: false,
+                    ..Default::default()
                 },
             ),
         ]),

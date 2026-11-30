@@ -1736,6 +1736,7 @@ via_drill_nm = 200000
                 keepouts: Vec::new(),
                 models: Vec::new(),
                 pin_types: Default::default(),
+                pin_labels: Default::default(),
             },
         );
         for &(rd, x_mm, y_mm, net) in pads {
@@ -1834,6 +1835,7 @@ via_drill_nm = 200000
                 keepouts: Vec::new(),
                 models: Vec::new(),
                 pin_types: Default::default(),
+                pin_labels: Default::default(),
             },
         );
         board.placements.push(Placement {

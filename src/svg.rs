@@ -11,6 +11,7 @@ use crate::ir::{
     BBoxNm, BoardIr, DEFAULT_REFDES_STROKE_NM, Graphic, MIN_REFDES_STROKE_NM, PadKind, Pt, Side,
     mm, nm_to_mm, safe_slug,
 };
+use crate::schematic::render_schematic_svg;
 use crate::shapes::{ResolvedShape, capsule_poly, pad_drill_world_shape, pad_to_world_shape};
 use crate::stroke_text::text_graphic_segments;
 
@@ -24,6 +25,7 @@ pub enum SvgView {
     AssemblyTop,
     AssemblyBottom,
     DrillMap,
+    Schematic,
 }
 
 #[derive(Debug, Clone)]
@@ -456,7 +458,9 @@ fn render_board_svg_with_pads(
                 draw_order.push((Some(i), n.as_str(), 0.92));
             }
         }
-        SvgView::AssemblyTop | SvgView::AssemblyBottom | SvgView::DrillMap => unreachable!(),
+        SvgView::AssemblyTop | SvgView::AssemblyBottom | SvgView::DrillMap | SvgView::Schematic => {
+            unreachable!()
+        }
     }
     for (layer_idx, layer, opacity) in draw_order {
         draw_copper_layer(&mut out, board, pads, layer_idx, layer, opacity, mirror_x);
@@ -566,12 +570,13 @@ fn render_board_svg_with_pads(
     out
 }
 
-/// Renders a composite Top/Bottom, single-layer, assembly, or drill-map 2D SVG.
+/// Renders a composite Top/Bottom, single-layer, assembly, drill-map, or schematic 2D SVG.
 pub fn render_board_svg(board: &BoardIr, drc: Option<&DrcReport>, cfg: &SvgOptions) -> String {
     match cfg.view {
         SvgView::AssemblyTop => return render_assembly_svg(board, Side::Top, cfg.margin_mm),
         SvgView::AssemblyBottom => return render_assembly_svg(board, Side::Bottom, cfg.margin_mm),
         SvgView::DrillMap => return render_drill_map_svg(board, cfg.margin_mm),
+        SvgView::Schematic => return render_schematic_svg(board),
         _ => {}
     }
     let cu_layers = board.copper_layer_names();

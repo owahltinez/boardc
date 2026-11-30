@@ -154,6 +154,22 @@ pub(crate) fn finalize_footprint_pins(
     pin_names: &BTreeMap<String, Vec<String>>,
 ) -> Result<(), String> {
     validate_pin_names(alias_owner, fp, pin_names)?;
+    for (alias, targets) in pin_names {
+        for pad in targets {
+            if alias == pad {
+                continue;
+            }
+            fp.pin_labels
+                .entry(pad.clone())
+                .and_modify(|cur| {
+                    if !cur.split('/').any(|part| part == alias) {
+                        cur.push('/');
+                        cur.push_str(alias);
+                    }
+                })
+                .or_insert_with(|| alias.clone());
+        }
+    }
     lower_pin_types(
         "footprint",
         &fp.name,
@@ -368,6 +384,58 @@ pub(crate) fn validate_optional_rule_clearances(rules: &DesignRules) -> Result<(
     Ok(())
 }
 
+const MAX_CURRENT_MA: f64 = 1e6;
+const MAX_TEMP_RISE_C: f64 = 500.0;
+const MAX_VOLTAGE_V: f64 = 100_000.0;
+
+fn validate_electrical_fields(
+    owner: &str,
+    max_current_ma: Option<f64>,
+    max_temp_rise_c: Option<f64>,
+    voltage_v: Option<f64>,
+    min_voltage_v: Option<f64>,
+) -> Result<(), String> {
+    if let Some(v) = max_current_ma
+        && (!v.is_finite() || v <= 0.0 || v > MAX_CURRENT_MA)
+    {
+        return Err(format!(
+            "{owner} max_current_ma must be finite and in (0, {MAX_CURRENT_MA}]"
+        ));
+    }
+    if let Some(v) = max_temp_rise_c
+        && (!v.is_finite() || v <= 0.0 || v > MAX_TEMP_RISE_C)
+    {
+        return Err(format!(
+            "{owner} max_temp_rise_c must be finite and in (0, {MAX_TEMP_RISE_C}]"
+        ));
+    }
+    if let Some(v) = voltage_v
+        && (!v.is_finite() || v.abs() > MAX_VOLTAGE_V)
+    {
+        return Err(format!(
+            "{owner} voltage_v must be finite and within +/-{MAX_VOLTAGE_V}"
+        ));
+    }
+    if let Some(lo) = min_voltage_v {
+        if !lo.is_finite() || lo.abs() > MAX_VOLTAGE_V {
+            return Err(format!(
+                "{owner} min_voltage_v must be finite and within +/-{MAX_VOLTAGE_V}"
+            ));
+        }
+        let Some(hi) = voltage_v else {
+            return Err(format!(
+                "{owner} min_voltage_v requires voltage_v to be set"
+            ));
+        };
+        if lo > hi {
+            return Err(format!(
+                "{owner} min_voltage_v ({lo}) must be <= voltage_v ({hi})"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_net_classes(net_classes: &BTreeMap<String, NetClass>) -> Result<(), String> {
     for (name, nc) in net_classes {
         if nc.diff_pair_width_nm.is_some_and(|v| v <= 0) {
@@ -376,6 +444,26 @@ pub(crate) fn validate_net_classes(net_classes: &BTreeMap<String, NetClass>) -> 
         if nc.diff_pair_gap_nm.is_some_and(|v| v <= 0) {
             return Err(format!("net_class '{name}' diff_pair_gap_nm must be > 0"));
         }
+        validate_electrical_fields(
+            &format!("net_class '{name}'"),
+            nc.max_current_ma,
+            nc.max_temp_rise_c,
+            nc.voltage_v,
+            nc.min_voltage_v,
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_nets(nets: &BTreeMap<String, NetDef>) -> Result<(), String> {
+    for (name, nd) in nets {
+        validate_electrical_fields(
+            &format!("net '{name}'"),
+            nd.max_current_ma,
+            nd.max_temp_rise_c,
+            nd.voltage_v,
+            nd.min_voltage_v,
+        )?;
     }
     Ok(())
 }
@@ -623,6 +711,7 @@ pub fn validate_board_ir_pins(ir: &BoardIr, path: &Path) -> Result<(), String> {
     validate_stackup(&ir.stackup, ir.layers.len())
         .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
     validate_net_names(&ir.nets).map_err(|e| format!("board IR '{}': {e}", path.display()))?;
+    validate_nets(&ir.nets).map_err(|e| format!("board IR '{}': {e}", path.display()))?;
     ir.fab
         .validate()
         .map_err(|e| format!("board IR '{}': {e}", path.display()))?;

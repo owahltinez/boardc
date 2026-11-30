@@ -706,6 +706,7 @@ mod tests {
                 keepouts: Vec::new(),
                 models: Vec::new(),
                 pin_types: Default::default(),
+                pin_labels: Default::default(),
             },
         );
         board.placements.push(Placement {
@@ -791,6 +792,7 @@ mod tests {
                 keepouts: Vec::new(),
                 models: Vec::new(),
                 pin_types: Default::default(),
+                pin_labels: Default::default(),
             },
         );
         board.placements.push(Placement {

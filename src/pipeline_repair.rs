@@ -1988,6 +1988,7 @@ mask_to_copper_nm = 200000
                 keepouts: Vec::new(),
                 models: Vec::new(),
                 pin_types: Default::default(),
+                pin_labels: Default::default(),
             },
         );
         board.placements.push(Placement {

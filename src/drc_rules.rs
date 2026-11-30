@@ -3,6 +3,7 @@ use crate::drc_scene::{
     BoardEdgeIndex, ClearanceHit, DrcInputs, DrillItem, PadItem, PourItem, TrackItem, ViaItem,
     push_clearance_violation,
 };
+use crate::drc_voltage::{VoltageCtx, VoltageHit};
 use crate::geom::{
     EPS_NM, GridQueryScratch, SpatialGrid, closest_pt_on_segment, segment_pair_midpoint,
 };
@@ -14,6 +15,7 @@ pub(crate) fn check_drill_rules(
     board: &BoardIr,
     inputs: &DrcInputs<'_>,
     drills: &[DrillItem],
+    voltage: Option<&VoltageCtx<'_>>,
 ) -> Vec<Violation> {
     let (cu_layers, tracks, pads, vias, pours, grids, max_clr) = (
         inputs.cu_layers,
@@ -24,6 +26,7 @@ pub(crate) fn check_drill_rules(
         inputs.grids,
         inputs.max_clr,
     );
+    let query_clr = voltage.map_or(max_clr, |v| max_clr.max(v.max_v_clr_nm));
     let mut out = Vec::new();
     let base_clr = board.rules.clearance_nm;
     let use_mask = cu_layers.len() <= 64;
@@ -115,7 +118,11 @@ pub(crate) fn check_drill_rules(
 
     let hole_clr = board.rules.effective_hole_clearance_nm();
     for d in drills {
-        let d_exp = d.bbox.expand(max_clr);
+        let d_exp = d.bbox.expand(query_clr);
+        let tht_pad = (!d.is_npth)
+            .then_some(d.pad_idx)
+            .flatten()
+            .map(|pi| &pads[pi]);
 
         grids
             .track_grid
@@ -130,12 +137,30 @@ pub(crate) fn check_drill_rules(
                 continue;
             }
             let req = d.clr.pair(t.clr, base_clr, None).max(hole_clr);
+            let pad_covers = tht_pad.is_some_and(|p| {
+                if use_mask {
+                    (p.layer_mask & t.layer_mask) != 0
+                } else {
+                    p.layers.iter().any(|l| l == t.layer)
+                }
+            });
+            let v_info = if let (Some(v), Some(_)) = (voltage, tht_pad.filter(|_| !pad_covers)) {
+                let (surf, code) = v.surface(t.layer, true, false);
+                v.pair_req(board, &d.net, t.net, surf, req)
+                    .map(|(vr, dv)| (vr, dv, code))
+            } else {
+                None
+            };
+            let eff_req = v_info.map_or(req, |(vr, _, _)| vr);
+            if !t.bbox.intersects(d.bbox.expand(eff_req)) {
+                continue;
+            }
             let dist = d.shape.dist_to_capsule(t.a, t.b, t.width / 2);
+            let pos_nm = match d.shape {
+                ResolvedShape::Capsule { a, b, .. } => segment_pair_midpoint(a, b, t.a, t.b),
+                _ => closest_pt_on_segment(d.pos, t.a, t.b).midpoint(d.pos),
+            };
             if dist < req as f64 - EPS_NM {
-                let pos_nm = match d.shape {
-                    ResolvedShape::Capsule { a, b, .. } => segment_pair_midpoint(a, b, t.a, t.b),
-                    _ => closest_pt_on_segment(d.pos, t.a, t.b).midpoint(d.pos),
-                };
                 push_clearance_violation(
                     &mut out,
                     ClearanceHit {
@@ -149,6 +174,23 @@ pub(crate) fn check_drill_rules(
                         net_a: &d.net,
                         net_b: t.net,
                         prefix: "drill ",
+                    },
+                );
+            }
+            if let (Some(v), Some((v_req, dv, code))) = (voltage, v_info) {
+                v.maybe_push(
+                    &mut out,
+                    VoltageHit {
+                        layer: t.layer,
+                        pos_nm,
+                        dist,
+                        v_req,
+                        dv,
+                        code,
+                        item_a: &d.label,
+                        item_b: &t.label,
+                        net_a: &d.net,
+                        net_b: t.net,
                     },
                 );
             }
@@ -177,14 +219,31 @@ pub(crate) fn check_drill_rules(
                 l
             };
             let req = d.clr.pair(pad.clr, base_clr, None).max(hole_clr);
+            let v_info = voltage.zip(tht_pad).and_then(|(v, tp)| {
+                let (vl, surf, code) = v.worst_shared_surface_and_layer(
+                    pad.layers
+                        .iter()
+                        .filter(|l| !tp.layers.contains(l))
+                        .map(String::as_str),
+                    |_| true,
+                    |l| v.pad_exposed(pad, l),
+                )?;
+                v.pair_req(board, &d.net, &pad.net, surf, req)
+                    .map(|(vr, dv)| (vl, vr, dv, code))
+            });
+            let eff_req = v_info.map_or(req, |(_, vr, _, _)| vr);
+            if !pad.bbox.intersects(d.bbox.expand(eff_req)) {
+                continue;
+            }
             let dist = pad.shape.dist_to_shape(&d.shape);
+            let pos_nm = d.pos.midpoint(pad.center);
             if dist < req as f64 - EPS_NM {
                 push_clearance_violation(
                     &mut out,
                     ClearanceHit {
                         kind: ViolationKind::DrillToCopper,
                         layer,
-                        pos_nm: d.pos.midpoint(pad.center),
+                        pos_nm,
                         dist,
                         required_nm: req,
                         item_a: &d.label,
@@ -192,6 +251,23 @@ pub(crate) fn check_drill_rules(
                         net_a: &d.net,
                         net_b: &pad.net,
                         prefix: "drill ",
+                    },
+                );
+            }
+            if let (Some(v), Some((vl, v_req, dv, code))) = (voltage, v_info) {
+                v.maybe_push(
+                    &mut out,
+                    VoltageHit {
+                        layer: vl,
+                        pos_nm,
+                        dist,
+                        v_req,
+                        dv,
+                        code,
+                        item_a: &d.label,
+                        item_b: &pad.label,
+                        net_a: &d.net,
+                        net_b: &pad.net,
                     },
                 );
             }
@@ -223,14 +299,45 @@ pub(crate) fn check_drill_rules(
                 l
             };
             let req = d.clr.pair(via.clr, base_clr, None).max(hole_clr);
+            let v_info = voltage.zip(tht_pad).and_then(|(v, tp)| {
+                let (vl, surf, code) = if use_mask {
+                    let uncov = via.layer_mask & !tp.layer_mask;
+                    v.worst_shared_surface_and_layer(
+                        (0..cu_layers.len())
+                            .filter(|&li| (uncov & (1u64 << li)) != 0)
+                            .map(|li| cu_layers[li].as_str()),
+                        |_| true,
+                        |l| v.via_exposed(via, l),
+                    )?
+                } else {
+                    v.worst_shared_surface_and_layer(
+                        cu_layers
+                            .iter()
+                            .filter(|l| {
+                                !tp.layers.contains(l)
+                                    && board.vias[vi].touches_layer(l, &board.layers)
+                            })
+                            .map(String::as_str),
+                        |_| true,
+                        |l| v.via_exposed(via, l),
+                    )?
+                };
+                v.pair_req(board, &d.net, &via.net, surf, req)
+                    .map(|(vr, dv)| (vl, vr, dv, code))
+            });
+            let eff_req = v_info.map_or(req, |(_, vr, _, _)| vr);
+            if !via.bbox.intersects(d.bbox.expand(eff_req)) {
+                continue;
+            }
             let dist = d.shape.dist_to_circle(via.pos, via.dia / 2);
+            let pos_nm = d.pos.midpoint(via.pos);
             if dist < req as f64 - EPS_NM {
                 push_clearance_violation(
                     &mut out,
                     ClearanceHit {
                         kind: ViolationKind::DrillToCopper,
                         layer,
-                        pos_nm: d.pos.midpoint(via.pos),
+                        pos_nm,
                         dist,
                         required_nm: req,
                         item_a: &d.label,
@@ -238,6 +345,23 @@ pub(crate) fn check_drill_rules(
                         net_a: &d.net,
                         net_b: &via.net,
                         prefix: "drill ",
+                    },
+                );
+            }
+            if let (Some(v), Some((vl, v_req, dv, code))) = (voltage, v_info) {
+                v.maybe_push(
+                    &mut out,
+                    VoltageHit {
+                        layer: vl,
+                        pos_nm,
+                        dist,
+                        v_req,
+                        dv,
+                        code,
+                        item_a: &d.label,
+                        item_b: &via.label,
+                        net_a: &d.net,
+                        net_b: &via.net,
                     },
                 );
             }
@@ -255,7 +379,25 @@ pub(crate) fn check_drill_rules(
                 .clr
                 .pour_pair(pour.clearance_override, d.clr, base_clr)
                 .max(hole_clr);
-            let dist = pour.indexed.dist_to_shape_bounded(&d.shape, req);
+            let pad_covers = tht_pad.is_some_and(|p| {
+                if use_mask {
+                    (p.layer_mask & pour.layer_mask) != 0
+                } else {
+                    p.layers.iter().any(|l| l == pour.layer)
+                }
+            });
+            let v_info = if let (Some(v), Some(_)) = (voltage, tht_pad.filter(|_| !pad_covers)) {
+                let (surf, code) = v.surface(pour.layer, true, false);
+                v.pair_req(board, &d.net, pour.net, surf, req)
+                    .map(|(vr, dv)| (vr, dv, code))
+            } else {
+                None
+            };
+            let eff_req = v_info.map_or(req, |(vr, _, _)| vr);
+            if !pour.bbox.intersects(d.bbox.expand(eff_req)) {
+                continue;
+            }
+            let dist = pour.indexed.dist_to_shape_bounded(&d.shape, eff_req);
             if dist < req as f64 - EPS_NM {
                 push_clearance_violation(
                     &mut out,
@@ -270,6 +412,23 @@ pub(crate) fn check_drill_rules(
                         net_a: &d.net,
                         net_b: pour.net,
                         prefix: "drill ",
+                    },
+                );
+            }
+            if let (Some(v), Some((v_req, dv, code))) = (voltage, v_info) {
+                v.maybe_push(
+                    &mut out,
+                    VoltageHit {
+                        layer: pour.layer,
+                        pos_nm: d.pos,
+                        dist,
+                        v_req,
+                        dv,
+                        code,
+                        item_a: &d.label,
+                        item_b: &pour.label,
+                        net_a: &d.net,
+                        net_b: pour.net,
                     },
                 );
             }

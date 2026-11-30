@@ -319,6 +319,10 @@ fn cli_impedance_subcommand_json_and_errors() {
             via_drill_nm: um(200.0),
             diff_pair_width_nm: None,
             diff_pair_gap_nm: None,
+            max_current_ma: None,
+            max_temp_rise_c: None,
+            voltage_v: None,
+            min_voltage_v: None,
         },
     );
     spec.nets.insert(
@@ -430,6 +434,10 @@ fn drc_impedance_mismatch_single_ended_and_diff_pair() {
             via_drill_nm: um(200.0),
             diff_pair_width_nm: None,
             diff_pair_gap_nm: None,
+            max_current_ma: None,
+            max_temp_rise_c: None,
+            voltage_v: None,
+            min_voltage_v: None,
         },
     );
     spec.nets.insert(
@@ -1297,6 +1305,10 @@ fn roast_cli_impedance_ref_layer_exclusion_and_net_diff() {
             via_drill_nm: um(200.0),
             diff_pair_width_nm: Some(um(220.0)),
             diff_pair_gap_nm: Some(um(160.0)),
+            max_current_ma: None,
+            max_temp_rise_c: None,
+            voltage_v: None,
+            min_voltage_v: None,
         },
     );
     four.nets.insert(

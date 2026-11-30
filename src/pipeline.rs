@@ -31,7 +31,7 @@ use crate::shapes::transform_pad_local_pt;
 use crate::svg::write_board_svgs;
 use crate::zones::{ZoneChoke, ZoneReport, fill_zones};
 
-const CACHE_SCHEMA: &str = "v15";
+const CACHE_SCHEMA: &str = "v16";
 static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Pipeline stage identifier in execution order.
@@ -782,6 +782,10 @@ mod tests {
                 via_drill_nm: 200_000,
                 diff_pair_width_nm: None,
                 diff_pair_gap_nm: None,
+                max_current_ma: None,
+                max_temp_rise_c: None,
+                voltage_v: None,
+                min_voltage_v: None,
             },
         );
         spec.nets.insert(

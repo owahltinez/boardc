@@ -19,6 +19,7 @@ pub struct NetlistComponent {
     pub exclude_from_bom: bool,
     pub exclude_from_board: bool,
     pub pin_types: BTreeMap<String, PinType>,
+    pub pin_labels: BTreeMap<String, String>,
 }
 
 /// Parsed net entry from a KiCad S-expression netlist.
@@ -134,8 +135,20 @@ fn lib_part_key(node: &SExp) -> Option<LibPartKey<'_>> {
     Some((lib, part))
 }
 
-fn parse_libparts<'a>(root: &'a SExp) -> HashMap<LibPartKey<'a>, BTreeMap<String, PinType>> {
-    let mut out: HashMap<LibPartKey<'a>, BTreeMap<String, PinType>> = HashMap::new();
+#[derive(Clone, Default)]
+struct LibPartPins {
+    pin_types: BTreeMap<String, PinType>,
+    pin_labels: BTreeMap<String, String>,
+}
+
+fn clean_pin_label(raw: Option<&str>, pin_num: &str) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "~" && *s != pin_num)
+        .map(str::to_string)
+}
+
+fn parse_libparts<'a>(root: &'a SExp) -> HashMap<LibPartKey<'a>, LibPartPins> {
+    let mut out: HashMap<LibPartKey<'a>, LibPartPins> = HashMap::new();
     let Some(libparts_node) = root.find_child("libparts") else {
         return out;
     };
@@ -147,7 +160,7 @@ fn parse_libparts<'a>(root: &'a SExp) -> HashMap<LibPartKey<'a>, BTreeMap<String
         let Some(pins_node) = libpart.find_child("pins") else {
             continue;
         };
-        let mut pins: BTreeMap<String, PinType> = BTreeMap::new();
+        let mut entry = LibPartPins::default();
         for pin in pins_node.children_with_tag("pin") {
             let Some(num) = child_atom(pin, "num")
                 .map(str::trim)
@@ -156,7 +169,9 @@ fn parse_libparts<'a>(root: &'a SExp) -> HashMap<LibPartKey<'a>, BTreeMap<String
                 continue;
             };
             if let Some(pt) = child_atom(pin, "type").and_then(parse_kicad_pin_type) {
-                pins.entry(num.to_string())
+                entry
+                    .pin_types
+                    .entry(num.to_string())
                     .and_modify(|cur| {
                         if pin_type_rank(pt) > pin_type_rank(*cur) {
                             *cur = pt;
@@ -164,11 +179,14 @@ fn parse_libparts<'a>(root: &'a SExp) -> HashMap<LibPartKey<'a>, BTreeMap<String
                     })
                     .or_insert(pt);
             }
+            if let Some(lbl) = clean_pin_label(child_atom(pin, "name"), num) {
+                entry.pin_labels.entry(num.to_string()).or_insert(lbl);
+            }
         }
-        if pins.is_empty() {
+        if entry.pin_types.is_empty() && entry.pin_labels.is_empty() {
             continue;
         }
-        out.insert((lib, part), pins);
+        out.insert((lib, part), entry);
         if let Some(aliases_node) = libpart.find_child("aliases") {
             for alias_node in aliases_node.children_with_tag("alias") {
                 if let Some(alias) = atom_at(alias_node, 1)
@@ -192,7 +210,7 @@ fn parse_libparts<'a>(root: &'a SExp) -> HashMap<LibPartKey<'a>, BTreeMap<String
 
 fn parse_comp(
     node: &SExp,
-    libparts: &HashMap<(&str, &str), BTreeMap<String, PinType>>,
+    libparts: &HashMap<(&str, &str), LibPartPins>,
 ) -> Result<NetlistComponent, String> {
     let refdes = child_atom(node, "ref")
         .map(str::trim)
@@ -244,7 +262,7 @@ fn parse_comp(
         }
     }
 
-    let pin_types = node
+    let lib_pins = node
         .find_child("libsource")
         .and_then(lib_part_key)
         .and_then(|key| libparts.get(&key).cloned())
@@ -259,7 +277,8 @@ fn parse_comp(
         dnp,
         exclude_from_bom,
         exclude_from_board,
-        pin_types,
+        pin_types: lib_pins.pin_types,
+        pin_labels: lib_pins.pin_labels,
     })
 }
 
@@ -311,6 +330,11 @@ fn parse_net(
             } else if is_unspecified_kicad_pin_type(raw_pt) {
                 comp.pin_types.remove(pin);
             }
+        }
+        if let Some(lbl) = clean_pin_label(child_atom(n, "pinfunction"), pin)
+            && let Some(comp) = components.get_mut(refdes)
+        {
+            comp.pin_labels.insert(pin.to_string(), lbl);
         }
         if seen.insert((refdes, pin)) {
             nodes.push((refdes.to_string(), pin.to_string()));

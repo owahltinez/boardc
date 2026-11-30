@@ -1551,6 +1551,10 @@ fn validation_rejects_nonpositive_netclass_diff_params_and_untrimmed_rule_string
             via_drill_nm: um(200.0),
             diff_pair_width_nm: Some(0),
             diff_pair_gap_nm: Some(um(150.0)),
+            max_current_ma: None,
+            max_temp_rise_c: None,
+            voltage_v: None,
+            min_voltage_v: None,
         },
     );
     spec.nets.insert(

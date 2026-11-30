@@ -1,5 +1,6 @@
 use crate::drc::{Severity, Violation, ViolationKind};
 use crate::drc_scene::{ClearanceHit, DrcInputs, TrackItem, push_clearance_violation};
+use crate::drc_voltage::{VoltageCtx, VoltageHit};
 use crate::geom::{EPS_NM, GridQueryScratch, closest_pt_on_segment, segment_pair_midpoint};
 use crate::ir::{BoardIr, PadKind, same_named_net};
 
@@ -21,6 +22,7 @@ fn masks_share_layer(
 pub(crate) fn check_track_rules_and_clearances(
     board: &BoardIr,
     inputs: &DrcInputs<'_>,
+    voltage: Option<&VoltageCtx<'_>>,
     out: &mut Vec<Violation>,
 ) {
     let (cu_layers, tracks, pads, vias, grids, max_clr) = (
@@ -31,6 +33,7 @@ pub(crate) fn check_track_rules_and_clearances(
         inputs.grids,
         inputs.max_clr,
     );
+    let query_clr = voltage.map_or(max_clr, |v| max_clr.max(v.max_v_clr_nm));
     let base_clr = board.rules.clearance_nm;
     let use_mask = cu_layers.len() <= 64;
     for tr in tracks {
@@ -59,7 +62,7 @@ pub(crate) fn check_track_rules_and_clearances(
     for (layer_idxs, layer_grid) in &grids.tracks_by_layer {
         for (pos_i, &i) in layer_idxs.iter().enumerate() {
             let ti = &tracks[i];
-            let ti_exp = ti.bbox.expand(max_clr);
+            let ti_exp = ti.bbox.expand(query_clr);
             layer_grid.query_with(ti_exp, &mut scratch, &mut candidates);
             for &loc_j in &candidates {
                 if loc_j <= pos_i {
@@ -75,6 +78,16 @@ pub(crate) fn check_track_rules_and_clearances(
                 } else {
                     ti.clr.pair(tj.clr, base_clr, None)
                 };
+                let v_info = voltage.and_then(|v| {
+                    let (surf, code) = v.surface(ti.layer, false, false);
+                    v.pair_req(board, ti.net, tj.net, surf, req)
+                        .map(|(vr, dv)| (vr, dv, code))
+                });
+                let eff_req = v_info.map_or(req, |(vr, _, _)| vr);
+                if !tj.bbox.intersects(ti.bbox.expand(eff_req)) {
+                    continue;
+                }
+                let pos_nm = segment_pair_midpoint(ti.a, ti.b, tj.a, tj.b);
                 let dist = ti.shape.dist_to_shape(&tj.shape);
                 if dist < req as f64 - EPS_NM {
                     push_clearance_violation(
@@ -82,7 +95,7 @@ pub(crate) fn check_track_rules_and_clearances(
                         ClearanceHit {
                             kind: ViolationKind::Clearance,
                             layer: ti.layer,
-                            pos_nm: segment_pair_midpoint(ti.a, ti.b, tj.a, tj.b),
+                            pos_nm,
                             dist,
                             required_nm: req,
                             item_a: &ti.label,
@@ -90,6 +103,23 @@ pub(crate) fn check_track_rules_and_clearances(
                             net_a: ti.net,
                             net_b: tj.net,
                             prefix: "",
+                        },
+                    );
+                }
+                if let (Some(v), Some((v_req, dv, code))) = (voltage, v_info) {
+                    v.maybe_push(
+                        out,
+                        VoltageHit {
+                            layer: ti.layer,
+                            pos_nm,
+                            dist,
+                            v_req,
+                            dv,
+                            code,
+                            item_a: &ti.label,
+                            item_b: &tj.label,
+                            net_a: ti.net,
+                            net_b: tj.net,
                         },
                     );
                 }
@@ -101,12 +131,21 @@ pub(crate) fn check_track_rules_and_clearances(
         if pad.kind == PadKind::Npth || pad.layers.is_empty() {
             continue;
         }
-        let pad_exp = pad.bbox.expand(max_clr);
+        let pad_exp = pad.bbox.expand(query_clr);
         let mut check = |t: &TrackItem<'_>| {
             if same_named_net(t.net, &pad.net) || !t.bbox.intersects(pad_exp) {
                 return;
             }
             let req = t.clr.pair(pad.clr, base_clr, None);
+            let v_info = voltage.and_then(|v| {
+                let (surf, code) = v.surface(t.layer, false, v.pad_exposed(pad, t.layer));
+                v.pair_req(board, t.net, &pad.net, surf, req)
+                    .map(|(vr, dv)| (vr, dv, code))
+            });
+            let eff_req = v_info.map_or(req, |(vr, _, _)| vr);
+            if !t.bbox.intersects(pad.bbox.expand(eff_req)) {
+                return;
+            }
             let dist = pad.shape.dist_to_capsule(t.a, t.b, t.width / 2);
             if dist < req as f64 - EPS_NM {
                 let cp = closest_pt_on_segment(pad.center, t.a, t.b);
@@ -123,6 +162,24 @@ pub(crate) fn check_track_rules_and_clearances(
                         net_a: t.net,
                         net_b: &pad.net,
                         prefix: "",
+                    },
+                );
+            }
+            if let (Some(v), Some((v_req, dv, code))) = (voltage, v_info) {
+                let cp = closest_pt_on_segment(pad.center, t.a, t.b);
+                v.maybe_push(
+                    out,
+                    VoltageHit {
+                        layer: t.layer,
+                        pos_nm: cp.midpoint(pad.center),
+                        dist,
+                        v_req,
+                        dv,
+                        code,
+                        item_a: &t.label,
+                        item_b: &pad.label,
+                        net_a: t.net,
+                        net_b: &pad.net,
                     },
                 );
             }
@@ -152,12 +209,21 @@ pub(crate) fn check_track_rules_and_clearances(
     }
 
     for (vi, via) in vias.iter().enumerate() {
-        let via_exp = via.bbox.expand(max_clr);
+        let via_exp = via.bbox.expand(query_clr);
         let mut check = |t: &TrackItem<'_>| {
             if same_named_net(t.net, &via.net) || !t.bbox.intersects(via_exp) {
                 return;
             }
             let req = t.clr.pair(via.clr, base_clr, board.rules.via_to_track_nm);
+            let v_info = voltage.and_then(|v| {
+                let (surf, code) = v.surface(t.layer, false, v.via_exposed(via, t.layer));
+                v.pair_req(board, t.net, &via.net, surf, req)
+                    .map(|(vr, dv)| (vr, dv, code))
+            });
+            let eff_req = v_info.map_or(req, |(vr, _, _)| vr);
+            if !t.bbox.intersects(via.bbox.expand(eff_req)) {
+                return;
+            }
             let dist = t.shape.dist_to_circle(via.pos, via.dia / 2);
             if dist < req as f64 - EPS_NM {
                 let cp = closest_pt_on_segment(via.pos, t.a, t.b);
@@ -174,6 +240,24 @@ pub(crate) fn check_track_rules_and_clearances(
                         net_a: t.net,
                         net_b: &via.net,
                         prefix: "",
+                    },
+                );
+            }
+            if let (Some(v), Some((v_req, dv, code))) = (voltage, v_info) {
+                let cp = closest_pt_on_segment(via.pos, t.a, t.b);
+                v.maybe_push(
+                    out,
+                    VoltageHit {
+                        layer: t.layer,
+                        pos_nm: cp.midpoint(via.pos),
+                        dist,
+                        v_req,
+                        dv,
+                        code,
+                        item_a: &t.label,
+                        item_b: &via.label,
+                        net_a: t.net,
+                        net_b: &via.net,
                     },
                 );
             }
@@ -207,10 +291,12 @@ pub(crate) fn check_track_rules_and_clearances(
 pub(crate) fn check_pad_to_pad_clearances(
     board: &BoardIr,
     inputs: &DrcInputs<'_>,
+    voltage: Option<&VoltageCtx<'_>>,
     out: &mut Vec<Violation>,
 ) {
     let (cu_layers, pads, grids, max_clr) =
         (inputs.cu_layers, inputs.pads, inputs.grids, inputs.max_clr);
+    let query_clr = voltage.map_or(max_clr, |v| max_clr.max(v.max_v_clr_nm));
     let base_clr = board.rules.clearance_nm;
     let use_mask = cu_layers.len() <= 64;
     let mut scratch = GridQueryScratch::default();
@@ -220,7 +306,7 @@ pub(crate) fn check_pad_to_pad_clearances(
         if pa.kind == PadKind::Npth || pa.layers.is_empty() {
             continue;
         }
-        let pa_exp = pa.bbox.expand(max_clr);
+        let pa_exp = pa.bbox.expand(query_clr);
         grids
             .pad_grid
             .query_with(pa_exp, &mut scratch, &mut candidates);
@@ -248,7 +334,24 @@ pub(crate) fn check_pad_to_pad_clearances(
                 .then_some(board.rules.smd_to_smd_nm)
                 .flatten();
             let req = pa.clr.pair(pb.clr, base_clr, rule_ov);
+            let v_info = voltage.and_then(|v| {
+                let (vl, surf, code) = v.worst_shared_surface_and_layer(
+                    pa.layers
+                        .iter()
+                        .filter(|l| pb.layers.contains(l))
+                        .map(String::as_str),
+                    |l| v.pad_exposed(pa, l),
+                    |l| v.pad_exposed(pb, l),
+                )?;
+                v.pair_req(board, &pa.net, &pb.net, surf, req)
+                    .map(|(vr, dv)| (vl, vr, dv, code))
+            });
+            let eff_req = v_info.map_or(req, |(_, vr, _, _)| vr);
+            if !pb.bbox.intersects(pa.bbox.expand(eff_req)) {
+                continue;
+            }
             let dist = pa.shape.dist_to_shape(&pb.shape);
+            let pos_nm = pa.center.midpoint(pb.center);
             if dist < req as f64 - EPS_NM {
                 let shared_layer = pa
                     .layers
@@ -261,7 +364,7 @@ pub(crate) fn check_pad_to_pad_clearances(
                     ClearanceHit {
                         kind: ViolationKind::Clearance,
                         layer: shared_layer,
-                        pos_nm: pa.center.midpoint(pb.center),
+                        pos_nm,
                         dist,
                         required_nm: req,
                         item_a: &pa.label,
@@ -272,6 +375,23 @@ pub(crate) fn check_pad_to_pad_clearances(
                     },
                 );
             }
+            if let (Some(v), Some((vl, v_req, dv, code))) = (voltage, v_info) {
+                v.maybe_push(
+                    out,
+                    VoltageHit {
+                        layer: vl,
+                        pos_nm,
+                        dist,
+                        v_req,
+                        dv,
+                        code,
+                        item_a: &pa.label,
+                        item_b: &pb.label,
+                        net_a: &pa.net,
+                        net_b: &pb.net,
+                    },
+                );
+            }
         }
     }
 }
@@ -279,6 +399,7 @@ pub(crate) fn check_pad_to_pad_clearances(
 pub(crate) fn check_via_to_via_and_pad(
     board: &BoardIr,
     inputs: &DrcInputs<'_>,
+    voltage: Option<&VoltageCtx<'_>>,
     out: &mut Vec<Violation>,
 ) {
     let (cu_layers, pads, vias, grids, max_clr) = (
@@ -288,6 +409,7 @@ pub(crate) fn check_via_to_via_and_pad(
         inputs.grids,
         inputs.max_clr,
     );
+    let query_clr = voltage.map_or(max_clr, |v| max_clr.max(v.max_v_clr_nm));
     let base_clr = board.rules.clearance_nm;
     let use_mask = cu_layers.len() <= 64;
     let mut scratch = GridQueryScratch::default();
@@ -295,7 +417,7 @@ pub(crate) fn check_via_to_via_and_pad(
 
     for i in 0..vias.len() {
         let va = &vias[i];
-        let va_exp = va.bbox.expand(max_clr);
+        let va_exp = va.bbox.expand(query_clr);
         grids
             .via_grid
             .query_with(va_exp, &mut scratch, &mut candidates);
@@ -307,12 +429,12 @@ pub(crate) fn check_via_to_via_and_pad(
             if same_named_net(&va.net, &vb.net) || !vb.bbox.intersects(va_exp) {
                 continue;
             }
+            let shared_mask = va.layer_mask & vb.layer_mask;
             let layer: &str = if use_mask {
-                let shared = va.layer_mask & vb.layer_mask;
-                if shared == 0 {
+                if shared_mask == 0 {
                     continue;
                 }
-                &cu_layers[shared.trailing_zeros() as usize]
+                &cu_layers[shared_mask.trailing_zeros() as usize]
             } else {
                 let Some(l) = cu_layers.iter().find(|l| {
                     board.vias[i].touches_layer(l, &board.layers)
@@ -323,14 +445,44 @@ pub(crate) fn check_via_to_via_and_pad(
                 l
             };
             let req = va.clr.pair(vb.clr, base_clr, board.rules.via_to_via_nm);
+            let v_info = voltage.and_then(|v| {
+                let (vl, surf, code) = if use_mask {
+                    v.worst_shared_surface_and_layer(
+                        (0..cu_layers.len())
+                            .filter(|&li| (shared_mask & (1u64 << li)) != 0)
+                            .map(|li| cu_layers[li].as_str()),
+                        |l| v.via_exposed(va, l),
+                        |l| v.via_exposed(vb, l),
+                    )?
+                } else {
+                    v.worst_shared_surface_and_layer(
+                        cu_layers
+                            .iter()
+                            .filter(|l| {
+                                board.vias[i].touches_layer(l, &board.layers)
+                                    && board.vias[j].touches_layer(l, &board.layers)
+                            })
+                            .map(String::as_str),
+                        |l| v.via_exposed(va, l),
+                        |l| v.via_exposed(vb, l),
+                    )?
+                };
+                v.pair_req(board, &va.net, &vb.net, surf, req)
+                    .map(|(vr, dv)| (vl, vr, dv, code))
+            });
+            let eff_req = v_info.map_or(req, |(_, vr, _, _)| vr);
+            if !vb.bbox.intersects(va.bbox.expand(eff_req)) {
+                continue;
+            }
             let dist = va.pos.dist(vb.pos) - (va.dia + vb.dia) as f64 / 2.0;
+            let pos_nm = va.pos.midpoint(vb.pos);
             if dist < req as f64 - EPS_NM {
                 push_clearance_violation(
                     out,
                     ClearanceHit {
                         kind: ViolationKind::Clearance,
                         layer,
-                        pos_nm: va.pos.midpoint(vb.pos),
+                        pos_nm,
                         dist,
                         required_nm: req,
                         item_a: &va.label,
@@ -341,6 +493,23 @@ pub(crate) fn check_via_to_via_and_pad(
                     },
                 );
             }
+            if let (Some(v), Some((vl, v_req, dv, code))) = (voltage, v_info) {
+                v.maybe_push(
+                    out,
+                    VoltageHit {
+                        layer: vl,
+                        pos_nm,
+                        dist,
+                        v_req,
+                        dv,
+                        code,
+                        item_a: &va.label,
+                        item_b: &vb.label,
+                        net_a: &va.net,
+                        net_b: &vb.net,
+                    },
+                );
+            }
         }
     }
 
@@ -348,7 +517,7 @@ pub(crate) fn check_via_to_via_and_pad(
         if pad.kind == PadKind::Npth || pad.layers.is_empty() {
             continue;
         }
-        let pad_exp = pad.bbox.expand(max_clr);
+        let pad_exp = pad.bbox.expand(query_clr);
         grids
             .via_grid
             .query_with(pad_exp, &mut scratch, &mut candidates);
@@ -401,14 +570,31 @@ pub(crate) fn check_via_to_via_and_pad(
                 .then_some(board.rules.via_to_smd_nm)
                 .flatten();
             let req = pad.clr.pair(via.clr, base_clr, rule_ov);
+            let v_info = voltage.and_then(|v| {
+                let (vl, surf, code) = v.worst_shared_surface_and_layer(
+                    pad.layers
+                        .iter()
+                        .filter(|l| board.vias[vi].touches_layer(l, &board.layers))
+                        .map(String::as_str),
+                    |l| v.pad_exposed(pad, l),
+                    |l| v.via_exposed(via, l),
+                )?;
+                v.pair_req(board, &pad.net, &via.net, surf, req)
+                    .map(|(vr, dv)| (vl, vr, dv, code))
+            });
+            let eff_req = v_info.map_or(req, |(_, vr, _, _)| vr);
+            if !via.bbox.intersects(pad.bbox.expand(eff_req)) {
+                continue;
+            }
             let dist = pad.shape.dist_to_circle(via.pos, via.dia / 2);
+            let pos_nm = pad.center.midpoint(via.pos);
             if dist < req as f64 - EPS_NM {
                 push_clearance_violation(
                     out,
                     ClearanceHit {
                         kind: ViolationKind::Clearance,
                         layer,
-                        pos_nm: pad.center.midpoint(via.pos),
+                        pos_nm,
                         dist,
                         required_nm: req,
                         item_a: &via.label,
@@ -419,6 +605,23 @@ pub(crate) fn check_via_to_via_and_pad(
                     },
                 );
             }
+            if let (Some(v), Some((vl, v_req, dv, code))) = (voltage, v_info) {
+                v.maybe_push(
+                    out,
+                    VoltageHit {
+                        layer: vl,
+                        pos_nm,
+                        dist,
+                        v_req,
+                        dv,
+                        code,
+                        item_a: &via.label,
+                        item_b: &pad.label,
+                        net_a: &via.net,
+                        net_b: &pad.net,
+                    },
+                );
+            }
         }
     }
 }
@@ -426,6 +629,7 @@ pub(crate) fn check_via_to_via_and_pad(
 fn check_single_pour_clearances(
     board: &BoardIr,
     inputs: &DrcInputs<'_>,
+    voltage: Option<&VoltageCtx<'_>>,
     pi: usize,
 ) -> Vec<Violation> {
     let (cu_layers, tracks, pads, vias, pours, grids, max_clr) = (
@@ -437,9 +641,10 @@ fn check_single_pour_clearances(
         inputs.grids,
         inputs.max_clr,
     );
+    let query_clr = voltage.map_or(max_clr, |v| max_clr.max(v.max_v_clr_nm));
     let mut out = Vec::new();
     let pour = &pours[pi];
-    let p_exp = pour.bbox.expand(max_clr);
+    let p_exp = pour.bbox.expand(query_clr);
     let base_clr = board.rules.clearance_nm;
     let use_mask = cu_layers.len() <= 64;
     let mut scratch = GridQueryScratch::default();
@@ -453,14 +658,24 @@ fn check_single_pour_clearances(
             let req = pour
                 .clr
                 .pour_pair(pour.clearance_override, tr.clr, base_clr);
-            let dist = pour.indexed.dist_to_shape_bounded(&tr.shape, req);
+            let v_info = voltage.and_then(|v| {
+                let (surf, code) = v.surface(pour.layer, false, false);
+                v.pair_req(board, pour.net, tr.net, surf, req)
+                    .map(|(vr, dv)| (vr, dv, code))
+            });
+            let eff_req = v_info.map_or(req, |(vr, _, _)| vr);
+            if !tr.bbox.intersects(pour.bbox.expand(eff_req)) {
+                return;
+            }
+            let dist = pour.indexed.dist_to_shape_bounded(&tr.shape, eff_req);
+            let pos_nm = tr.shape.center();
             if dist < req as f64 - EPS_NM {
                 push_clearance_violation(
                     &mut out,
                     ClearanceHit {
                         kind: ViolationKind::Clearance,
                         layer: pour.layer,
-                        pos_nm: tr.shape.center(),
+                        pos_nm,
                         dist,
                         required_nm: req,
                         item_a: &tr.label,
@@ -468,6 +683,23 @@ fn check_single_pour_clearances(
                         net_a: tr.net,
                         net_b: pour.net,
                         prefix: "",
+                    },
+                );
+            }
+            if let (Some(v), Some((v_req, dv, code))) = (voltage, v_info) {
+                v.maybe_push(
+                    &mut out,
+                    VoltageHit {
+                        layer: pour.layer,
+                        pos_nm,
+                        dist,
+                        v_req,
+                        dv,
+                        code,
+                        item_a: &tr.label,
+                        item_b: &pour.label,
+                        net_a: tr.net,
+                        net_b: pour.net,
                     },
                 );
             }
@@ -503,7 +735,16 @@ fn check_single_pour_clearances(
         let req = pour
             .clr
             .pour_pair(pour.clearance_override, pad.clr, base_clr);
-        let dist = pour.indexed.dist_to_shape_bounded(&pad.shape, req);
+        let v_info = voltage.and_then(|v| {
+            let (surf, code) = v.surface(pour.layer, false, v.pad_exposed(pad, pour.layer));
+            v.pair_req(board, pour.net, &pad.net, surf, req)
+                .map(|(vr, dv)| (vr, dv, code))
+        });
+        let eff_req = v_info.map_or(req, |(vr, _, _)| vr);
+        if !pad.bbox.intersects(pour.bbox.expand(eff_req)) {
+            continue;
+        }
+        let dist = pour.indexed.dist_to_shape_bounded(&pad.shape, eff_req);
         if dist < req as f64 - EPS_NM {
             push_clearance_violation(
                 &mut out,
@@ -518,6 +759,23 @@ fn check_single_pour_clearances(
                     net_a: &pad.net,
                     net_b: pour.net,
                     prefix: "",
+                },
+            );
+        }
+        if let (Some(v), Some((v_req, dv, code))) = (voltage, v_info) {
+            v.maybe_push(
+                &mut out,
+                VoltageHit {
+                    layer: pour.layer,
+                    pos_nm: pad.center,
+                    dist,
+                    v_req,
+                    dv,
+                    code,
+                    item_a: &pad.label,
+                    item_b: &pour.label,
+                    net_a: &pad.net,
+                    net_b: pour.net,
                 },
             );
         }
@@ -538,7 +796,16 @@ fn check_single_pour_clearances(
         let req = pour
             .clr
             .pour_pair(pour.clearance_override, via.clr, base_clr);
-        let dist = pour.indexed.dist_to_shape_bounded(&via.shape, req);
+        let v_info = voltage.and_then(|v| {
+            let (surf, code) = v.surface(pour.layer, false, v.via_exposed(via, pour.layer));
+            v.pair_req(board, pour.net, &via.net, surf, req)
+                .map(|(vr, dv)| (vr, dv, code))
+        });
+        let eff_req = v_info.map_or(req, |(vr, _, _)| vr);
+        if !via.bbox.intersects(pour.bbox.expand(eff_req)) {
+            continue;
+        }
+        let dist = pour.indexed.dist_to_shape_bounded(&via.shape, eff_req);
         if dist < req as f64 - EPS_NM {
             push_clearance_violation(
                 &mut out,
@@ -553,6 +820,23 @@ fn check_single_pour_clearances(
                     net_a: &via.net,
                     net_b: pour.net,
                     prefix: "",
+                },
+            );
+        }
+        if let (Some(v), Some((v_req, dv, code))) = (voltage, v_info) {
+            v.maybe_push(
+                &mut out,
+                VoltageHit {
+                    layer: pour.layer,
+                    pos_nm: via.pos,
+                    dist,
+                    v_req,
+                    dv,
+                    code,
+                    item_a: &via.label,
+                    item_b: &pour.label,
+                    net_a: &via.net,
+                    net_b: pour.net,
                 },
             );
         }
@@ -574,12 +858,21 @@ fn check_single_pour_clearances(
                     .clr
                     .pour_pair(other.clearance_override, pour.clr, base_clr),
             );
-        let dist = pour.indexed.dist_to_pour_bounded(&other.indexed, req);
+        let v_info = voltage.and_then(|v| {
+            let (surf, code) = v.surface(pour.layer, false, false);
+            v.pair_req(board, pour.net, other.net, surf, req)
+                .map(|(vr, dv)| (vr, dv, code))
+        });
+        let eff_req = v_info.map_or(req, |(vr, _, _)| vr);
+        if !other.bbox.intersects(pour.bbox.expand(eff_req)) {
+            continue;
+        }
+        let dist = pour.indexed.dist_to_pour_bounded(&other.indexed, eff_req);
+        let pos = crate::ir::Pt::new(
+            (pour.bbox.min_x.max(other.bbox.min_x) + pour.bbox.max_x.min(other.bbox.max_x)) / 2,
+            (pour.bbox.min_y.max(other.bbox.min_y) + pour.bbox.max_y.min(other.bbox.max_y)) / 2,
+        );
         if dist < req as f64 - EPS_NM {
-            let pos = crate::ir::Pt::new(
-                (pour.bbox.min_x.max(other.bbox.min_x) + pour.bbox.max_x.min(other.bbox.max_x)) / 2,
-                (pour.bbox.min_y.max(other.bbox.min_y) + pour.bbox.max_y.min(other.bbox.max_y)) / 2,
-            );
             push_clearance_violation(
                 &mut out,
                 ClearanceHit {
@@ -596,6 +889,23 @@ fn check_single_pour_clearances(
                 },
             );
         }
+        if let (Some(v), Some((v_req, dv, code))) = (voltage, v_info) {
+            v.maybe_push(
+                &mut out,
+                VoltageHit {
+                    layer: pour.layer,
+                    pos_nm: pos,
+                    dist,
+                    v_req,
+                    dv,
+                    code,
+                    item_a: &pour.label,
+                    item_b: &other.label,
+                    net_a: pour.net,
+                    net_b: other.net,
+                },
+            );
+        }
     }
     out
 }
@@ -603,18 +913,19 @@ fn check_single_pour_clearances(
 pub(crate) fn check_pour_clearances(
     board: &BoardIr,
     inputs: &DrcInputs<'_>,
+    voltage: Option<&VoltageCtx<'_>>,
     out: &mut Vec<Violation>,
 ) {
     if inputs.pours.is_empty() {
         return;
     }
     if inputs.pours.len() == 1 {
-        out.extend(check_single_pour_clearances(board, inputs, 0));
+        out.extend(check_single_pour_clearances(board, inputs, voltage, 0));
         return;
     }
     std::thread::scope(|s| {
         let handles: Vec<_> = (0..inputs.pours.len())
-            .map(|pi| s.spawn(move || check_single_pour_clearances(board, inputs, pi)))
+            .map(|pi| s.spawn(move || check_single_pour_clearances(board, inputs, voltage, pi)))
             .collect();
         for h in handles {
             out.extend(h.join().expect("pour clearance thread panicked"));
@@ -646,6 +957,10 @@ mod tests {
                 via_drill_nm: 200_000,
                 diff_pair_width_nm: None,
                 diff_pair_gap_nm: None,
+                max_current_ma: None,
+                max_temp_rise_c: None,
+                voltage_v: None,
+                min_voltage_v: None,
             },
         );
         board.nets.insert(
@@ -719,7 +1034,7 @@ mod tests {
             max_clr: compute_max_clearance(&board, &pours),
         };
         let mut out = Vec::new();
-        check_pour_clearances(&board, &inputs, &mut out);
+        check_pour_clearances(&board, &inputs, None, &mut out);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].required_nm, 500_000);
         assert_eq!(out[0].measured_nm, 300_000);

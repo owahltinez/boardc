@@ -459,6 +459,10 @@ fn length_constraints_propagate_to_viahop() {
             via_drill_nm: mm(0.2),
             diff_pair_width_nm: None,
             diff_pair_gap_nm: None,
+            max_current_ma: None,
+            max_temp_rise_c: None,
+            voltage_v: None,
+            min_voltage_v: None,
         },
     );
     let mut nets = BTreeMap::new();
@@ -1709,6 +1713,10 @@ fn route_prunes_dead_end_grid_snap_stubs_and_respects_guards() {
             via_drill_nm: um(200.0),
             diff_pair_width_nm: None,
             diff_pair_gap_nm: None,
+            max_current_ma: None,
+            max_temp_rise_c: None,
+            voltage_v: None,
+            min_voltage_v: None,
         },
     );
     let mut nets = BTreeMap::new();

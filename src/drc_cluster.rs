@@ -136,6 +136,28 @@ fn build_action_hint(
         ViolationKind::ViaDangling => {
             format!("Connect or remove dangling via {root_item}{net_suffix}")
         }
+        ViolationKind::CurrentCapacity => {
+            format!(
+                "Widen trace {root_item}{net_suffix} or increase copper weight to carry required current"
+            )
+        }
+        ViolationKind::ViaCurrentCapacity => {
+            format!(
+                "Add parallel vias or increase drill size on {root_item}{net_suffix} to meet current capacity"
+            )
+        }
+        ViolationKind::VoltageClearance => {
+            if others.is_empty() {
+                format!(
+                    "Increase spacing around {root_item}{net_suffix} to satisfy IPC-2221B voltage clearance"
+                )
+            } else {
+                format!(
+                    "Increase spacing between {root_item}{net_suffix} and {} to satisfy IPC-2221B voltage clearance",
+                    others.join(", ")
+                )
+            }
+        }
     }
 }
 

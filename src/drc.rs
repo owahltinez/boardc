@@ -8,6 +8,7 @@ use crate::drc_copper::{
     check_via_to_via_and_pad,
 };
 use crate::drc_dangling;
+use crate::drc_electrical::check_electrical_rules;
 use crate::drc_impedance::check_impedance_and_ref_planes;
 use crate::drc_layout::{check_courtyards_and_component_edges, check_keepouts};
 use crate::drc_mask::{
@@ -21,6 +22,7 @@ use crate::drc_scene::{
     compute_max_clearance,
 };
 use crate::drc_silk::check_silkscreen;
+use crate::drc_voltage::VoltageCtx;
 use crate::geom::SpatialGrid;
 use crate::ir::{BoardIr, Nm, Pt, Side};
 
@@ -55,6 +57,9 @@ pub enum ViolationKind {
     BgaShadow,
     TrackDangling,
     ViaDangling,
+    CurrentCapacity,
+    ViaCurrentCapacity,
+    VoltageClearance,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -288,23 +293,26 @@ fn run_drc(board: &BoardIr, static_ctx: Option<&RepairDrcStatic>, full: bool) ->
         max_clr,
     };
 
+    let vctx = full.then(|| VoltageCtx::new(board, cu_layers)).flatten();
+    let voltage = vctx.as_ref();
+
     let mut violations = std::thread::scope(|s| {
         let h_copper = s.spawn(|| {
             let mut v = Vec::new();
-            check_track_rules_and_clearances(board, &inputs, &mut v);
+            check_track_rules_and_clearances(board, &inputs, voltage, &mut v);
             if full {
-                check_pad_to_pad_clearances(board, &inputs, &mut v);
+                check_pad_to_pad_clearances(board, &inputs, voltage, &mut v);
             }
-            check_via_to_via_and_pad(board, &inputs, &mut v);
+            check_via_to_via_and_pad(board, &inputs, voltage, &mut v);
             check_mask_to_copper(board, &inputs, mask_openings_ref, &mut v);
             v
         });
         let h_pours = s.spawn(|| {
             let mut v = Vec::new();
-            check_pour_clearances(board, &inputs, &mut v);
+            check_pour_clearances(board, &inputs, voltage, &mut v);
             v
         });
-        let h_drills = s.spawn(|| check_drill_rules(board, &inputs, &drills));
+        let h_drills = s.spawn(|| check_drill_rules(board, &inputs, &drills, voltage));
         let h_layout = s.spawn(|| {
             let mut v = Vec::new();
             check_edge_clearances(board, &tracks, pads, &vias, &pours, edge_idx, &mut v);
@@ -313,6 +321,7 @@ fn run_drc(board: &BoardIr, static_ctx: Option<&RepairDrcStatic>, full: bool) ->
                 check_courtyards_and_component_edges(board, keepouts, edge_idx, &mut v);
                 check_constraints(board, pads, &mut v);
                 check_impedance_and_ref_planes(board, &inputs, &mut v);
+                check_electrical_rules(board, &inputs, &mut v);
                 check_silkscreen(board, edge_idx, silk_openings_ref, &mut v);
             } else {
                 check_repair_constraints(board, pads, &mut v);

@@ -23,6 +23,7 @@ use boardc::place::{
 };
 use boardc::preflight::run_preflight;
 use boardc::route::{RouteOptions, route_board_ir};
+use boardc::schematic::render_schematic_svg;
 use boardc::svg::{SvgOptions, SvgView, render_board_svg, write_board_svgs};
 use boardc::tune::{TuneOptions, tune_match_groups, validate_tune_targets};
 use boardc::verify::{VerifyReport, verify_fab_outputs};
@@ -232,18 +233,24 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Render 2D SVG layer, assembly, drill map, and DRC hotspot views.
+    /// Render 2D SVG layer, assembly, drill map, schematic, and DRC hotspot views.
     Svg {
         input: PathBuf,
         #[arg(short, long)]
         out: PathBuf,
         #[arg(long)]
         layer: Option<String>,
-        /// View mode: top, bottom, assembly-top, assembly-bottom, or drill-map.
+        /// View mode: top, bottom, assembly-top, assembly-bottom, drill-map, or schematic.
         #[arg(long, conflicts_with = "layer")]
         view: Option<String>,
         #[arg(long)]
         no_hotspots: bool,
+    },
+    /// Export a logical visual schematic SVG with subcircuit grouping and net flags.
+    Schematic {
+        input: PathBuf,
+        #[arg(short, long)]
+        out: PathBuf,
     },
     /// Independently verify generated Gerbers, Excellon drills, and copper connectivity.
     Verify {
@@ -392,6 +399,16 @@ fn validate_loaded_ir(mut ir: BoardIr, path: &Path) -> Result<BoardIr, String> {
         }
     }
     Ok(ir)
+}
+
+fn write_text_file(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create dir '{}': {e}", parent.display()))?;
+    }
+    fs::write(path, content).map_err(|e| format!("failed to write '{}': {e}", path.display()))
 }
 
 fn load_board_input(path: &Path) -> Result<BoardIr, String> {
@@ -845,9 +862,10 @@ fn run(cli: Cli) -> Result<(), String> {
                         "assembly-top" | "assembly_top" => SvgView::AssemblyTop,
                         "assembly-bottom" | "assembly_bottom" => SvgView::AssemblyBottom,
                         "drill-map" | "drill_map" => SvgView::DrillMap,
+                        "schematic" => SvgView::Schematic,
                         other => {
                             return Err(format!(
-                                "unknown SVG view '{other}' (expected top, bottom, assembly-top, assembly-bottom, drill-map)"
+                                "unknown SVG view '{other}' (expected top, bottom, assembly-top, assembly-bottom, drill-map, schematic)"
                             ));
                         }
                     }
@@ -855,7 +873,10 @@ fn run(cli: Cli) -> Result<(), String> {
                 let needs_drc = !no_hotspots
                     && !matches!(
                         svg_view,
-                        SvgView::AssemblyTop | SvgView::AssemblyBottom | SvgView::DrillMap
+                        SvgView::AssemblyTop
+                            | SvgView::AssemblyBottom
+                            | SvgView::DrillMap
+                            | SvgView::Schematic
                     );
                 let drc = needs_drc.then(|| check_board_drc(&ir));
                 let svg = render_board_svg(
@@ -867,14 +888,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         ..Default::default()
                     },
                 );
-                if let Some(parent) = out.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| format!("failed to create dir '{}': {e}", parent.display()))?;
-                }
-                fs::write(&out, svg)
-                    .map_err(|e| format!("failed to write '{}': {e}", out.display()))?;
+                write_text_file(&out, &svg)?;
                 println!("SVG written to '{}'", out.display());
             } else {
                 if layer.is_some() || view.is_some() {
@@ -884,6 +898,13 @@ fn run(cli: Cli) -> Result<(), String> {
                 let files = write_board_svgs(&ir, drc.as_ref(), &out)?;
                 println!("SVGs written to '{}': {} files", out.display(), files.len());
             }
+            Ok(())
+        }
+        Command::Schematic { input, out } => {
+            let ir = load_board_input(&input)?;
+            let svg = render_schematic_svg(&ir);
+            write_text_file(&out, &svg)?;
+            println!("Schematic SVG written to '{}'", out.display());
             Ok(())
         }
         Command::Verify {

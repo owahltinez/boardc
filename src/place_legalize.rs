@@ -1430,6 +1430,7 @@ courtyard_clearance_nm = 150000
                 keepouts: Vec::new(),
                 models: Vec::new(),
                 pin_types: Default::default(),
+                pin_labels: Default::default(),
             },
         );
         board.footprints.insert(
@@ -1461,6 +1462,7 @@ courtyard_clearance_nm = 150000
                 keepouts: Vec::new(),
                 models: Vec::new(),
                 pin_types: Default::default(),
+                pin_labels: Default::default(),
             },
         );
         board.footprints.insert(
@@ -1489,6 +1491,7 @@ courtyard_clearance_nm = 150000
                 keepouts: Vec::new(),
                 models: Vec::new(),
                 pin_types: Default::default(),
+                pin_labels: Default::default(),
             },
         );
         board.placements = vec![

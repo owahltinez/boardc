@@ -176,6 +176,10 @@ fn continuous_nm_clearance_zero_slack_and_net_class() {
             via_drill_nm: um(250.0),
             diff_pair_width_nm: None,
             diff_pair_gap_nm: None,
+            max_current_ma: None,
+            max_temp_rise_c: None,
+            voltage_v: None,
+            min_voltage_v: None,
         },
     );
     board.nets.insert(

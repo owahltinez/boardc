@@ -10,7 +10,9 @@ use crate::ir::{
 };
 use crate::spec::BoardSpec;
 use crate::spec_serde::deserialize_nets;
-use crate::spec_validate::{validate_diff_pairs, validate_impedance_rules, validate_net_names};
+use crate::spec_validate::{
+    validate_diff_pairs, validate_impedance_rules, validate_net_names, validate_nets,
+};
 
 const MAX_SUBCIRCUIT_DEPTH: usize = 32;
 const MAX_EXPANDED_INSTANCES: usize = 4096;
@@ -63,6 +65,7 @@ pub(crate) struct ExpandedSpec {
 #[derive(Default)]
 struct ExpandScope {
     prefix: String,
+    subcircuit_path: String,
     ports: BTreeMap<String, String>,
     pos: Pt,
     rot_deg: f64,
@@ -243,6 +246,7 @@ fn validate_subcircuits(spec: &BoardSpec) -> Result<(), String> {
             return Err("subcircuit name cannot be empty".into());
         }
         validate_net_names(&sub.nets)?;
+        validate_nets(&sub.nets)?;
         validate_diff_pairs(&sub.constraints.diff_pairs)?;
         validate_impedance_rules(&sub.constraints.impedance)?;
         let mut seen_ports = HashSet::with_capacity(sub.ports.len());
@@ -383,7 +387,14 @@ fn expand_instance(
         ));
     }
     let sub = &spec.subcircuits[&inst.subcircuit];
-    let eff_prefix = join_prefix(&scope.prefix, normalize_prefix(&inst.prefix)?);
+    let inst_seg = normalize_prefix(&inst.prefix)?;
+    let eff_prefix = join_prefix(&scope.prefix, inst_seg);
+    let cur_path = if scope.subcircuit_path.is_empty() {
+        inst_seg.to_string()
+    } else {
+        format!("{}/{inst_seg}", scope.subcircuit_path)
+    };
+    let group_label = format!("{cur_path} ({})", inst.subcircuit);
     let mut child_ports = BTreeMap::new();
     for (port, raw_target) in &inst.ports {
         child_ports.insert(
@@ -406,6 +417,15 @@ fn expand_instance(
     for pl in &sub.placements {
         let mut new_pl = pl.clone();
         new_pl.refdes = join_prefix(&eff_prefix, &pl.refdes);
+        new_pl.subcircuit = match pl
+            .subcircuit
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(local) => Some(format!("{cur_path}/{local}")),
+            None => Some(group_label.clone()),
+        };
         new_pl.pos = local_to_board(
             pl.pos,
             world_origin.x,
@@ -426,6 +446,7 @@ fn expand_instance(
     expand_constraints(&sub.constraints, &eff_prefix, &child_ports, ctx)?;
     let child_scope = ExpandScope {
         prefix: eff_prefix.clone(),
+        subcircuit_path: cur_path,
         ports: child_ports.clone(),
         pos: world_origin,
         rot_deg: world_rot,
@@ -475,6 +496,43 @@ fn expand_instance(
         }
         entry.ignore_route |= sub_nd.ignore_route;
         entry.power_driven |= sub_nd.power_driven;
+        let cls_name = if entry.class.is_empty() {
+            "Default"
+        } else {
+            entry.class.as_str()
+        };
+        let base_nc = spec.net_classes.get(cls_name);
+        if let Some(b) = sub_nd.max_current_ma {
+            let a = entry
+                .max_current_ma
+                .or_else(|| base_nc.and_then(|nc| nc.max_current_ma));
+            entry.max_current_ma = Some(a.map_or(b, |v| v.max(b)));
+        }
+        if let Some(b) = sub_nd.max_temp_rise_c {
+            let a = entry
+                .max_temp_rise_c
+                .or_else(|| base_nc.and_then(|nc| nc.max_temp_rise_c));
+            entry.max_temp_rise_c = Some(a.map_or(b, |v| v.min(b)));
+        }
+        if let Some(hi_b) = sub_nd.voltage_v {
+            let (base_hi, base_lo) = if let Some(hi_a) = entry.voltage_v {
+                (Some(hi_a), entry.min_voltage_v)
+            } else if let Some(nc_hi) = base_nc.and_then(|nc| nc.voltage_v) {
+                (Some(nc_hi), base_nc.and_then(|nc| nc.min_voltage_v))
+            } else {
+                (None, None)
+            };
+            (entry.voltage_v, entry.min_voltage_v) = match base_hi {
+                Some(hi_a) => {
+                    let lo = base_lo
+                        .unwrap_or(hi_a)
+                        .min(sub_nd.min_voltage_v.unwrap_or(hi_b));
+                    let hi = hi_a.max(hi_b);
+                    (Some(hi), (lo < hi).then_some(lo))
+                }
+                None => (Some(hi_b), sub_nd.min_voltage_v),
+            };
+        }
         for (r, p) in &sub_nd.pins {
             let exp_ref = join_prefix(&eff_prefix, r);
             entry.pins.push((exp_ref.clone(), p.clone()));
