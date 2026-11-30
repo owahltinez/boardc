@@ -39,6 +39,7 @@ fn build_2layer_top_bottom_board() -> BoardIr {
             package: "0603".into(),
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     footprints.insert(
@@ -50,6 +51,7 @@ fn build_2layer_top_bottom_board() -> BoardIr {
             row_pitch_nm: None,
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
 

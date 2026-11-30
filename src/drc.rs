@@ -10,7 +10,9 @@ use crate::drc_copper::{
 use crate::drc_dangling;
 use crate::drc_electrical::check_electrical_rules;
 use crate::drc_impedance::check_impedance_and_ref_planes;
-use crate::drc_layout::{check_courtyards_and_component_edges, check_keepouts};
+use crate::drc_layout::{
+    check_courtyards_and_component_edges, check_height_clearances, check_keepouts,
+};
 use crate::drc_mask::{
     MaskOpening, MaskOpeningSides, append_via_mask_openings, check_mask_to_copper,
     collect_mask_openings, collect_pad_mask_openings,
@@ -41,6 +43,7 @@ pub enum ViolationKind {
     SilkOverCopper,
     SilkEdgeClearance,
     Keepout,
+    HeightClearance,
     ViaAtSmd,
     CourtyardOverlap,
     ComponentToEdge,
@@ -319,6 +322,7 @@ fn run_drc(board: &BoardIr, static_ctx: Option<&RepairDrcStatic>, full: bool) ->
             check_keepouts(board, &inputs, keepouts, &mut v);
             if full {
                 check_courtyards_and_component_edges(board, keepouts, edge_idx, &mut v);
+                check_height_clearances(board, keepouts, true, &mut v);
                 check_constraints(board, pads, &mut v);
                 check_impedance_and_ref_planes(board, &inputs, &mut v);
                 check_electrical_rules(board, &inputs, &mut v);

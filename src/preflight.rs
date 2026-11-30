@@ -6,7 +6,9 @@ use viahop::run_preflight as viahop_run_preflight;
 
 use crate::drc::Violation;
 use crate::drc_constraints::check_cap_proximity;
-use crate::drc_layout::{check_courtyards_and_component_edges, check_keepouts};
+use crate::drc_layout::{
+    check_courtyards_and_component_edges, check_height_clearances, check_keepouts,
+};
 use crate::drc_rules::check_edge_clearances;
 use crate::drc_scene::{
     BoardEdgeIndex, DrcInputs, collect_drc_grids, collect_keepouts, collect_pads, collect_pours,
@@ -107,6 +109,7 @@ pub fn run_preflight(
         edge_idx.as_ref(),
         &mut layout_violations,
     );
+    check_height_clearances(board, &keepouts, false, &mut layout_violations);
     if !keepouts.is_empty() {
         let pad_grid = SpatialGrid::new(pads.iter().map(|p| p.bbox), 2_000_000);
         let grids = collect_drc_grids(&cu_layers, &pad_grid, &vias, &tracks);

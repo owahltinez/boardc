@@ -251,7 +251,8 @@ pub(crate) fn write_keepout(
     pl: Option<&Placement>,
     uuids: &mut UuidGen,
 ) {
-    if ko.poly.len() < 3 {
+    if ko.poly.len() < 3 || ko.kind == crate::ir::KeepoutKind::Height || ko.max_height_nm.is_some()
+    {
         return;
     }
     let (side, indent) = match pl {

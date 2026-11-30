@@ -566,6 +566,7 @@ fn drc_plane_split_crossing_void_split_and_launch_antipad_exemption() {
             models: vec![],
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     spec.placements.push(Placement {
@@ -641,6 +642,7 @@ fn drc_plane_split_crossing_void_split_and_launch_antipad_exemption() {
         kind: KeepoutKind::Copper,
         layers: vec!["In1.Cu".into()],
         poly: rect_outline(mm(14.0), mm(10.0), mm(16.0), mm(20.0)),
+        max_height_nm: None,
     });
     let mut opt_off = slot_spec.clone();
     opt_off.constraints.impedance[0].check_ref_plane = false;
@@ -724,6 +726,7 @@ fn subcircuit_expansion_and_pipeline_cache_invalidation_on_er() {
             package: "0402".into(),
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     spec.placements.extend([
@@ -963,6 +966,7 @@ fn roast_drc_plane_split_antipads_slots_vertex_and_explicit_refs() {
             models: vec![],
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     spec.placements.push(Placement {
@@ -1097,6 +1101,7 @@ fn roast_drc_plane_split_antipads_slots_vertex_and_explicit_refs() {
         kind: KeepoutKind::Copper,
         layers: vec!["In1.Cu".into()],
         poly: rect_outline(mm(18.6), mm(10.0), mm(18.8), mm(20.0)),
+        max_height_nm: None,
     });
     let mut ir_near = BoardIr::from_spec(&near_void).unwrap();
     fill_zones(&mut ir_near);
@@ -1113,6 +1118,7 @@ fn roast_drc_plane_split_antipads_slots_vertex_and_explicit_refs() {
         kind: KeepoutKind::Copper,
         layers: vec!["In1.Cu".into()],
         poly: rect_outline(mm(12.0), mm(10.0), mm(12.05), mm(20.0)),
+        max_height_nm: None,
     });
     let mut ir_slot50 = BoardIr::from_spec(&slot50).unwrap();
     fill_zones(&mut ir_slot50);

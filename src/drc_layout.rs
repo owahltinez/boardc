@@ -5,16 +5,12 @@ use crate::geom::{
     polygon_to_polygon_dist, polygon_violates_clearance, polys_overlap_area,
     pour_poly_overlaps_poly,
 };
-use crate::ir::{BBoxNm, BoardIr, Nm, PadKind, Pt, Side};
+use crate::ir::{BBoxNm, BoardIr, Nm, PadKind, Placement, Pt, Side};
 use crate::poly_index::indexed_shape_edge_clearance;
-use crate::shapes::ResolvedShape;
+use crate::shapes::{ResolvedShape, placement_height_envelope};
 
 pub(crate) fn keepout_matches_layer(layers: &[String], layer: &str) -> bool {
     layers.is_empty() || layers.iter().any(|l| l == layer || l == "*.Cu")
-}
-
-pub(crate) fn keepout_matches_side(layers: &[String], side: Side) -> bool {
-    layers.is_empty() || layers.iter().any(|l| l == "*.Cu" || l == side.cu_layer())
 }
 
 fn push_keepout(
@@ -235,12 +231,10 @@ pub(crate) fn check_courtyards_and_component_edges(
             for &ki in &candidates {
                 let ko = &keepouts[ki];
                 if ko.kind.blocks_placement()
-                    && keepout_matches_side(&ko.layers, pla.side)
+                    && ko.max_height_nm.is_none()
+                    && board.keepout_matches_side(&ko.layers, pla.side)
                     && bba.intersects(ko.bbox)
-                    && !ko
-                        .label
-                        .strip_prefix(&pla.refdes)
-                        .is_some_and(|rest| rest.starts_with('.'))
+                    && ko.owner_pl_idx != Some(ia)
                     && polys_overlap_area(cya, &ko.poly) > 0.0
                 {
                     out.push(Violation {
@@ -299,6 +293,111 @@ pub(crate) fn check_courtyards_and_component_edges(
                     ),
                 });
             }
+        }
+    }
+}
+
+fn push_height_violation(
+    out: &mut Vec<Violation>,
+    pl: &Placement,
+    eff_h: Option<Nm>,
+    limit: Nm,
+    target_label: &str,
+    warn_missing: bool,
+) {
+    match eff_h {
+        Some(h) if h > limit => out.push(Violation {
+            kind: ViolationKind::HeightClearance,
+            severity: Severity::Error,
+            layer: pl.side.cu_layer().to_string(),
+            pos_nm: pl.pos,
+            measured_nm: h,
+            required_nm: limit,
+            item_a: pl.refdes.clone(),
+            item_b: Some(target_label.to_string()),
+            net_a: String::new(),
+            net_b: String::new(),
+            message: format!(
+                "{} height {h} nm exceeds {target_label} max {limit} nm",
+                pl.refdes
+            ),
+        }),
+        None if warn_missing => out.push(Violation {
+            kind: ViolationKind::HeightClearance,
+            severity: Severity::Warning,
+            layer: pl.side.cu_layer().to_string(),
+            pos_nm: pl.pos,
+            measured_nm: 0,
+            required_nm: limit,
+            item_a: pl.refdes.clone(),
+            item_b: Some(target_label.to_string()),
+            net_a: String::new(),
+            net_b: String::new(),
+            message: format!(
+                "{} has no height_nm for {target_label} limit ({limit} nm)",
+                pl.refdes
+            ),
+        }),
+        _ => {}
+    }
+}
+
+pub(crate) fn check_height_clearances(
+    board: &BoardIr,
+    keepouts: &[KeepoutItem],
+    warn_missing: bool,
+    out: &mut Vec<Violation>,
+) {
+    let height_kos: Vec<&KeepoutItem> = keepouts
+        .iter()
+        .filter(|k| k.max_height_nm.is_some())
+        .collect();
+    if height_kos.is_empty()
+        && board.rules.max_top_height_nm.is_none()
+        && board.rules.max_bottom_height_nm.is_none()
+    {
+        return;
+    }
+    let h_grid = (!height_kos.is_empty())
+        .then(|| SpatialGrid::new(height_kos.iter().map(|k| k.bbox), 2_000_000));
+    let mut scratch = GridQueryScratch::default();
+    let mut candidates = Vec::new();
+    for (pl_idx, pl) in board.placements.iter().enumerate() {
+        if pl.dnp {
+            continue;
+        }
+        let fp = board.footprints.get(&pl.footprint);
+        let is_npth_only = fp
+            .is_some_and(|f| !f.pads.is_empty() && f.pads.iter().all(|p| p.kind == PadKind::Npth));
+        let eff_h = board
+            .effective_placement_height_nm(pl)
+            .or_else(|| is_npth_only.then_some(0));
+        let (side_limit, side_label) = match pl.side {
+            Side::Top => (board.rules.max_top_height_nm, "board_max_top_height"),
+            Side::Bottom => (board.rules.max_bottom_height_nm, "board_max_bottom_height"),
+        };
+        if let Some(limit) = side_limit {
+            push_height_violation(out, pl, eff_h, limit, side_label, warn_missing);
+        }
+        let (Some(hg), Some(fp)) = (h_grid.as_ref(), fp) else {
+            continue;
+        };
+        let Some(env_poly) = placement_height_envelope(fp, pl).filter(|p| p.len() >= 3) else {
+            continue;
+        };
+        let env_bb = BBoxNm::from_pts(&env_poly);
+        hg.query_with(env_bb, &mut scratch, &mut candidates);
+        for &ki in &candidates {
+            let ko = height_kos[ki];
+            if !board.keepout_matches_side(&ko.layers, pl.side)
+                || ko.owner_pl_idx == Some(pl_idx)
+                || !env_bb.intersects(ko.bbox)
+                || polys_overlap_area(&env_poly, &ko.poly) <= 0.0
+            {
+                continue;
+            }
+            let limit = ko.max_height_nm.unwrap();
+            push_height_violation(out, pl, eff_h, limit, &ko.label, warn_missing);
         }
     }
 }

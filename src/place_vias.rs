@@ -1735,6 +1735,7 @@ via_drill_nm = 200000
                 graphics: Vec::new(),
                 keepouts: Vec::new(),
                 models: Vec::new(),
+                height_nm: None,
                 pin_types: Default::default(),
                 pin_labels: Default::default(),
             },
@@ -1778,6 +1779,7 @@ via_drill_nm = 200000
                     Pt::new(mm(13.0), y1),
                     Pt::new(mm(12.0), y1),
                 ],
+                max_height_nm: None,
             });
         }
         board.pours.push(PourSpec {
@@ -1834,6 +1836,7 @@ via_drill_nm = 200000
                 graphics: Vec::new(),
                 keepouts: Vec::new(),
                 models: Vec::new(),
+                height_nm: None,
                 pin_types: Default::default(),
                 pin_labels: Default::default(),
             },
@@ -1906,6 +1909,7 @@ via_drill_nm = 200000
                     Pt::new(mm(16.0), y1),
                     Pt::new(mm(8.0), y1),
                 ],
+                max_height_nm: None,
             });
         }
         board.keepouts.push(Keepout {
@@ -1917,6 +1921,7 @@ via_drill_nm = 200000
                 Pt::new(mm(16.0), 7_150_000),
                 Pt::new(mm(14.0), 7_150_000),
             ],
+            max_height_nm: None,
         });
         board.pours.push(PourSpec {
             name: "GND_B".into(),

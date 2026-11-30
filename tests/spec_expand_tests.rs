@@ -782,6 +782,7 @@ fn board_ir_json_roundtrip_unnamed_and_untrimmed_pins() {
             package: "0402".into(),
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         }
         .resolve("R0402")
         .unwrap(),
@@ -1206,6 +1207,7 @@ fn bga_shadow_allow_passives_handles_subcircuit_prefixes() {
                 ball_dia_nm: mm(0.4),
                 pin_types: BTreeMap::new(),
                 pin_names: BTreeMap::new(),
+                height_nm: None,
             },
         );
         footprints.insert(
@@ -1214,6 +1216,7 @@ fn bga_shadow_allow_passives_handles_subcircuit_prefixes() {
                 package: "0402".into(),
                 pin_types: BTreeMap::new(),
                 pin_names: BTreeMap::new(),
+                height_nm: None,
             },
         );
         let mut placements = vec![Placement {
@@ -1304,6 +1307,7 @@ fn subcircuit_validation_edge_cases() {
                 package: "0402".into(),
                 pin_types: BTreeMap::new(),
                 pin_names: BTreeMap::new(),
+                height_nm: None,
             },
         )]),
         placements: vec![Placement {
@@ -1435,6 +1439,7 @@ fn direct_footprint_spec_resolve_lowers_pin_names() {
             ("OUT".into(), vec!["1".into()]),
             ("GND".into(), vec!["EP".into()]),
         ]),
+        height_nm: None,
     };
     let fp = fp_spec.resolve("U_QFN").unwrap();
     assert_eq!(fp.pin_types.get("1"), Some(&PinType::Out));
@@ -1444,6 +1449,7 @@ fn direct_footprint_spec_resolve_lowers_pin_names() {
         package: "0402".into(),
         pin_types: BTreeMap::new(),
         pin_names: BTreeMap::from([("BAD".into(), vec!["99".into()])]),
+        height_nm: None,
     };
     assert!(bad.resolve("R_BAD").is_err());
 }

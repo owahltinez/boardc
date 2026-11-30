@@ -22,6 +22,7 @@ use crate::ir::{
     Side, nm_to_mm, safe_slug,
 };
 use crate::shapes::{ResolvedShape, pad_to_world_shape};
+use crate::step::{StepOptions, export_board_step};
 use crate::svg::DEFAULT_SVG_MARGIN_MM;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +32,7 @@ pub struct FabOptions {
     pub assembly: bool,
     pub drill_map: bool,
     pub drill_report: bool,
+    pub step: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_refdes: Option<AutoRefdes>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -44,6 +46,7 @@ impl Default for FabOptions {
             assembly: false,
             drill_map: false,
             drill_report: false,
+            step: false,
             auto_refdes: None,
             refdes_stroke_nm: None,
         }
@@ -63,12 +66,14 @@ pub struct FabManifest {
     pub drill_map_svg: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drill_report: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_file: Option<PathBuf>,
 }
 
 impl FabManifest {
     pub fn all_files(&self) -> Vec<PathBuf> {
         let mut out = Vec::with_capacity(
-            self.gerber_files.len() + self.drill_files.len() + self.assembly_svgs.len() + 5,
+            self.gerber_files.len() + self.drill_files.len() + self.assembly_svgs.len() + 6,
         );
         out.extend(self.gerber_files.iter().cloned());
         out.extend(self.drill_files.iter().cloned());
@@ -76,7 +81,13 @@ impl FabManifest {
         out.push(self.cpl_csv.clone());
         out.push(self.gbrjob.clone());
         out.extend(self.assembly_svgs.iter().cloned());
-        out.extend(self.drill_map_svg.iter().chain(&self.drill_report).cloned());
+        out.extend(
+            self.drill_map_svg
+                .iter()
+                .chain(&self.drill_report)
+                .chain(&self.step_file)
+                .cloned(),
+        );
         out
     }
 }
@@ -433,6 +444,7 @@ pub fn export_fab(
 
     let mut drill_map_svg = None;
     let mut drill_report = None;
+    let step_file = cfg.step.then(|| out_dir.join(format!("{slug}.step")));
 
     std::thread::scope(|s| -> Result<(), String> {
         let mut handles = Vec::with_capacity(cu_paths.len() + 7);
@@ -467,6 +479,11 @@ pub fn export_fab(
                 )
                 .map_err(|e| format!("failed to write '{}': {e}", path.display()))
             }));
+        }
+        if let Some(ref sp) = step_file {
+            handles.push(
+                s.spawn(move || export_board_step(board, sp, &StepOptions::default()).map(|_| ())),
+            );
         }
 
         for sec in &drill_sections {
@@ -517,5 +534,6 @@ pub fn export_fab(
         assembly_svgs,
         drill_map_svg,
         drill_report,
+        step_file,
     })
 }

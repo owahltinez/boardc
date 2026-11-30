@@ -36,6 +36,7 @@ fn make_two_sided_4layer_board() -> BoardIr {
             package: "0402".into(),
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     footprints.insert(
@@ -47,6 +48,7 @@ fn make_two_sided_4layer_board() -> BoardIr {
             ep_nm: mm(1.4),
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     footprints.insert(
@@ -58,6 +60,7 @@ fn make_two_sided_4layer_board() -> BoardIr {
             row_pitch_nm: None,
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     footprints.insert(
@@ -87,6 +90,7 @@ fn make_two_sided_4layer_board() -> BoardIr {
             models: Vec::new(),
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
 
@@ -223,6 +227,7 @@ fn make_one_sided_smd_board() -> BoardIr {
             package: "0402".into(),
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     let spec = BoardSpec {
@@ -768,6 +773,7 @@ fn roast_regressions_tools_bounds_asymmetric_mirror_and_edge_cases() {
             row_pitch_nm: None,
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     footprints.insert(
@@ -809,6 +815,7 @@ fn roast_regressions_tools_bounds_asymmetric_mirror_and_edge_cases() {
             models: Vec::new(),
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     footprints.insert(
@@ -832,6 +839,7 @@ fn roast_regressions_tools_bounds_asymmetric_mirror_and_edge_cases() {
             models: Vec::new(),
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
 

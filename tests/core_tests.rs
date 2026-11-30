@@ -164,6 +164,7 @@ fn json_and_toml_spec_roundtrip_and_board_ir_io() {
             package: "0402".into(),
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     footprints.insert(
@@ -175,6 +176,7 @@ fn json_and_toml_spec_roundtrip_and_board_ir_io() {
             ball_dia_nm: mm(0.4),
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     footprints.insert(
@@ -186,6 +188,7 @@ fn json_and_toml_spec_roundtrip_and_board_ir_io() {
             ep_nm: mm(1.5),
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     footprints.insert(
@@ -194,6 +197,7 @@ fn json_and_toml_spec_roundtrip_and_board_ir_io() {
             pin_count: 5,
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     footprints.insert(
@@ -205,6 +209,7 @@ fn json_and_toml_spec_roundtrip_and_board_ir_io() {
             row_pitch_nm: None,
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     let mut net_classes = BTreeMap::new();
@@ -618,6 +623,7 @@ pos = { x = 10_000_000, y = 12_000_000 }
                 models: Vec::new(),
                 pin_types: BTreeMap::new(),
                 pin_names: BTreeMap::new(),
+                height_nm: None,
             },
         );
         assert!(BoardIr::from_spec(&bad_fp_spec).is_err());
@@ -642,6 +648,7 @@ pos = { x = 10_000_000, y = 12_000_000 }
                 models: Vec::new(),
                 pin_types: BTreeMap::new(),
                 pin_labels: Default::default(),
+                height_nm: None,
             },
         );
         assert!(boardc::spec::validate_board_ir_pins(&bad_fp_ir, &ir_path).is_err());

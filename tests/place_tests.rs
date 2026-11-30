@@ -76,6 +76,7 @@ fn overlapping_decoupling_caps_legalized_with_cap_proximity_and_zero_overlaps() 
             package: "0402".into(),
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     footprints.insert(
@@ -87,6 +88,7 @@ fn overlapping_decoupling_caps_legalized_with_cap_proximity_and_zero_overlaps() 
             ep_nm: mm(1.6),
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
 
@@ -215,6 +217,7 @@ fn movable_cap_pushed_out_of_bga_shadow_and_keepout() {
             package: "0402".into(),
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     footprints.insert(
@@ -226,6 +229,7 @@ fn movable_cap_pushed_out_of_bga_shadow_and_keepout() {
             ball_dia_nm: mm(0.4),
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
 
@@ -270,11 +274,13 @@ fn movable_cap_pushed_out_of_bga_shadow_and_keepout() {
                 kind: KeepoutKind::Placement,
                 layers: vec!["F.Cu".into()],
                 poly: rect_pts(4.0, 8.0, 8.0, 12.0),
+                max_height_nm: None,
             },
             Keepout {
                 kind: KeepoutKind::Placement,
                 layers: vec!["B.Cu".into()],
                 poly: rect_pts(10.5, 8.0, 13.0, 12.0),
+                max_height_nm: None,
             },
         ],
         pours: Vec::new(),
@@ -334,6 +340,7 @@ fn power_via_solver_thermal_array_and_plane_drops_clean_drc_and_no_chokes() {
             package: "0402".into(),
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     footprints.insert(
@@ -345,6 +352,7 @@ fn power_via_solver_thermal_array_and_plane_drops_clean_drc_and_no_chokes() {
             ep_nm: mm(2.0),
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
 
@@ -499,6 +507,7 @@ fn power_via_solver_does_not_seal_adjacent_bga_pads_and_cli_place_works() {
             package: "0402".into(),
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     footprints.insert(
@@ -510,6 +519,7 @@ fn power_via_solver_does_not_seal_adjacent_bga_pads_and_cli_place_works() {
             ball_dia_nm: mm(0.4),
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
 
@@ -666,6 +676,7 @@ fn legalize_placement_honors_allow_edge_overhang_while_enforcing_pads_and_courty
             models: vec![],
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
 
@@ -740,6 +751,7 @@ fn legalize_placement_overhang_enforces_courtyard_keepout_npth_cutout_and_stays_
             models: vec![],
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     footprints.insert(
@@ -780,6 +792,7 @@ fn legalize_placement_overhang_enforces_courtyard_keepout_npth_cutout_and_stays_
             models: vec![],
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     footprints.insert(
@@ -792,6 +805,7 @@ fn legalize_placement_overhang_enforces_courtyard_keepout_npth_cutout_and_stays_
             models: vec![],
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     footprints.insert(
@@ -800,6 +814,7 @@ fn legalize_placement_overhang_enforces_courtyard_keepout_npth_cutout_and_stays_
             package: "0402".into(),
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
 
@@ -844,6 +859,7 @@ fn legalize_placement_overhang_enforces_courtyard_keepout_npth_cutout_and_stays_
             kind: KeepoutKind::Placement,
             layers: vec!["F.Cu".into()],
             poly: rect_pts(8.0, 0.0, 12.0, 1.5),
+            max_height_nm: None,
         }],
         vec![],
     ))

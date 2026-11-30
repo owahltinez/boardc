@@ -53,6 +53,7 @@ fn single_pad_fp(size_mm: f64, kind: PadKind, layers: Vec<&str>) -> FootprintSpe
         models: Vec::new(),
         pin_types: Default::default(),
         pin_names: BTreeMap::new(),
+        height_nm: None,
     }
 }
 
@@ -103,6 +104,7 @@ fn priority_pour_overlap_and_edge_cutout_keepout_clearance() {
             kind: KeepoutKind::Copper,
             layers: vec!["F.Cu".into()],
             poly: rect_pts(12.0, 12.0, 14.0, 14.0),
+            max_height_nm: None,
         }],
         pours: vec![
             PourSpec {
@@ -654,6 +656,7 @@ fn cli_zones_writes_filled_board_and_report_json() {
             package: "0402".into(),
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     let mut c1_nets = BTreeMap::new();

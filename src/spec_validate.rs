@@ -4,9 +4,39 @@ use std::path::Path;
 
 use crate::geom::polygon_signed_area_2;
 use crate::ir::{
-    BoardIr, DesignRules, DiffPairRule, FootprintDef, Graphic, ImpedanceRule, Model3d, NetClass,
-    NetDef, PadDef, PadKind, PinType, Placement, Pt, Stackup,
+    BoardIr, DesignRules, DiffPairRule, FootprintDef, Graphic, ImpedanceRule, Keepout, KeepoutKind,
+    Model3d, NetClass, NetDef, Nm, PadDef, PadKind, PinType, Placement, Pt, Stackup,
 };
+
+pub const MAX_HEIGHT_NM: Nm = 1_000_000_000;
+
+pub(crate) fn validate_height_nm(owner: &str, field: &str, h: Nm) -> Result<(), String> {
+    if !(0..=MAX_HEIGHT_NM).contains(&h) {
+        return Err(format!(
+            "{owner} {field} ({h}) must be in [0, {MAX_HEIGHT_NM}]"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_keepouts(owner: &str, keepouts: &[Keepout]) -> Result<(), String> {
+    for (i, ko) in keepouts.iter().enumerate() {
+        if ko.kind == KeepoutKind::Height && ko.max_height_nm.is_none() {
+            return Err(format!(
+                "{owner} keepout#{i} with kind 'height' requires max_height_nm"
+            ));
+        }
+        if let Some(h) = ko.max_height_nm {
+            if !matches!(ko.kind, KeepoutKind::Height | KeepoutKind::Placement) {
+                return Err(format!(
+                    "{owner} keepout#{i} with max_height_nm must use kind 'height' or 'placement'"
+                ));
+            }
+            validate_height_nm(&format!("{owner} keepout#{i}"), "max_height_nm", h)?;
+        }
+    }
+    Ok(())
+}
 
 pub(crate) fn validate_pads(owner: &str, pads: &[PadDef]) -> Result<(), String> {
     for (i, pad) in pads.iter().enumerate() {
@@ -381,6 +411,14 @@ pub(crate) fn validate_optional_rule_clearances(rules: &DesignRules) -> Result<(
             return Err(format!("design rules {name} must be >= 0"));
         }
     }
+    for (name, val) in [
+        ("max_top_height_nm", rules.max_top_height_nm),
+        ("max_bottom_height_nm", rules.max_bottom_height_nm),
+    ] {
+        if let Some(h) = val {
+            validate_height_nm("design rules", name, h)?;
+        }
+    }
     Ok(())
 }
 
@@ -717,8 +755,14 @@ pub fn validate_board_ir_pins(ir: &BoardIr, path: &Path) -> Result<(), String> {
         .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
     validate_graphics("board", &ir.graphics)
         .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
+    validate_keepouts("board", &ir.keepouts)
+        .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
     for (name, fp) in &ir.footprints {
         let owner = format!("footprint '{name}'");
+        if let Some(h) = fp.height_nm {
+            validate_height_nm(&owner, "height_nm", h)
+                .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
+        }
         validate_pads(&owner, &fp.pads)
             .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
         if !fp.courtyard.is_empty() {
@@ -727,12 +771,18 @@ pub fn validate_board_ir_pins(ir: &BoardIr, path: &Path) -> Result<(), String> {
         }
         validate_models(&owner, &fp.models)
             .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
+        validate_keepouts(&owner, &fp.keepouts)
+            .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
         validate_pin_types_for_footprint("footprint", name, fp, &fp.pin_types)
             .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
         validate_graphics(&format!("footprint '{name}'"), &fp.graphics)
             .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
     }
     for p in &ir.placements {
+        if let Some(h) = p.height_nm {
+            validate_height_nm(&format!("placement '{}'", p.refdes), "height_nm", h)
+                .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
+        }
         if p.footprint.trim().is_empty() {
             return Err(format!(
                 "board IR '{}' placement '{}' has empty footprint",

@@ -305,6 +305,7 @@ fn erc_partial_annotation_dnp_copper_unconnected_and_order_invariance() {
         models: vec![],
         pin_types: BTreeMap::new(),
         pin_names: BTreeMap::new(),
+        height_nm: None,
     };
     let spec = BoardSpec {
         name: "edge_cases".into(),
@@ -565,6 +566,7 @@ pin_types = { "1" = "in" }
                 models: vec![],
                 pin_types: BTreeMap::from([("1".into(), PinType::In)]),
                 pin_names: BTreeMap::new(),
+                height_nm: None,
             },
         )]),
         ..Default::default()

@@ -426,6 +426,7 @@ fn footprint_lib_errors_precedence_and_path_traversal_guards() {
                 pin_count: 3,
                 pin_types: Default::default(),
                 pin_names: BTreeMap::new(),
+                height_nm: None,
             },
         )]),
         placements: vec![Placement {

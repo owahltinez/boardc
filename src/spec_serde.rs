@@ -161,9 +161,9 @@ pub(crate) fn deserialize_footprints<'de, D: serde::Deserializer<'de>>(
         if let Some(map) = val.as_object_mut()
             && !map.contains_key("kind")
             && !map.is_empty()
-            && map
-                .keys()
-                .all(|k| k == "pin_types" || k == "courtyard" || k == "pin_names")
+            && map.keys().all(|k| {
+                k == "pin_types" || k == "courtyard" || k == "pin_names" || k == "height_nm"
+            })
         {
             map.insert("kind".into(), serde_json::Value::String("lib".into()));
         }

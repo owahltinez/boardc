@@ -655,6 +655,7 @@ mod tests {
             graphics: Vec::new(),
             keepouts: Vec::new(),
             models: Vec::new(),
+            height_nm: None,
             pin_types: BTreeMap::new(),
             pin_labels: Default::default(),
         };

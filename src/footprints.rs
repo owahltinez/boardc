@@ -85,22 +85,30 @@ fn bga_row_name(row: usize) -> String {
 
 /// Parametric IPC-7351B two-terminal chip footprint (`0201`, `0402`, `0603`, `0805`, `1206`, `1210`, `2010`, `2512`).
 pub fn chip_2pin(package: &str) -> Result<FootprintDef, String> {
-    let (pad_w, pad_h, center_x, body_w, body_h, crtyd_margin) = match package {
-        "0201" => (300_000, 320_000, 280_000, 600_000, 300_000, 150_000),
-        "0402" => (500_000, 560_000, 480_000, 1_000_000, 500_000, 150_000),
-        "0603" => (800_000, 900_000, 750_000, 1_600_000, 800_000, 250_000),
-        "0805" => (1_000_000, 1_300_000, 950_000, 2_000_000, 1_250_000, 250_000),
+    let (pad_w, pad_h, center_x, body_w, body_h, crtyd_margin, height_nm) = match package {
+        "0201" => (
+            300_000, 320_000, 280_000, 600_000, 300_000, 150_000, 300_000,
+        ),
+        "0402" => (
+            500_000, 560_000, 480_000, 1_000_000, 500_000, 150_000, 450_000,
+        ),
+        "0603" => (
+            800_000, 900_000, 750_000, 1_600_000, 800_000, 250_000, 600_000,
+        ),
+        "0805" => (
+            1_000_000, 1_300_000, 950_000, 2_000_000, 1_250_000, 250_000, 800_000,
+        ),
         "1206" => (
-            1_100_000, 1_750_000, 1_450_000, 3_200_000, 1_600_000, 250_000,
+            1_100_000, 1_750_000, 1_450_000, 3_200_000, 1_600_000, 250_000, 850_000,
         ),
         "1210" => (
-            1_100_000, 2_650_000, 1_450_000, 3_200_000, 2_500_000, 250_000,
+            1_100_000, 2_650_000, 1_450_000, 3_200_000, 2_500_000, 250_000, 1_000_000,
         ),
         "2010" => (
-            1_300_000, 2_650_000, 2_250_000, 5_000_000, 2_500_000, 250_000,
+            1_300_000, 2_650_000, 2_250_000, 5_000_000, 2_500_000, 250_000, 850_000,
         ),
         "2512" => (
-            1_400_000, 3_350_000, 2_850_000, 6_300_000, 3_200_000, 250_000,
+            1_400_000, 3_350_000, 2_850_000, 6_300_000, 3_200_000, 250_000, 850_000,
         ),
         other => return Err(format!("unsupported 2-pin chip package '{other}'")),
     };
@@ -137,6 +145,7 @@ pub fn chip_2pin(package: &str) -> Result<FootprintDef, String> {
         graphics,
         keepouts: Vec::new(),
         models: Vec::new(),
+        height_nm: Some(height_nm),
         pin_types: BTreeMap::new(),
         pin_labels: Default::default(),
     })
@@ -199,6 +208,7 @@ pub fn bga(
         graphics,
         keepouts: Vec::new(),
         models: Vec::new(),
+        height_nm: Some(1_200_000),
         pin_types: BTreeMap::new(),
         pin_labels: Default::default(),
     })
@@ -275,6 +285,7 @@ pub fn qfn(
         graphics,
         keepouts: Vec::new(),
         models: Vec::new(),
+        height_nm: Some(900_000),
         pin_types: BTreeMap::new(),
         pin_labels: Default::default(),
     })
@@ -339,6 +350,7 @@ pub fn sot23(pin_count: usize) -> Result<FootprintDef, String> {
         graphics,
         keepouts: Vec::new(),
         models: Vec::new(),
+        height_nm: Some(1_100_000),
         pin_types: BTreeMap::new(),
         pin_labels: Default::default(),
     })
@@ -470,6 +482,11 @@ pub fn pin_header_grid(
         graphics,
         keepouts: Vec::new(),
         models: Vec::new(),
+        height_nm: Some(if pitch_nm <= 1_500_000 {
+            5_000_000
+        } else {
+            8_500_000
+        }),
         pin_types: BTreeMap::new(),
         pin_labels: Default::default(),
     })

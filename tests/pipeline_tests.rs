@@ -3160,6 +3160,7 @@ fn repair_max_vias_rollback_no_trade_and_reroute_scope() {
             Pt::new(mm(16.0), mm(16.5)),
             Pt::new(mm(10.0), mm(16.5)),
         ],
+        max_height_nm: None,
     });
     push_tracks(
         &mut t2_board,
@@ -3582,6 +3583,7 @@ fn repair_fixes_pre_routed_plane_pour_split_and_preserves_keepouts() {
             Pt::new(mm(28.0), mm(25.0)),
             Pt::new(mm(26.0), mm(25.0)),
         ],
+        max_height_nm: None,
     });
     let orig_keepouts = board.keepouts.clone();
     // Pre-route SIG_A with a single unlocked via at (15.0, 14.6) inside the VDDCORE bridge neck.
@@ -3928,6 +3930,7 @@ fn repair_rolls_back_cleanly_when_unlocked_pour_blocker_has_no_detour() {
                 Pt::new(mm(31.0), mm(14.35)),
                 Pt::new(mm(-1.0), mm(14.35)),
             ],
+            max_height_nm: None,
         },
         Keepout {
             kind: KeepoutKind::Via,
@@ -3938,6 +3941,7 @@ fn repair_rolls_back_cleanly_when_unlocked_pour_blocker_has_no_detour() {
                 Pt::new(mm(31.0), mm(27.0)),
                 Pt::new(mm(-1.0), mm(27.0)),
             ],
+            max_height_nm: None,
         },
         Keepout {
             kind: KeepoutKind::Via,
@@ -3948,6 +3952,7 @@ fn repair_rolls_back_cleanly_when_unlocked_pour_blocker_has_no_detour() {
                 Pt::new(mm(14.75), mm(14.85)),
                 Pt::new(mm(-1.0), mm(14.85)),
             ],
+            max_height_nm: None,
         },
         Keepout {
             kind: KeepoutKind::Via,
@@ -3958,6 +3963,7 @@ fn repair_rolls_back_cleanly_when_unlocked_pour_blocker_has_no_detour() {
                 Pt::new(mm(31.0), mm(14.85)),
                 Pt::new(mm(15.25), mm(14.85)),
             ],
+            max_height_nm: None,
         },
     ]);
     let orig_keepouts = board.keepouts.clone();
@@ -4463,6 +4469,7 @@ via_at_smd = true
                 Pt::new(mm(23.0), mm(20.0)),
                 Pt::new(mm(13.0), mm(20.0)),
             ],
+            max_height_nm: None,
         },
         Keepout {
             kind: KeepoutKind::Track,
@@ -4473,6 +4480,7 @@ via_at_smd = true
                 Pt::new(mm(36.0), mm(13.0)),
                 Pt::new(mm(0.0), mm(13.0)),
             ],
+            max_height_nm: None,
         },
     ]);
     push_tracks(
@@ -4778,6 +4786,7 @@ fn rect_keepout(kind: KeepoutKind, layers: &[&str], lo: (f64, f64), hi: (f64, f6
             Pt::new(mm(hi.0), mm(hi.1)),
             Pt::new(mm(lo.0), mm(hi.1)),
         ],
+        max_height_nm: None,
     }
 }
 

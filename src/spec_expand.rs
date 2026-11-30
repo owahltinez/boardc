@@ -11,7 +11,8 @@ use crate::ir::{
 use crate::spec::BoardSpec;
 use crate::spec_serde::deserialize_nets;
 use crate::spec_validate::{
-    validate_diff_pairs, validate_impedance_rules, validate_net_names, validate_nets,
+    validate_diff_pairs, validate_height_nm, validate_impedance_rules, validate_net_names,
+    validate_nets,
 };
 
 const MAX_SUBCIRCUIT_DEPTH: usize = 32;
@@ -267,6 +268,13 @@ fn validate_subcircuits(spec: &BoardSpec) -> Result<(), String> {
                 return Err(format!(
                     "subcircuit '{name}' contains a placement with empty refdes"
                 ));
+            }
+            if let Some(h) = pl.height_nm {
+                validate_height_nm(
+                    &format!("subcircuit '{name}' placement '{r}'"),
+                    "height_nm",
+                    h,
+                )?;
             }
             if !seen_refs.insert(r) {
                 return Err(format!(

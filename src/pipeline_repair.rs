@@ -1987,6 +1987,7 @@ mask_to_copper_nm = 200000
                 graphics: Vec::new(),
                 keepouts: Vec::new(),
                 models: Vec::new(),
+                height_nm: None,
                 pin_types: Default::default(),
                 pin_labels: Default::default(),
             },
@@ -2018,6 +2019,7 @@ mask_to_copper_nm = 200000
                 Pt::new(mm(21.0), mm(30.0)),
                 Pt::new(mm(19.0), mm(30.0)),
             ],
+            max_height_nm: None,
         });
         board.pours.push(PourSpec {
             name: "GND_B".into(),

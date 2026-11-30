@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use crate::drc_constraints::{cap_proximity_dist, is_passive_component};
-use crate::drc_layout::{keepout_matches_layer, keepout_matches_side};
+use crate::drc_layout::keepout_matches_layer;
 use crate::drc_scene::{BoardEdgeIndex, KeepoutItem, collect_pads, compute_max_clearance};
 use crate::geom::{
     EPS_NM, GridQueryScratch, SpatialGrid, courtyard_world_polygon, local_to_board,
@@ -17,7 +17,7 @@ use crate::place::{
     CapProximityStatus, MovedPart, PlaceOptions, PlaceReport, UnresolvablePlacement,
 };
 use crate::poly_index::indexed_shape_edge_clearance;
-use crate::shapes::ResolvedShape;
+use crate::shapes::{ResolvedShape, placement_height_envelope};
 
 struct LocalPadTemplate {
     net: String,
@@ -34,6 +34,7 @@ struct LocalKeepoutTemplate {
     layers: Vec<String>,
     local_poly: Vec<Pt>,
     local_bbox: BBoxNm,
+    max_height_nm: Option<Nm>,
 }
 
 struct RotTemplate {
@@ -65,6 +66,8 @@ struct PlacedEntry {
     cy_bbox: BBoxNm,
     pads: Vec<PlacedPad>,
     is_passive: bool,
+    height_nm: Option<Nm>,
+    dnp: bool,
 }
 
 struct BgaShadowEntry {
@@ -124,7 +127,7 @@ fn build_placed_entry(
 ) -> PlacedEntry {
     let fp = board.footprints.get(&pl.footprint);
     let cy = fp
-        .map(|f| courtyard_world_polygon(f, pl))
+        .and_then(|f| placement_height_envelope(f, pl))
         .unwrap_or_default();
     let cy_bbox = BBoxNm::from_pts(&cy);
     let pads = fp
@@ -159,6 +162,8 @@ fn build_placed_entry(
         cy_bbox,
         pads,
         is_passive: is_passive_component(board, &pl.refdes, &pl.footprint),
+        height_nm: board.effective_placement_height_nm(pl),
+        dnp: pl.dnp,
     }
 }
 
@@ -190,7 +195,7 @@ fn build_rot_templates(
                 side: pl.side,
                 ..pl.clone()
             };
-            let local_cy = courtyard_world_polygon(fp, &tmp);
+            let local_cy = placement_height_envelope(fp, &tmp).unwrap_or_default();
             let local_cy_bbox = BBoxNm::from_pts(&local_cy);
             let mut local_pads_bbox = None;
             let mut local_edge_pads_bbox = None;
@@ -242,6 +247,7 @@ fn build_rot_templates(
                             .collect(),
                         local_poly,
                         local_bbox,
+                        max_height_nm: ko.max_height_nm,
                     }
                 })
                 .collect();
@@ -260,6 +266,7 @@ fn build_rot_templates(
 
 fn append_footprint_keepouts(
     board: &BoardIr,
+    pl_idx: usize,
     pl: &Placement,
     out: &mut Vec<KeepoutItem>,
     grid: &mut SpatialGrid,
@@ -281,6 +288,7 @@ fn append_footprint_keepouts(
         let idx = out.len();
         out.push(KeepoutItem {
             label: format!("{}.keepout#{i}", pl.refdes),
+            owner_pl_idx: Some(pl_idx),
             kind: ko.kind,
             layers: ko
                 .layers
@@ -290,6 +298,7 @@ fn append_footprint_keepouts(
             poly: world,
             bbox,
             shape,
+            max_height_nm: ko.max_height_nm,
         });
         grid.insert(idx, bbox);
     }
@@ -307,11 +316,13 @@ fn collect_static_keepouts(board: &BoardIr) -> (Vec<KeepoutItem>, SpatialGrid) {
         let idx = out.len();
         out.push(KeepoutItem {
             label: format!("keepout#{i}"),
+            owner_pl_idx: None,
             kind: ko.kind,
             layers: ko.layers.clone(),
             poly: ko.poly.clone(),
             bbox,
             shape,
+            max_height_nm: ko.max_height_nm,
         });
         grid.insert(idx, bbox);
     }
@@ -523,7 +534,25 @@ impl PlacedIndex {
             }
         }
         self.placed.push(entry);
-        append_footprint_keepouts(board, pl, &mut self.keepouts, &mut self.keepout_grid);
+        append_footprint_keepouts(
+            board,
+            pl_idx,
+            pl,
+            &mut self.keepouts,
+            &mut self.keepout_grid,
+        );
+    }
+}
+
+fn keepout_blocks_placement(
+    kind: KeepoutKind,
+    max_height_nm: Option<Nm>,
+    dnp: bool,
+    height_nm: Option<Nm>,
+) -> bool {
+    match max_height_nm {
+        None => kind.blocks_placement(),
+        Some(max_h) => !dnp && height_nm.is_some_and(|h| h > max_h),
     }
 }
 
@@ -543,6 +572,7 @@ struct LegalizeCtx<'a> {
 impl LegalizeCtx<'_> {
     fn is_candidate_legal(
         &mut self,
+        pl_idx: usize,
         pl: &Placement,
         is_passive: bool,
         pos: Pt,
@@ -602,18 +632,16 @@ impl LegalizeCtx<'_> {
                 }
             }
 
+            let eff_h = self.board.effective_placement_height_nm(pl);
             self.index
                 .keepout_grid
                 .query_with(cy_bb, self.scratch, self.cands);
             for &ki in self.cands.iter() {
                 let ko = &self.index.keepouts[ki];
-                if ko.kind.blocks_placement()
-                    && keepout_matches_side(&ko.layers, pl.side)
+                if keepout_blocks_placement(ko.kind, ko.max_height_nm, pl.dnp, eff_h)
+                    && self.board.keepout_matches_side(&ko.layers, pl.side)
                     && cy_bb.intersects(ko.bbox)
-                    && !ko
-                        .label
-                        .strip_prefix(&pl.refdes)
-                        .is_some_and(|rest| rest.starts_with('.'))
+                    && ko.owner_pl_idx != Some(pl_idx)
                 {
                     let cya = resolve_cya(&mut cya_buf, &tmpl.local_cy, pos);
                     if polys_overlap_area(cya, &ko.poly) > 0.0 {
@@ -733,10 +761,7 @@ impl LegalizeCtx<'_> {
                 let ko = &self.index.keepouts[ki];
                 if !ko.kind.blocks_pads()
                     || !pads_bb.intersects(ko.bbox)
-                    || ko
-                        .label
-                        .strip_prefix(&pl.refdes)
-                        .is_some_and(|rest| rest.starts_with('.'))
+                    || ko.owner_pl_idx == Some(pl_idx)
                 {
                     continue;
                 }
@@ -770,13 +795,18 @@ impl LegalizeCtx<'_> {
         for own_ko in &tmpl.local_keepouts {
             let ko_poly = translate_pts(&own_ko.local_poly, pos);
             let ko_bb = translate_bbox(own_ko.local_bbox, pos);
-            if own_ko.kind.blocks_placement() {
+            if own_ko.kind.blocks_placement() || own_ko.max_height_nm.is_some() {
                 self.index
                     .placed_cy_grid
                     .query_with(ko_bb, self.scratch, self.cands);
                 for &pi in self.cands.iter() {
                     let other = &self.index.placed[pi];
-                    if keepout_matches_side(&own_ko.layers, other.side)
+                    if keepout_blocks_placement(
+                        own_ko.kind,
+                        own_ko.max_height_nm,
+                        other.dnp,
+                        other.height_nm,
+                    ) && self.board.keepout_matches_side(&own_ko.layers, other.side)
                         && ko_bb.intersects(other.cy_bbox)
                         && polys_overlap_area(&ko_poly, &other.cy) > 0.0
                     {
@@ -1215,7 +1245,8 @@ pub(crate) fn legalize_placement(
             .iter()
             .position(|t| rot_eq(t.rot_deg, pl.rot_deg))
             .unwrap_or(0);
-        let seed_legal = ctx.is_candidate_legal(&pl, is_passive, pl.pos, &templates[seed_tmpl_idx]);
+        let seed_legal =
+            ctx.is_candidate_legal(idx, &pl, is_passive, pl.pos, &templates[seed_tmpl_idx]);
 
         if !has_cap_rules && seed_legal {
             index.record(board, idx, &pl, &cu_layers);
@@ -1232,7 +1263,7 @@ pub(crate) fn legalize_placement(
 
         let mut eval_candidate =
             |pos: Pt, tmpl: &RotTemplate, best: &mut Option<(bool, f64, Pt, f64)>| {
-                if !ctx.is_candidate_legal(&pl, is_passive, pos, tmpl) {
+                if !ctx.is_candidate_legal(idx, &pl, is_passive, pos, tmpl) {
                     return;
                 }
                 let mut cap_violated = false;
@@ -1429,6 +1460,7 @@ courtyard_clearance_nm = 150000
                 graphics: Vec::new(),
                 keepouts: Vec::new(),
                 models: Vec::new(),
+                height_nm: None,
                 pin_types: Default::default(),
                 pin_labels: Default::default(),
             },
@@ -1461,6 +1493,7 @@ courtyard_clearance_nm = 150000
                 graphics: Vec::new(),
                 keepouts: Vec::new(),
                 models: Vec::new(),
+                height_nm: None,
                 pin_types: Default::default(),
                 pin_labels: Default::default(),
             },
@@ -1490,6 +1523,7 @@ courtyard_clearance_nm = 150000
                 graphics: Vec::new(),
                 keepouts: Vec::new(),
                 models: Vec::new(),
+                height_nm: None,
                 pin_types: Default::default(),
                 pin_labels: Default::default(),
             },

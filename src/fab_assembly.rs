@@ -1,9 +1,10 @@
 use std::fmt::Write as _;
 
-use crate::geom::{local_to_board, pad_copper_layers, pad_query_bbox, remap_layer_for_side};
-use crate::ir::{BBoxNm, BoardIr, FootprintDef, Graphic, PadKind, Placement, Pt, Side};
-use crate::shapes::{pad_drill_world_shape, pad_to_world_shape};
-use crate::stroke_text::text_graphic_segments;
+use crate::geom::{local_to_board, pad_copper_layers, remap_layer_for_side};
+use crate::ir::{BBoxNm, BoardIr, FootprintDef, PadKind, Placement, Pt, Side};
+use crate::shapes::{
+    fp_pads_local_bbox, pad_drill_world_shape, pad_to_world_shape, push_graphic_local_pts,
+};
 use crate::svg::{
     begin_svg, board_svg_bounds, poly_path_d, render_drill_svg, render_graphic_svg,
     render_shape_svg, sanitize_margin_mm, svg_pt, write_board_outline, xml_escape,
@@ -28,43 +29,11 @@ pub(crate) fn has_bottom_assembly(board: &BoardIr) -> bool {
         .any(|g| matches!(g.layer(), "B.Fab" | "B.CrtYd"))
 }
 
-fn push_graphic_local_pts(g: &Graphic, pts: &mut Vec<Pt>) {
-    match g {
-        Graphic::Line { a, b, .. } => {
-            pts.push(*a);
-            pts.push(*b);
-        }
-        Graphic::Rect { min, max, .. } => {
-            pts.push(*min);
-            pts.push(*max);
-        }
-        Graphic::Circle { center, radius, .. } => {
-            if *radius > 0 {
-                pts.push(Pt::new(center.x - *radius, center.y - *radius));
-                pts.push(Pt::new(center.x + *radius, center.y + *radius));
-            }
-        }
-        Graphic::Poly { verts, .. } => pts.extend_from_slice(verts),
-        Graphic::Text { pos, .. } => {
-            if let Some((segs, _)) = text_graphic_segments(g)
-                && !segs.is_empty()
-            {
-                for (a, b) in segs {
-                    pts.push(a);
-                    pts.push(b);
-                }
-            } else {
-                pts.push(*pos);
-            }
-        }
-    }
-}
-
 fn fp_layer_graphics_bbox(fp: &FootprintDef, pl_side: Side, target_layer: &str) -> Option<BBoxNm> {
     let mut pts = Vec::new();
     for g in &fp.graphics {
         if remap_layer_for_side(g.layer(), pl_side) == target_layer {
-            push_graphic_local_pts(g, &mut pts);
+            push_graphic_local_pts(g, &mut pts, true);
         }
     }
     (!pts.is_empty()).then(|| BBoxNm::from_pts(&pts))
@@ -77,18 +46,6 @@ fn fp_courtyard_local_bbox(fp: &FootprintDef, pl_side: Side, crtyd_layer: &str) 
         (Some(a), Some(b)) => Some(a.union(b)),
         (a, b) => a.or(b),
     }
-}
-
-fn fp_pads_local_bbox(fp: &FootprintDef) -> Option<BBoxNm> {
-    let origin = Placement::default();
-    let mut iter = fp.pads.iter().map(|p| {
-        pad_query_bbox(
-            pad_to_world_shape(p, &origin, 8).bbox(),
-            pad_drill_world_shape(p, &origin).as_ref(),
-        )
-    });
-    let first = iter.next()?;
-    Some(iter.fold(first, BBoxNm::union))
 }
 
 fn fp_assembly_local_bbox(

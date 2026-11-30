@@ -54,6 +54,7 @@ fn pad_fp_layer(dia_mm: f64, layer: &str) -> FootprintSpec {
         models: Vec::new(),
         pin_types: Default::default(),
         pin_names: BTreeMap::new(),
+        height_nm: None,
     }
 }
 
@@ -116,6 +117,7 @@ fn qspi_board() -> BoardIr {
             row_pitch_nm: None,
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
 
@@ -292,6 +294,7 @@ fn tight_obstacles_flip_side_and_shrink_amplitude_without_drc_violation() {
             models: Vec::new(),
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
 
@@ -363,6 +366,7 @@ fn tight_obstacles_flip_side_and_shrink_amplitude_without_drc_violation() {
             kind: KeepoutKind::Track,
             layers: vec!["F.Cu".into()],
             poly: rect_pts(3.0, 16.25, 21.0, 20.0),
+            max_height_nm: None,
         }],
         vias: vec![Via {
             net: "WALL_TOP".into(),
@@ -650,6 +654,7 @@ fn interior_contacts_preserve_connectivity_and_zero_open_net() {
             models: Vec::new(),
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
 
@@ -843,11 +848,13 @@ fn small_deficit_mid_obstacle_and_short_span_monotone() {
                 kind: KeepoutKind::Track,
                 layers: vec!["F.Cu".into()],
                 poly: rect_pts(9.0, 10.2, 11.0, 15.0),
+                max_height_nm: None,
             },
             Keepout {
                 kind: KeepoutKind::Track,
                 layers: vec!["F.Cu".into()],
                 poly: rect_pts(9.0, 5.0, 11.0, 9.8),
+                max_height_nm: None,
             },
         ],
         constraints: Constraints {
@@ -1304,6 +1311,7 @@ fn tune_match_groups_respects_mask_to_copper() {
             models: Vec::new(),
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
 

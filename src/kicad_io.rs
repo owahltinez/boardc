@@ -139,6 +139,7 @@ pub(crate) fn parse_footprint_node(
             graphics,
             keepouts,
             models,
+            height_nm: None,
             pin_types: BTreeMap::new(),
             pin_labels: Default::default(),
         },
@@ -426,5 +427,6 @@ pub(crate) fn parse_keepout_zone(node: &SExp, layer_norm: Option<Side>) -> Optio
         kind,
         layers: parse_layers_list(node, layer_norm),
         poly,
+        max_height_nm: None,
     })
 }

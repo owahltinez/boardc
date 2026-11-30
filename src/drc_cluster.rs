@@ -18,6 +18,7 @@ fn is_local_item(item: &str) -> bool {
         && !item.starts_with("diff_pair:")
         && !item.starts_with("impedance:")
         && !item.starts_with("plane:")
+        && !item.starts_with("board_max_")
         && !item.contains(".keepout")
 }
 
@@ -99,6 +100,9 @@ fn build_action_hint(
             format!("Move silkscreen {root_item} inward from board/cutout edge")
         }
         ViolationKind::Keepout => format!("Move {root_item}{net_suffix} outside keepout area"),
+        ViolationKind::HeightClearance => {
+            format!("Move {root_item} outside Z-height limit or use a lower-profile package")
+        }
         ViolationKind::ViaAtSmd => format!("Offset via {root_item}{net_suffix} outside SMD pad"),
         ViolationKind::CourtyardOverlap | ViolationKind::BgaShadow => {
             format!("Separate {root_item} from overlapping placement")

@@ -47,6 +47,7 @@ fn custom_fp(pads: Vec<PadDef>) -> FootprintSpec {
         models: Vec::new(),
         pin_types: Default::default(),
         pin_names: BTreeMap::new(),
+        height_nm: None,
     }
 }
 
@@ -124,6 +125,7 @@ fn build_2layer_board() -> BoardIr {
             package: "0603".into(),
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     footprints.insert(
@@ -135,6 +137,7 @@ fn build_2layer_board() -> BoardIr {
             ep_nm: 0,
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
 
@@ -226,6 +229,7 @@ fn route_4layer_board_ir_with_inner_planes_clean_drc() {
             package: "0603".into(),
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     let mut nets = BTreeMap::new();
@@ -446,6 +450,7 @@ fn length_constraints_propagate_to_viahop() {
             package: "0603".into(),
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     let mut net_classes = BTreeMap::new();
@@ -566,6 +571,7 @@ fn preflight_catches_courtyard_cap_proximity_pinched_zone_and_sealed_bga_fast() 
             package: "0603".into(),
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     footprints.insert(
@@ -577,6 +583,7 @@ fn preflight_catches_courtyard_cap_proximity_pinched_zone_and_sealed_bga_fast() 
             ball_dia_nm: mm(0.3),
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     footprints.insert("PAD".into(), term_fp(mm(0.4), &["F.Cu"]));
@@ -649,11 +656,13 @@ fn preflight_catches_courtyard_cap_proximity_pinched_zone_and_sealed_bga_fast() 
                 kind: KeepoutKind::Copper,
                 layers: vec!["B.Cu".into()],
                 poly: rect_pts(6.5, 7.2, 7.5, 9.38),
+                max_height_nm: None,
             },
             Keepout {
                 kind: KeepoutKind::Copper,
                 layers: vec!["B.Cu".into()],
                 poly: rect_pts(6.5, 9.62, 7.5, 11.8),
+                max_height_nm: None,
             },
         ],
         pours: vec![PourSpec {
@@ -769,6 +778,7 @@ fn preflight_catches_edge_keepout_blocked_net_and_fixed_violation() {
                 kind: KeepoutKind::All,
                 layers: Vec::new(),
                 poly: rect_pts(8.3, 3.3, 9.7, 4.7),
+                max_height_nm: None,
             },
         ],
         pours: Vec::new(),
@@ -854,6 +864,7 @@ fn regression_ignore_and_reroute_preserve_unlocked_copper_and_copper_keepout_all
             kind: KeepoutKind::Copper,
             layers: vec!["F.Cu".into()],
             poly: rect_pts(6.0, 2.0, 14.0, 14.0),
+            max_height_nm: None,
         }],
         tracks: vec![gnd_track.clone()],
         rules: DesignRules::default(),
@@ -971,6 +982,7 @@ fn route_outer_layer_mask_to_copper_bga_and_same_net() {
                 kind: KeepoutKind::All,
                 layers: vec!["B.Cu".into()],
                 poly: rect_pts(0.0, 0.0, 12.0, 8.0),
+                max_height_nm: None,
             }],
             rules: DesignRules {
                 track_width_nm: um(200.0),
@@ -1072,16 +1084,19 @@ fn route_inner_layer_and_unmasked_pad_do_not_inflate_clearance() {
                 kind: KeepoutKind::Track,
                 layers: vec!["F.Cu".into(), "B.Cu".into()],
                 poly: rect_pts(0.0, 3.0, 10.0, 5.0),
+                max_height_nm: None,
             },
             Keepout {
                 kind: KeepoutKind::Track,
                 layers: vec!["In1.Cu".into()],
                 poly: rect_pts(0.0, 3.0, 4.6, 5.0),
+                max_height_nm: None,
             },
             Keepout {
                 kind: KeepoutKind::Track,
                 layers: vec!["In1.Cu".into()],
                 poly: rect_pts(5.4, 3.0, 10.0, 5.0),
+                max_height_nm: None,
             },
         ],
         rules: DesignRules {
@@ -1131,6 +1146,7 @@ fn route_bottom_side_bga_and_dense_4layer_bga_with_mask_to_copper() {
             ball_dia_nm: mm(0.23),
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     footprints.insert("TERM".into(), term_fp(mm(0.3), &["F.Cu", "F.Mask"]));
@@ -1288,21 +1304,25 @@ fn route_mask_guards_cover_untented_via_npth_rect_and_per_pad_margin() {
                 kind: KeepoutKind::Track,
                 layers: vec!["B.Cu".into()],
                 poly: rect_pts(0.0, 0.0, 14.0, 10.0),
+                max_height_nm: None,
             },
             Keepout {
                 kind: KeepoutKind::Track,
                 layers: vec!["F.Cu".into()],
                 poly: rect_pts(0.0, 0.0, 14.0, 4.8),
+                max_height_nm: None,
             },
             Keepout {
                 kind: KeepoutKind::Track,
                 layers: vec!["F.Cu".into()],
                 poly: rect_pts(0.0, 6.2, 14.0, 10.0),
+                max_height_nm: None,
             },
             Keepout {
                 kind: KeepoutKind::Track,
                 layers: vec!["F.Cu".into()],
                 poly: rect_pts(4.3, 5.75, 7.7, 6.2),
+                max_height_nm: None,
             },
         ],
         rules: DesignRules {
@@ -1484,11 +1504,13 @@ fn route_via_clearance_overrides_respect_mask_to_copper() {
                 kind: KeepoutKind::All,
                 layers: vec!["F.Cu".into(), "B.Cu".into()],
                 poly: rect_pts(0.0, 0.0, 14.0, 4.4),
+                max_height_nm: None,
             },
             Keepout {
                 kind: KeepoutKind::All,
                 layers: vec!["F.Cu".into(), "B.Cu".into()],
                 poly: rect_pts(0.0, 6.2, 14.0, 10.0),
+                max_height_nm: None,
             },
         ],
         rules: DesignRules {
@@ -1606,11 +1628,13 @@ fn route_mask_solder_mask_defined_zero_m2c_roundrect_and_poly() {
                     kind: KeepoutKind::Track,
                     layers: vec!["B.Cu".into()],
                     poly: rect_pts(0.0, 0.0, 14.0, 8.0),
+                    max_height_nm: None,
                 },
                 Keepout {
                     kind: KeepoutKind::Track,
                     layers: vec!["F.Cu".into()],
                     poly: rect_pts(0.0, 0.0, 14.0, 3.8),
+                    max_height_nm: None,
                 },
             ],
             rules: DesignRules {
@@ -2060,16 +2084,19 @@ fn route_bridge_circumscribes_roundrect_pads_to_match_exact_drc() {
                 kind: KeepoutKind::Track,
                 layers: vec!["B.Cu".into()],
                 poly: rect_pts(0.0, 0.0, 14.0, 10.0),
+                max_height_nm: None,
             },
             Keepout {
                 kind: KeepoutKind::Track,
                 layers: vec!["F.Cu".into()],
                 poly: rect_pts(0.0, 0.0, 14.0, 4.9),
+                max_height_nm: None,
             },
             Keepout {
                 kind: KeepoutKind::Track,
                 layers: vec!["F.Cu".into()],
                 poly: rect_pts(0.0, 5.7, 14.0, 10.0),
+                max_height_nm: None,
             },
         ],
         rules: DesignRules {

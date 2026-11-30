@@ -60,6 +60,7 @@ fn two_pin_hdr(pitch_nm: i64) -> FootprintSpec {
         models: Vec::new(),
         pin_types: BTreeMap::new(),
         pin_names: BTreeMap::new(),
+        height_nm: None,
     }
 }
 
@@ -276,6 +277,7 @@ fn same_layer_coupled_routing_around_obstacle_passes_full_drc() {
             Pt::new(mm(22.0), mm(15.5)),
             Pt::new(mm(18.0), mm(15.5)),
         ],
+        max_height_nm: None,
     });
     spec.constraints.diff_pairs.push(DiffPairRule {
         name: "PAIR0".into(),
@@ -343,6 +345,7 @@ fn multilayer_coupled_routing_with_symmetric_vias_passes_full_drc() {
             Pt::new(mm(22.0), mm(20.0)),
             Pt::new(mm(18.0), mm(20.0)),
         ],
+        max_height_nm: None,
     });
     spec.constraints.diff_pairs.push(DiffPairRule {
         name: "ML_PAIR".into(),
@@ -871,6 +874,7 @@ fn y_offset_constrained_and_wide_pitch_pairs_route_cleanly() {
             kind: KeepoutKind::Track,
             layers: vec!["F.Cu".into()],
             poly,
+            max_height_nm: None,
         });
     }
     spec.constraints.diff_pairs.push(DiffPairRule {
@@ -922,6 +926,7 @@ fn y_offset_constrained_and_wide_pitch_pairs_route_cleanly() {
             Pt::new(mm(28.0), mm(18.0)),
             Pt::new(mm(22.0), mm(18.0)),
         ],
+        max_height_nm: None,
     });
     wide_spec.constraints.diff_pairs.push(DiffPairRule {
         name: "WIDE".into(),
@@ -1092,6 +1097,7 @@ fn multilayer_tight_gap_large_via_to_track_and_tht_drill_passes_drc() {
             models: Vec::new(),
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     spec.placements.push(Placement {
@@ -1122,6 +1128,7 @@ fn multilayer_tight_gap_large_via_to_track_and_tht_drill_passes_drc() {
             Pt::new(mm(16.0), mm(24.0)),
             Pt::new(mm(12.0), mm(24.0)),
         ],
+        max_height_nm: None,
     });
     spec.constraints.diff_pairs.push(DiffPairRule {
         name: "TIGHT_VT".into(),

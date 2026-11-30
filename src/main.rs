@@ -24,6 +24,7 @@ use boardc::place::{
 use boardc::preflight::run_preflight;
 use boardc::route::{RouteOptions, route_board_ir};
 use boardc::schematic::render_schematic_svg;
+use boardc::step::{MAX_HEIGHT_NM, StepOptions, export_board_step};
 use boardc::svg::{SvgOptions, SvgView, render_board_svg, write_board_svgs};
 use boardc::tune::{TuneOptions, tune_match_groups, validate_tune_targets};
 use boardc::verify::{VerifyReport, verify_fab_outputs};
@@ -230,6 +231,29 @@ enum Command {
         /// Emit text drill report (<name>-drl.rpt).
         #[arg(long)]
         drill_report: bool,
+        /// Emit 3D STEP AP214 assembly (<name>.step).
+        #[arg(long)]
+        step: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export 3D mechanical STEP AP214 (ISO 10303-21) model of the PCB and populated components.
+    Step {
+        input: PathBuf,
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Exclude plated and non-plated pad drill holes from the PCB solid.
+        #[arg(long)]
+        no_drills: bool,
+        /// Include through-hole via barrels as drill holes in the PCB solid.
+        #[arg(long)]
+        vias: bool,
+        /// Include DNP placements in the 3D STEP assembly.
+        #[arg(long)]
+        include_dnp: bool,
+        /// Fallback component height in millimeters for parts without height_nm.
+        #[arg(long, allow_negative_numbers = true)]
+        default_height_mm: Option<f64>,
         #[arg(long)]
         json: bool,
     },
@@ -298,6 +322,7 @@ fn sample_spec() -> BoardSpec {
             "C_0402".into(),
             FootprintSpec::Chip2Pin {
                 package: "0402".into(),
+                height_nm: None,
                 pin_types: BTreeMap::new(),
                 pin_names: BTreeMap::new(),
             },
@@ -309,6 +334,7 @@ fn sample_spec() -> BoardSpec {
                 pitch_nm: mm(0.5),
                 body_nm: mm(3.0),
                 ep_nm: mm(1.6),
+                height_nm: None,
                 pin_types: BTreeMap::new(),
                 pin_names: BTreeMap::new(),
             },
@@ -782,6 +808,7 @@ fn run(cli: Cli) -> Result<(), String> {
             assembly,
             drill_map,
             drill_report,
+            step,
             json,
         } => {
             let ir = load_board_input(&input)?;
@@ -798,6 +825,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     assembly,
                     drill_map,
                     drill_report,
+                    step,
                     auto_refdes: resolved_auto_refdes,
                     refdes_stroke_nm,
                 },
@@ -823,6 +851,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 if let Some(ref p) = manifest.drill_report {
                     extras.push_str(&format!(", drill_report={}", p.display()));
                 }
+                if let Some(ref p) = manifest.step_file {
+                    extras.push_str(&format!(", step={}", p.display()));
+                }
                 println!(
                     "Fab exported to '{}': {} gerbers, {} drills, job={}, BOM={}, CPL={}{extras}",
                     out.display(),
@@ -831,6 +862,56 @@ fn run(cli: Cli) -> Result<(), String> {
                     manifest.gbrjob.display(),
                     manifest.bom_csv.display(),
                     manifest.cpl_csv.display()
+                );
+            }
+            Ok(())
+        }
+        Command::Step {
+            input,
+            out,
+            no_drills,
+            vias,
+            include_dnp,
+            default_height_mm,
+            json,
+        } => {
+            let default_height_nm = match default_height_mm {
+                Some(v) => {
+                    if !v.is_finite() || v <= 0.0 {
+                        return Err(format!("--default-height-mm ({v}) must be finite and > 0"));
+                    }
+                    let h = mm(v);
+                    if !(1..=MAX_HEIGHT_NM).contains(&h) {
+                        return Err(format!(
+                            "--default-height-mm ({v}) converts to {h} nm outside (0, {MAX_HEIGHT_NM}]"
+                        ));
+                    }
+                    Some(h)
+                }
+                None => None,
+            };
+            let ir = load_board_input(&input)?;
+            let summary = export_board_step(
+                &ir,
+                &out,
+                &StepOptions {
+                    include_drills: !no_drills,
+                    include_vias: vias,
+                    include_dnp,
+                    default_height_nm,
+                },
+            )?;
+            if json {
+                print_json(&summary, "StepSummary")?;
+            } else {
+                println!(
+                    "STEP exported to '{}': {} board solid(s), {} cutout(s), {} drill(s), {} component(s) ({} skipped)",
+                    out.display(),
+                    summary.board_solids,
+                    summary.cutout_count,
+                    summary.drill_count,
+                    summary.component_count,
+                    summary.skipped_components
                 );
             }
             Ok(())

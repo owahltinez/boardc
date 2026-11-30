@@ -236,6 +236,7 @@ impl PourHotspot {
                         kind: KeepoutKind::Via,
                         layers: vec![layer.clone()],
                         poly: circle_poly(*pos, oct_r, 8),
+                        max_height_nm: None,
                     });
                 }
                 PourBlocker::Track {
@@ -258,6 +259,7 @@ impl PourHotspot {
                             kind: KeepoutKind::Track,
                             layers: vec![layer.clone()],
                             poly: capsule_poly(sa, sb, half_w, 8),
+                            max_height_nm: None,
                         });
                     }
                 }

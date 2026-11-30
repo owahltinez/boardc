@@ -38,6 +38,7 @@ fn make_4layer_board() -> BoardIr {
             package: "0402".into(),
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     footprints.insert(
@@ -49,6 +50,7 @@ fn make_4layer_board() -> BoardIr {
             ep_nm: mm(1.4),
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     footprints.insert(
@@ -60,6 +62,7 @@ fn make_4layer_board() -> BoardIr {
             row_pitch_nm: None,
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     footprints.insert(
@@ -81,6 +84,7 @@ fn make_4layer_board() -> BoardIr {
             graphics: Vec::new(),
             keepouts: Vec::new(),
             models: Vec::new(),
+            height_nm: None,
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
         },
@@ -582,6 +586,7 @@ fn regression_cw_poly_mask_expands_and_blind_via_splits_drill_file() {
             graphics: Vec::new(),
             keepouts: Vec::new(),
             models: Vec::new(),
+            height_nm: None,
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
         },
@@ -1275,6 +1280,7 @@ fn silkscreen_exact_mask_clipping_and_cli_subtract_soldermask() {
             graphics: Vec::new(),
             keepouts: Vec::new(),
             models: Vec::new(),
+            height_nm: None,
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
         },
@@ -1298,6 +1304,7 @@ fn silkscreen_exact_mask_clipping_and_cli_subtract_soldermask() {
             graphics: Vec::new(),
             keepouts: Vec::new(),
             models: Vec::new(),
+            height_nm: None,
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
         },
@@ -1324,6 +1331,7 @@ fn silkscreen_exact_mask_clipping_and_cli_subtract_soldermask() {
             graphics: Vec::new(),
             keepouts: Vec::new(),
             models: Vec::new(),
+            height_nm: None,
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
         },
@@ -1866,6 +1874,7 @@ fn footprint_graphic_text_and_rotated_bottom_silk_coordinates() {
             ],
             keepouts: Vec::new(),
             models: Vec::new(),
+            height_nm: None,
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
         },

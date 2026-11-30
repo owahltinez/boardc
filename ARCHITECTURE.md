@@ -32,11 +32,12 @@
 - `src/preflight.rs`: Sub-second pre-routing feasibility gate combining courtyard/keepout/edge/cap-proximity/zone-choke checks with `viahop::run_preflight`.
 - `src/place.rs`: Deterministic placement legalizer (courtyards, keepouts, edge clearance, opposite-side BGA shadow, `cap_proximity` targets) and power-via / thermal-array solver (landing in target planes without sealing BGA rows or pinching pours).
 - `src/pipeline.rs`: Staged compiler (`place -> power-via -> preflight -> route -> zones -> drc -> fab/svg`) with content-hash stage caching in `.boardc-cache/`.
-- `src/fab.rs`: Native RS-274X/Gerber X2 (`gerber-types`), Excellon drills (separate PTH, NPTH, and blind/buried span `.drl` files), BOM CSV, and JLCPCB CPL CSV (explicit bottom mirroring + rotation offsets).
+- `src/fab.rs`: Native RS-274X/Gerber X2 (`gerber-types`), Excellon drills (separate PTH, NPTH, and blind/buried span `.drl` files), BOM CSV, JLCPCB CPL CSV (explicit bottom mirroring + rotation offsets), and optional 3D STEP export (`--step`).
+- `src/step.rs`, `src/step_brep.rs`, `src/step_writer.rs`: Zero-dependency ISO 10303-21 STEP AP214 3D B-Rep solid and assembly exporter (PCB substrate with cutouts and analytic circular/slotted drill holes, plus Top/Bottom component extrusions from `height_nm`).
 - `src/svg.rs`, `src/schematic.rs`, `src/schematic_extract.rs`, `src/schematic_layout.rs`: Zero-dependency 2D SVG renderer for copper layers, board outline, pads/vias/pours, DRC hotspot overlays, and visual schematic SVGs (`SvgView::Schematic`) with subcircuit grouping, orthogonal local-net routing, and net flags.
 - `src/kicad_export.rs`: Pure-file `.kicad_pcb` + `.kicad_pro` exporter (exposing `boardc export-kicad`).
 - `src/verify.rs`: Independent pure-Rust verification engine: re-parses generated Gerbers via `gerber_parser` + Excellon parser, validates bounds, drills, polarity, and netlist connectivity/shorts with zero subprocesses.
-- `src/main.rs`: CLI (`boardc build`, `preflight`, `place`, `route`, `tune`, `zones`, `erc`, `drc`, `impedance`, `fab`, `svg`, `schematic`, `verify`, `import-kicad`, `export-kicad`, `dump-spec`, `skill`).
+- `src/main.rs`: CLI (`boardc build`, `preflight`, `place`, `route`, `tune`, `zones`, `erc`, `drc`, `impedance`, `fab`, `step`, `svg`, `schematic`, `verify`, `import-kicad`, `export-kicad`, `dump-spec`, `skill`).
 
 ## 3. Verification Philosophy (No Bug-Compatibility)
 - Never require exact polygon vertex parity with KiCad or emulate KiCad quirks, and never shell out to external EDA binaries.

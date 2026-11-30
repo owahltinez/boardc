@@ -68,6 +68,7 @@ fn two_pad_fp(name: &str, kind: PadKind, mask: bool) -> FootprintDef {
         models: Vec::new(),
         pin_types: BTreeMap::new(),
         pin_labels: BTreeMap::new(),
+        height_nm: None,
     }
 }
 

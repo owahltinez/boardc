@@ -551,6 +551,8 @@ pub struct FootprintDef {
     pub keepouts: Vec<Keepout>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<Model3d>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_nm: Option<Nm>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pin_types: BTreeMap<String, PinType>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -593,6 +595,8 @@ pub struct Placement {
     pub exclude_from_pos: bool,
     #[serde(default)]
     pub cpl_rotation_offset_deg: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_nm: Option<Nm>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -604,6 +608,7 @@ pub enum KeepoutKind {
     Via,
     Track,
     Placement,
+    Height,
     Custom {
         tracks: bool,
         vias: bool,
@@ -658,6 +663,8 @@ pub struct Keepout {
     #[serde(default)]
     pub layers: Vec<String>,
     pub poly: Vec<Pt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_height_nm: Option<Nm>,
 }
 
 fn default_true() -> bool {
@@ -916,6 +923,10 @@ pub struct DesignRules {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub silk_to_edge_nm: Option<Nm>,
     pub paste_margin_nm: Nm,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_top_height_nm: Option<Nm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bottom_height_nm: Option<Nm>,
 }
 
 impl Default for DesignRules {
@@ -941,6 +952,8 @@ impl Default for DesignRules {
             silk_to_mask_nm: None,
             silk_to_edge_nm: None,
             paste_margin_nm: 0,
+            max_top_height_nm: None,
+            max_bottom_height_nm: None,
         }
     }
 }
@@ -1160,6 +1173,37 @@ impl BoardIr {
 
     pub fn pofv_enabled(&self) -> bool {
         self.stackup.pofv || self.rules.via_at_smd
+    }
+
+    pub fn effective_placement_height_nm(&self, pl: &Placement) -> Option<Nm> {
+        pl.height_nm.or_else(|| {
+            self.footprints
+                .get(&pl.footprint)
+                .and_then(|fp| fp.height_nm)
+        })
+    }
+
+    pub fn keepout_matches_side(&self, layers: &[String], side: Side) -> bool {
+        if layers.is_empty() {
+            return true;
+        }
+        let outer = match side {
+            Side::Top => self.layers.first(),
+            Side::Bottom => (self.layers.len() > 1)
+                .then(|| self.layers.last())
+                .flatten(),
+        }
+        .filter(|l| l.side.is_none_or(|s| s == side))
+        .map(|l| l.name.as_str());
+        layers.iter().any(|l| {
+            l == "*.Cu"
+                || l == side.cu_layer()
+                || outer == Some(l.as_str())
+                || self
+                    .layers
+                    .iter()
+                    .any(|ld| ld.name == *l && ld.side == Some(side))
+        })
     }
 
     /// Resolves `(copper_layer_name, thickness_nm)` and dielectric thicknesses (in nm) top-to-bottom.

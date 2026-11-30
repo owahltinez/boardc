@@ -129,6 +129,7 @@ fn keepout_circle(kind: KeepoutKind, layer: &str, dia_nm: Nm) -> Keepout {
         kind,
         layers: vec![layer.into()],
         poly: circle_poly(Pt::new(0, 0), r_circ, 24),
+        max_height_nm: None,
     }
 }
 
@@ -246,6 +247,7 @@ pub fn soic(
         graphics,
         keepouts: Vec::new(),
         models: Vec::new(),
+        height_nm: Some(1_750_000),
         pin_types: BTreeMap::new(),
         pin_labels: Default::default(),
     })
@@ -319,6 +321,7 @@ pub fn lqfp(
         graphics,
         keepouts: Vec::new(),
         models: Vec::new(),
+        height_nm: Some(1_600_000),
         pin_types: BTreeMap::new(),
         pin_labels: Default::default(),
     })
@@ -400,6 +403,7 @@ pub fn mounting_hole(
         graphics,
         keepouts,
         models: Vec::new(),
+        height_nm: Some(0),
         pin_types: BTreeMap::new(),
         pin_labels: Default::default(),
     })
@@ -441,6 +445,7 @@ pub fn fiducial(pad_dia_nm: Nm, mask_dia_nm: Nm) -> Result<FootprintDef, String>
         graphics: vec![fab_circle(mask_dia_nm / 2)],
         keepouts: vec![keepout_circle(ko_kind, "F.Cu", mask_dia_nm)],
         models: Vec::new(),
+        height_nm: Some(0),
         pin_types: BTreeMap::new(),
         pin_labels: Default::default(),
     })

@@ -630,6 +630,7 @@ fn standalone_silk_to_mask_check_across_all_new_footprints() {
                 package: pkg.into(),
                 pin_types: BTreeMap::new(),
                 pin_names: BTreeMap::new(),
+                height_nm: None,
             },
         );
     }
@@ -642,6 +643,7 @@ fn standalone_silk_to_mask_check_across_all_new_footprints() {
             lead_span_nm: mm(6.0),
             ep_width_nm: 0,
             ep_height_nm: 0,
+            height_nm: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
         },
@@ -655,6 +657,7 @@ fn standalone_silk_to_mask_check_across_all_new_footprints() {
             lead_span_nm: mm(6.4),
             ep_width_nm: mm(2.4),
             ep_height_nm: mm(3.5),
+            height_nm: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
         },
@@ -669,6 +672,7 @@ fn standalone_silk_to_mask_check_across_all_new_footprints() {
             ep_nm: 0,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     footprints.insert(
@@ -680,6 +684,7 @@ fn standalone_silk_to_mask_check_across_all_new_footprints() {
             row_pitch_nm: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
 
@@ -731,6 +736,7 @@ fn plated_mounting_hole_with_keepout_routes_pours_and_blocks_other_parts() {
             keepout_dia_nm: Some(mm(7.5)),
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     footprints.insert(
@@ -739,6 +745,7 @@ fn plated_mounting_hole_with_keepout_routes_pours_and_blocks_other_parts() {
             package: "0603".into(),
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
 
@@ -917,6 +924,7 @@ fn soic_lqfp_pin1_dots_and_flush_edge_silk_clearance() {
             package: "0402".into(),
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     footprints.insert(
@@ -928,6 +936,7 @@ fn soic_lqfp_pin1_dots_and_flush_edge_silk_clearance() {
             lead_span_nm: mm(6.0),
             ep_width_nm: 0,
             ep_height_nm: 0,
+            height_nm: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
         },
@@ -942,6 +951,7 @@ fn soic_lqfp_pin1_dots_and_flush_edge_silk_clearance() {
             ep_nm: 0,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
 
@@ -1108,6 +1118,7 @@ fn fiducial_circumscribed_keepout_clears_pour_without_chord_sag() {
         FootprintSpec::Fiducial {
             pad_dia_nm: mm(1.0),
             mask_dia_nm: mm(2.0),
+            height_nm: None,
         },
     );
     let center = Pt::new(mm(10.0), mm(10.0));
@@ -1191,6 +1202,7 @@ fn distinct_adjacent_nets_bottom_side_and_kicad_roundtrip() {
             lead_span_nm: mm(6.0),
             ep_width_nm: 0,
             ep_height_nm: 0,
+            height_nm: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
         },
@@ -1205,6 +1217,7 @@ fn distinct_adjacent_nets_bottom_side_and_kicad_roundtrip() {
             ep_nm: mm(3.5),
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     footprints.insert(
@@ -1216,6 +1229,7 @@ fn distinct_adjacent_nets_bottom_side_and_kicad_roundtrip() {
             row_pitch_nm: Some(mm(2.54)),
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     footprints.insert(
@@ -1226,6 +1240,7 @@ fn distinct_adjacent_nets_bottom_side_and_kicad_roundtrip() {
             keepout_dia_nm: Some(mm(7.0)),
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
+            height_nm: None,
         },
     );
     footprints.insert(
@@ -1233,6 +1248,7 @@ fn distinct_adjacent_nets_bottom_side_and_kicad_roundtrip() {
         FootprintSpec::Fiducial {
             pad_dia_nm: mm(1.0),
             mask_dia_nm: mm(2.0),
+            height_nm: None,
         },
     );
 

@@ -155,11 +155,13 @@ pub(crate) struct PourItem<'a> {
 
 pub(crate) struct KeepoutItem {
     pub label: String,
+    pub owner_pl_idx: Option<usize>,
     pub kind: KeepoutKind,
     pub layers: Vec<String>,
     pub poly: Vec<Pt>,
     pub shape: ResolvedShape,
     pub bbox: BBoxNm,
+    pub max_height_nm: Option<Nm>,
 }
 
 pub(crate) struct DrcGrids<'a> {
@@ -559,14 +561,16 @@ pub(crate) fn collect_keepouts(board: &BoardIr) -> Vec<KeepoutItem> {
         let shape = ResolvedShape::polygon(ko.poly.clone());
         out.push(KeepoutItem {
             label: format!("keepout#{i}"),
+            owner_pl_idx: None,
             kind: ko.kind,
             layers: ko.layers.clone(),
             poly: ko.poly.clone(),
             bbox: shape.bbox(),
             shape,
+            max_height_nm: ko.max_height_nm,
         });
     }
-    for pl in &board.placements {
+    for (pl_idx, pl) in board.placements.iter().enumerate() {
         let Some(fp) = board.footprints.get(&pl.footprint) else {
             continue;
         };
@@ -582,6 +586,7 @@ pub(crate) fn collect_keepouts(board: &BoardIr) -> Vec<KeepoutItem> {
             let shape = ResolvedShape::polygon(world.clone());
             out.push(KeepoutItem {
                 label: format!("{}.keepout#{i}", pl.refdes),
+                owner_pl_idx: Some(pl_idx),
                 kind: ko.kind,
                 layers: ko
                     .layers
@@ -591,6 +596,7 @@ pub(crate) fn collect_keepouts(board: &BoardIr) -> Vec<KeepoutItem> {
                 poly: world,
                 bbox: shape.bbox(),
                 shape,
+                max_height_nm: ko.max_height_nm,
             });
         }
     }

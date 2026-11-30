@@ -8,7 +8,7 @@ use crate::geom::{
     polygon_to_polygon_dist, rotate_pt, segment_to_polygon_dist, segment_to_polygon_edge_dist,
     segment_to_segment_dist,
 };
-use crate::ir::{BBoxNm, FootprintDef, Nm, PadDef, PadShape, Placement, Pt};
+use crate::ir::{BBoxNm, FootprintDef, Graphic, Nm, PadDef, PadShape, Placement, Pt};
 
 const DEFAULT_ARC_SEGS: usize = 16;
 
@@ -508,31 +508,96 @@ pub fn pad_world_polygon(pad: &PadDef, pl: &Placement, arc_segs: usize) -> Vec<P
 
 /// Resolves a footprint courtyard to world-space CCW polygon coordinates.
 pub fn courtyard_world_polygon(fp: &FootprintDef, pl: &Placement) -> Vec<Pt> {
-    let local = if !fp.courtyard.is_empty() {
-        fp.courtyard.clone()
-    } else {
-        let mut pts = Vec::new();
-        let identity = Placement::default();
-        for pad in &fp.pads {
-            let b = pad_query_bbox(
-                pad_to_world_shape(pad, &identity, 8).bbox(),
-                pad_drill_world_shape(pad, &identity).as_ref(),
-            );
-            pts.push(Pt::new(b.min_x, b.min_y));
-            pts.push(Pt::new(b.max_x, b.max_y));
+    if !fp.courtyard.is_empty() {
+        let mut world: Vec<Pt> = fp
+            .courtyard
+            .iter()
+            .map(|&p| local_to_board(p, pl.pos.x, pl.pos.y, pl.rot_deg, pl.side))
+            .collect();
+        ensure_ccw(&mut world);
+        return world;
+    }
+    let b = fp_pads_local_bbox(fp)
+        .unwrap_or(BBoxNm::new(0, 0, 0, 0))
+        .expand(250_000);
+    local_bbox_world_rect(b, pl)
+}
+
+pub(crate) fn fp_pads_local_bbox(fp: &FootprintDef) -> Option<BBoxNm> {
+    let origin = Placement::default();
+    let mut iter = fp.pads.iter().map(|p| {
+        pad_query_bbox(
+            pad_to_world_shape(p, &origin, 8).bbox(),
+            pad_drill_world_shape(p, &origin).as_ref(),
+        )
+    });
+    let first = iter.next()?;
+    Some(iter.fold(first, BBoxNm::union))
+}
+
+pub(crate) fn push_graphic_local_pts(g: &Graphic, pts: &mut Vec<Pt>, include_text: bool) {
+    match g {
+        Graphic::Line { a, b, .. } => {
+            pts.push(*a);
+            pts.push(*b);
         }
-        let b = BBoxNm::from_pts(&pts).expand(250_000);
-        vec![
-            Pt::new(b.min_x, b.min_y),
-            Pt::new(b.max_x, b.min_y),
-            Pt::new(b.max_x, b.max_y),
-            Pt::new(b.min_x, b.max_y),
-        ]
-    };
-    let mut world: Vec<Pt> = local
-        .into_iter()
-        .map(|p| local_to_board(p, pl.pos.x, pl.pos.y, pl.rot_deg, pl.side))
-        .collect();
+        Graphic::Rect { min, max, .. } => {
+            pts.push(*min);
+            pts.push(*max);
+        }
+        Graphic::Circle { center, radius, .. } if *radius > 0 => {
+            pts.push(Pt::new(center.x - *radius, center.y - *radius));
+            pts.push(Pt::new(center.x + *radius, center.y + *radius));
+        }
+        Graphic::Poly { verts, .. } => pts.extend_from_slice(verts),
+        Graphic::Text { pos, .. } if include_text => {
+            if let Some((segs, _)) = crate::stroke_text::text_graphic_segments(g)
+                && !segs.is_empty()
+            {
+                for (a, b) in segs {
+                    pts.push(a);
+                    pts.push(b);
+                }
+            } else {
+                pts.push(*pos);
+            }
+        }
+        Graphic::Circle { .. } | Graphic::Text { .. } => {}
+    }
+}
+
+pub(crate) fn fp_fab_local_bbox(fp: &FootprintDef) -> Option<BBoxNm> {
+    let mut pts = Vec::new();
+    for g in &fp.graphics {
+        if g.layer() == "F.Fab" {
+            push_graphic_local_pts(g, &mut pts, false);
+        }
+    }
+    if pts.is_empty() {
+        return None;
+    }
+    let bb = BBoxNm::from_pts(&pts);
+    (bb.min_x < bb.max_x && bb.min_y < bb.max_y).then_some(bb)
+}
+
+pub(crate) fn placement_height_envelope(fp: &FootprintDef, pl: &Placement) -> Option<Vec<Pt>> {
+    if !fp.courtyard.is_empty() || !fp.pads.is_empty() {
+        Some(courtyard_world_polygon(fp, pl))
+    } else {
+        fp_fab_local_bbox(fp).map(|bb| local_bbox_world_rect(bb, pl))
+    }
+}
+
+pub(crate) fn local_bbox_world_rect(bb: BBoxNm, pl: &Placement) -> Vec<Pt> {
+    let mut world: Vec<Pt> = [
+        Pt::new(bb.min_x, bb.min_y),
+        Pt::new(bb.max_x, bb.min_y),
+        Pt::new(bb.max_x, bb.max_y),
+        Pt::new(bb.min_x, bb.max_y),
+    ]
+    .into_iter()
+    .map(|p| local_to_board(p, pl.pos.x, pl.pos.y, pl.rot_deg, pl.side))
+    .collect();
     ensure_ccw(&mut world);
     world
 }

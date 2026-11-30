@@ -532,6 +532,7 @@ mod tests {
                     Pt::new(x + 400_000, 10_000_000),
                     Pt::new(x, 10_000_000),
                 ],
+                max_height_nm: None,
             });
         }
         board.footprints.insert(
@@ -557,6 +558,7 @@ mod tests {
                 graphics: Vec::new(),
                 keepouts: Vec::new(),
                 models: Vec::new(),
+                height_nm: None,
                 pin_types: Default::default(),
                 pin_labels: Default::default(),
             },
