@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 
 use crate::geom::{local_to_board, pad_copper_layers, remap_layer_for_side};
-use crate::ir::{BBoxNm, BoardIr, FootprintDef, PadKind, Placement, Pt, Side};
+use crate::ir::{BBoxNm, BoardIr, FootprintDef, Graphic, PadKind, Placement, Pt, Side, nm_to_mm};
 use crate::shapes::{
     fp_pads_local_bbox, pad_drill_world_shape, pad_to_world_shape, push_graphic_local_pts,
 };
@@ -37,7 +37,32 @@ fn fp_layer_graphics_bbox(fp: &FootprintDef, pl_side: Side, target_layer: &str) 
             push_graphic_local_pts(g, &mut pts, true);
         }
     }
-    (!pts.is_empty()).then(|| BBoxNm::from_pts(&pts))
+    if pts.is_empty() {
+        return None;
+    }
+    let bb = BBoxNm::from_pts(&pts);
+    (bb.min_x < bb.max_x && bb.min_y < bb.max_y).then_some(bb)
+}
+
+fn fab_max_stroke_mm(fp: &FootprintDef, pl_side: Side, fab_layer: &str) -> f64 {
+    fp.graphics
+        .iter()
+        .filter(|g| remap_layer_for_side(g.layer(), pl_side) == fab_layer)
+        .filter_map(|g| match g {
+            Graphic::Line { width, .. } => Some(*width),
+            Graphic::Rect {
+                width, fill: false, ..
+            }
+            | Graphic::Circle {
+                width, fill: false, ..
+            }
+            | Graphic::Poly {
+                width, fill: false, ..
+            } => Some(*width),
+            _ => None,
+        })
+        .max()
+        .map_or(0.0, |w| nm_to_mm(w.max(50_000)))
 }
 
 fn fp_courtyard_local_bbox(fp: &FootprintDef, pl_side: Side, crtyd_layer: &str) -> Option<BBoxNm> {
@@ -54,11 +79,14 @@ fn fp_assembly_local_bbox(
     pl_side: Side,
     fab_layer: &str,
     crtyd_layer: &str,
-) -> BBoxNm {
-    fp_layer_graphics_bbox(fp, pl_side, fab_layer)
-        .or_else(|| fp_courtyard_local_bbox(fp, pl_side, crtyd_layer))
+) -> (BBoxNm, f64) {
+    if let Some(bb) = fp_layer_graphics_bbox(fp, pl_side, fab_layer) {
+        return (bb, fab_max_stroke_mm(fp, pl_side, fab_layer));
+    }
+    let bb = fp_courtyard_local_bbox(fp, pl_side, crtyd_layer)
         .or_else(|| fp_pads_local_bbox(fp))
-        .unwrap_or(FALLBACK_FP_BBOX)
+        .unwrap_or(FALLBACK_FP_BBOX);
+    (bb, 0.0)
 }
 
 fn fp_dnp_local_bbox(
@@ -68,7 +96,7 @@ fn fp_dnp_local_bbox(
     crtyd_layer: &str,
 ) -> BBoxNm {
     fp_courtyard_local_bbox(fp, pl_side, crtyd_layer)
-        .unwrap_or_else(|| fp_assembly_local_bbox(fp, pl_side, fab_layer, crtyd_layer))
+        .unwrap_or_else(|| fp_assembly_local_bbox(fp, pl_side, fab_layer, crtyd_layer).0)
 }
 
 fn local_bbox_svg_corners(lb: BBoxNm, pl: &Placement, mirror_x: bool) -> [(f64, f64); 4] {
@@ -253,33 +281,47 @@ pub(crate) fn render_assembly_svg(board: &BoardIr, side: Side, margin_mm: f64) -
         if pl.side != side || pl.refdes.is_empty() {
             continue;
         }
-        let lb = board
+        let (lb, fab_stroke_mm) = board
             .footprints
             .get(&pl.footprint)
             .map(|fp| fp_assembly_local_bbox(fp, pl.side, fab_layer, crtyd_layer))
-            .unwrap_or(FALLBACK_FP_BBOX);
-        let c = local_bbox_svg_corners(lb, pl, mirror_x);
-        let (min_sx, max_sx, min_sy, max_sy) = c.iter().fold(
-            (
-                f64::INFINITY,
-                f64::NEG_INFINITY,
-                f64::INFINITY,
-                f64::NEG_INFINITY,
-            ),
-            |(x0, x1, y0, y1), &(x, y)| (x0.min(x), x1.max(x), y0.min(y), y1.max(y)),
-        );
-        let sw = (max_sx - min_sx).max(0.5);
-        let sh = (max_sy - min_sy).max(0.5);
+            .unwrap_or((FALLBACK_FP_BBOX, 0.0));
+        // Inset F.Fab centerline by full stroke width so centered RefDes avoids the outline stroke.
+        let lw = (nm_to_mm(lb.width()) - fab_stroke_mm).max(0.1);
+        let lh = (nm_to_mm(lb.height()) - fab_stroke_mm).max(0.1);
+        let rad = pl.rot_deg.to_radians();
+        let (c, s) = (rad.cos().abs(), rad.sin().abs());
+        let (sw, sh) = (lw * c + lh * s, lw * s + lh * c);
         let (cx, cy) = svg_pt(
             local_to_board(lb.center(), pl.pos.x, pl.pos.y, pl.rot_deg, pl.side),
             mirror_x,
         );
         let chars = pl.refdes.chars().count();
         let vertical = sh > sw * 1.4 && chars >= 2;
-        let (text_span, text_cap) = if vertical { (sh, sw) } else { (sw, sh) };
-        let fs = ((text_span * 0.80) / (chars.max(1) as f64 * 0.62))
-            .min(text_cap * 0.68)
-            .clamp(0.30, 1.60);
+        let (ax, ay) = if vertical { (s, c) } else { (c, s) };
+        let char_w = (chars as f64) * 0.62;
+        let fs = ((lw * 0.80) / (char_w * ax + ay))
+            .min((lh * 0.80) / (char_w * ay + ax))
+            .min(if ax > 1e-4 {
+                (lh * 0.68) / ax
+            } else {
+                f64::INFINITY
+            })
+            .min(if ay > 1e-4 {
+                (lw * 0.68) / ay
+            } else {
+                f64::INFINITY
+            })
+            .clamp(0.10, 1.60);
+        let cap_w = |dim: f64, k_w: f64, k_h: f64| {
+            if k_w > 1e-4 {
+                (dim * 0.88 - fs * k_h) / k_w
+            } else {
+                f64::INFINITY
+            }
+        };
+        let max_len = cap_w(lw, ax, ay).min(cap_w(lh, ay, ax)).max(0.02);
+        let est_w = char_w * fs;
         let (fill, strike) = if pl.dnp {
             ("#dc2626", r#" text-decoration="line-through""#)
         } else {
@@ -289,6 +331,12 @@ pub(crate) fn render_assembly_svg(board: &BoardIr, side: Side, margin_mm: f64) -
             out,
             r#"  <text x="{cx:.4}" y="{cy:.4}" fill="{fill}" font-size="{fs:.4}"{strike}"#
         );
+        if est_w > max_len {
+            let _ = write!(
+                out,
+                r#" textLength="{max_len:.4}" lengthAdjust="spacingAndGlyphs""#
+            );
+        }
         if vertical {
             let _ = write!(out, r#" transform="rotate(-90 {cx:.4} {cy:.4})""#);
         }

@@ -5,6 +5,7 @@ use crate::schematic::{NetMeta, NetRole, PinSide, SchComponent, SchGroup, SchPin
 pub(crate) const STUB_LEN: f64 = 24.0;
 pub(crate) const PIN_ROW_H: f64 = 22.0;
 pub(crate) const FIRST_PIN_Y: f64 = 58.0;
+pub(crate) const BOLD10_CHAR_W: f64 = 7.2;
 const BOX_HDR_H: f64 = 48.0;
 const TRACK_STEP: f64 = 12.0;
 const ALLEY_STEP: f64 = 18.0;
@@ -48,31 +49,24 @@ fn pin_inside_len(p: &SchPin) -> usize {
 
 fn pin_outside_ext(p: &SchPin, nets: &BTreeMap<String, NetMeta>) -> f64 {
     let num_w = (p.num.chars().count() as f64) * 6.0 + 6.0;
-    match &p.net {
+    let tail = match p.net.as_deref() {
         Some(net) => match nets.get(net) {
-            Some(meta) => match meta.role {
-                NetRole::Ground => STUB_LEN + (net.chars().count() as f64) * 6.8 + 26.0,
-                NetRole::Power => {
-                    let extra = meta.tag.as_deref().map_or(0, |t| t.chars().count() + 3);
-                    STUB_LEN + ((net.chars().count() + extra) as f64) * 6.8 + 26.0
+            Some(meta) => {
+                let chars = net.chars().count();
+                let tag_len = meta.tag.as_deref().map_or(0, |t| t.chars().count() + 3);
+                match meta.role {
+                    NetRole::Ground => (chars as f64) * 7.5 + 30.0,
+                    NetRole::Power => ((chars + tag_len) as f64) * 7.5 + 30.0,
+                    NetRole::GlobalFlag => ((chars + tag_len) as f64) * BOLD10_CHAR_W + 30.0,
+                    NetRole::LocalWired => 18.0,
                 }
-                NetRole::GlobalFlag => {
-                    let extra = meta.tag.as_deref().map_or(0, |t| t.chars().count() + 3);
-                    STUB_LEN + ((net.chars().count() + extra) as f64) * 6.5 + 24.0
-                }
-                NetRole::LocalWired => (STUB_LEN + 18.0).max(num_w + 18.0),
-            },
-            None => STUB_LEN + 16.0,
+            }
+            None => 16.0,
         },
-        None => {
-            STUB_LEN
-                + if p.pin_type == Some(crate::ir::PinType::Nc) {
-                    26.0
-                } else {
-                    12.0
-                }
-        }
-    }
+        None if p.pin_type == Some(crate::ir::PinType::Nc) => 26.0,
+        None => 12.0,
+    };
+    (STUB_LEN + tail).max(num_w + 18.0)
 }
 
 fn measure_comp(c: &SchComponent, nets: &BTreeMap<String, NetMeta>) -> (f64, f64, f64, f64) {
@@ -202,7 +196,7 @@ pub(crate) fn layout_group(
 
     let mut chan_tracks = vec![0usize; cols + 1];
     let mut alley_tracks = vec![0usize; rows];
-    let mut max_half_lw = vec![0.0_f64; cols + 1];
+    let mut chan_pad = vec![8.0_f64; cols + 1];
     let mut net_v_slots: HashMap<(&str, usize), usize> = HashMap::new();
     let mut net_h_slot: HashMap<&str, (usize, usize)> = HashMap::new();
 
@@ -223,8 +217,8 @@ pub(crate) fn layout_group(
             net_v_slots.insert((net.as_str(), ch), tid);
         }
         if used_chans.len() == 1 {
-            let half_lw = ((net.chars().count().max(1) as f64) * 6.2 + 8.0) * 0.5;
-            max_half_lw[used_chans[0]] = max_half_lw[used_chans[0]].max(half_lw);
+            let half_lw = ((net.chars().count().max(1) as f64) * BOLD10_CHAR_W + 8.0) * 0.5;
+            chan_pad[used_chans[0]] = chan_pad[used_chans[0]].max(half_lw + 4.0);
         } else if used_chans.len() > 1 {
             let alley = min_row.min(rows - 1);
             let tid = alley_tracks[alley];
@@ -233,21 +227,13 @@ pub(crate) fn layout_group(
         }
     }
 
-    let left_pad = (max_half_lw[0] - 8.0).max(0.0);
     let chan_w: Vec<f64> = chan_tracks
         .iter()
         .enumerate()
         .map(|(ch, &cnt)| {
             let base = ((cnt.max(1) + 1) as f64) * TRACK_STEP + 8.0;
-            if ch == 0 {
-                base.max(
-                    left_pad + (cnt.saturating_sub(1) as f64) * TRACK_STEP + 8.0 + max_half_lw[0],
-                )
-            } else if ch == cols {
-                base.max(8.0 + (cnt.saturating_sub(1) as f64) * TRACK_STEP + max_half_lw[cols])
-            } else {
-                base
-            }
+            let label_span = 2.0 * chan_pad[ch] + (cnt.saturating_sub(1) as f64) * TRACK_STEP;
+            base.max(label_span)
         })
         .collect();
     let alley_h: Vec<f64> = alley_tracks
@@ -326,8 +312,7 @@ pub(crate) fn layout_group(
         }
 
         let chan_vx = |ch: usize| {
-            let pad = if ch == 0 { left_pad } else { 0.0 };
-            chan_x[ch] + 8.0 + pad + (net_v_slots[&(net.as_str(), ch)] as f64) * TRACK_STEP
+            chan_x[ch] + chan_pad[ch] + (net_v_slots[&(net.as_str(), ch)] as f64) * TRACK_STEP
         };
 
         let mut segments = Vec::new();

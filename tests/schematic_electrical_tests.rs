@@ -1502,7 +1502,7 @@ prefix = "B"
         .unwrap()
         .parse()
         .unwrap();
-    let half_w = ("A_VERY_LONG_OUTER_CHANNEL_LOCAL_NET_NAME_XYZ".len() as f64 * 6.2 + 8.0) * 0.5;
+    let half_w = ("A_VERY_LONG_OUTER_CHANNEL_LOCAL_NET_NAME_XYZ".len() as f64 * 7.2 + 8.0) * 0.5;
     assert!(gx + tx - half_w >= 0.0, "label clipped left edge");
     assert!(gx + tx + half_w <= total_w, "label clipped right edge");
 }
@@ -1568,4 +1568,346 @@ fn drc_multilayer_via_dedup_and_net_b_populated() {
         "single physical via must not double-count"
     );
     assert_eq!(vs[0].net_b, "PWR");
+}
+
+fn svg_attr<'a>(line: &'a str, name: &str) -> &'a str {
+    let pat = format!(" {name}=\"");
+    line.split(&pat).nth(1).unwrap().split('"').next().unwrap()
+}
+
+fn parse_schematic_dims(svg: &str) -> (f64, f64, f64, f64) {
+    let svg_line = svg.lines().find(|l| l.starts_with("<svg ")).unwrap();
+    let vb: Vec<f64> = svg_attr(svg_line, "viewBox")
+        .split_whitespace()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    let w = svg_attr(svg_line, "width")
+        .trim_end_matches("px")
+        .parse()
+        .unwrap();
+    let h = svg_attr(svg_line, "height")
+        .trim_end_matches("px")
+        .parse()
+        .unwrap();
+    (vb[2], vb[3], w, h)
+}
+
+#[test]
+fn schematic_svg_preserves_viewbox_aspect_ratio() {
+    // Tall schematic (139 resistors -> 35 rows) exceeding 3200px height scales width uniformly.
+    let mut tall = base_board(two_layer_stack());
+    tall.footprints
+        .insert("R0603".into(), two_pad_fp("R0603", PadKind::Smd, true));
+    for i in 0..139 {
+        tall.placements.push(Placement {
+            refdes: format!("R{}", i + 1),
+            footprint: "R0603".into(),
+            value: "10k".into(),
+            pos: Pt::new(mm(5.0), mm(5.0)),
+            pin_nets: BTreeMap::from([("1".into(), "VCC".into()), ("2".into(), "GND".into())]),
+            ..Default::default()
+        });
+    }
+    let tall_svg = render_schematic_svg(&tall);
+    let (tvw, tvh, tpw, tph) = parse_schematic_dims(&tall_svg);
+    assert!(
+        tvh > 3200.0,
+        "expected tall viewBox height > 3200, got {tvh}"
+    );
+    assert_eq!(tph, 3200.0);
+    assert_eq!(tpw, (tvw * 3200.0 / tvh).round());
+    assert!(
+        ((tpw / tph) - (tvw / tvh)).abs() < 0.002,
+        "tall aspect mismatch: {tpw}/{tph} vs {tvw}/{tvh}"
+    );
+
+    // Wide schematic exceeding 3200px width scales height uniformly.
+    let mut wide = base_board(two_layer_stack());
+    wide.footprints
+        .insert("R0603".into(), two_pad_fp("R0603", PadKind::Smd, true));
+    let long_net = "WIDE_NET_".to_string() + &"X".repeat(200);
+    for i in 0..4 {
+        wide.placements.push(Placement {
+            refdes: format!("R{}", i + 1),
+            footprint: "R0603".into(),
+            pos: Pt::new(mm(5.0), mm(5.0)),
+            pin_nets: BTreeMap::from([
+                ("1".into(), format!("{long_net}_{i}")),
+                ("2".into(), "GND".into()),
+            ]),
+            ..Default::default()
+        });
+    }
+    let wide_svg = render_schematic_svg(&wide);
+    let (wvw, wvh, wpw, wph) = parse_schematic_dims(&wide_svg);
+    assert!(
+        wvw > 3200.0,
+        "expected wide viewBox width > 3200, got {wvw}"
+    );
+    assert_eq!(wpw, 3200.0);
+    assert!(wph < 3200.0);
+    assert!(
+        ((wpw / wph) - (wvw / wvh)).abs() < 0.002,
+        "wide aspect mismatch: {wpw}/{wph} vs {wvw}/{wvh}"
+    );
+
+    // Small schematic below 640x320 preserves 1:1 viewBox aspect ratio.
+    let small = base_board(two_layer_stack());
+    let small_svg = render_schematic_svg(&small);
+    let (svw, svh, spw, sph) = parse_schematic_dims(&small_svg);
+    assert!(svw < 640.0 && svh < 320.0);
+    assert!((spw - svw).abs() < 1.0 && (sph - svh).abs() < 1.0);
+    assert!(((spw / sph) - (svw / svh)).abs() < 0.003);
+}
+
+#[test]
+fn schematic_dense_sheet_vertical_buses_clear_pin_and_power_labels() {
+    let mut ir = base_board(two_layer_stack());
+    ir.footprints
+        .insert("R0603".into(), two_pad_fp("R0603", PadKind::Smd, true));
+    let mut long_fp = two_pad_fp("R_LONG", PadKind::Smd, true);
+    long_fp.pads[1].name = "PIN_LONG_12".into();
+    ir.footprints.insert("R_LONG".into(), long_fp);
+    ir.nets.insert(
+        "+3V3_DIGITAL_AUX".into(),
+        NetDef {
+            name: "+3V3_DIGITAL_AUX".into(),
+            power_driven: true,
+            voltage_v: Some(3.3),
+            max_current_ma: Some(2500.0),
+            ..Default::default()
+        },
+    );
+    ir.nets.insert(
+        "VCC_CORE_REG".into(),
+        NetDef {
+            name: "VCC_CORE_REG".into(),
+            power_driven: true,
+            voltage_v: Some(1.8),
+            max_current_ma: Some(1200.0),
+            ..Default::default()
+        },
+    );
+
+    // 14 components (4 cols x 4 rows): single-channel, multi-channel, GlobalFlag (4 pins), power/ground, long pin name.
+    let specs: [(&str, &str, &str, &str, &str); 14] = [
+        (
+            "R1",
+            "R0603",
+            "LOC_CH0_LONG_BUS_NAME",
+            "2",
+            "LOC_CH1_LONG_BUS_A",
+        ),
+        (
+            "R2",
+            "R0603",
+            "LOC_CH1_LONG_BUS_B",
+            "2",
+            "LOC_CH2_LONG_BUS_C",
+        ),
+        (
+            "R3",
+            "R0603",
+            "LOC_CH2_LONG_BUS_D",
+            "2",
+            "LOC_CH3_LONG_BUS_E",
+        ),
+        (
+            "R4",
+            "R0603",
+            "LOC_CH3_LONG_BUS_F",
+            "2",
+            "LOC_CH4_LONG_BUS_G",
+        ),
+        (
+            "R5",
+            "R_LONG",
+            "+3V3_DIGITAL_AUX",
+            "PIN_LONG_12",
+            "SPI_CLK_MASTER_BUS",
+        ),
+        ("R6", "R0603", "GND_ANALOG_REF", "2", "SPI_CLK_MASTER_BUS"),
+        ("R7", "R0603", "VCC_CORE_REG", "2", "SPI_CLK_MASTER_BUS"),
+        ("R8", "R0603", "SPI_CLK_MASTER_BUS", "2", "GND_ANALOG_REF"),
+        (
+            "R9",
+            "R0603",
+            "LOC_CH0_LONG_BUS_NAME",
+            "2",
+            "LOC_CH1_LONG_BUS_A",
+        ),
+        (
+            "R10",
+            "R0603",
+            "LOC_CH1_LONG_BUS_B",
+            "2",
+            "LOC_CH2_LONG_BUS_C",
+        ),
+        (
+            "R11",
+            "R0603",
+            "LOC_CH2_LONG_BUS_D",
+            "2",
+            "LOC_CH3_LONG_BUS_E",
+        ),
+        (
+            "R12",
+            "R0603",
+            "LOC_CH3_LONG_BUS_F",
+            "2",
+            "LOC_CH4_LONG_BUS_G",
+        ),
+        (
+            "R13",
+            "R_LONG",
+            "LOC_MULTI_CHAN_BUS",
+            "PIN_LONG_12",
+            "+3V3_DIGITAL_AUX",
+        ),
+        ("R14", "R0603", "VCC_CORE_REG", "2", "LOC_MULTI_CHAN_BUS"),
+    ];
+    for (refdes, fp, net1, p2, net2) in specs {
+        ir.placements.push(Placement {
+            refdes: refdes.into(),
+            footprint: fp.into(),
+            value: "10k".into(),
+            pos: Pt::new(mm(5.0), mm(5.0)),
+            pin_nets: BTreeMap::from([("1".into(), net1.into()), (p2.into(), net2.into())]),
+            ..Default::default()
+        });
+    }
+
+    let svg = render_schematic_svg(&ir);
+    assert!(
+        svg.contains("PIN_LONG_12"),
+        "expected long pin number in SVG"
+    );
+
+    let svg_attr_f64 = |line: &str, name: &str| -> f64 { svg_attr(line, name).parse().unwrap() };
+    let parse_xy = |s: &str| -> (f64, f64) {
+        let (a, b) = s.split_once(',').unwrap();
+        (a.parse().unwrap(), b.parse().unwrap())
+    };
+    let rect_bbox = |line: &str, dx: f64, dy: f64| -> (f64, f64, f64, f64) {
+        let x = dx + svg_attr_f64(line, "x");
+        let y = dy + svg_attr_f64(line, "y");
+        (
+            x,
+            y,
+            x + svg_attr_f64(line, "width"),
+            y + svg_attr_f64(line, "height"),
+        )
+    };
+    let text_bbox = |line: &str, dx: f64, dy: f64| -> (String, f64, f64, f64, f64) {
+        let anc = svg_attr(line, "text-anchor");
+        let fs = svg_attr_f64(line, "font-size");
+        let x = dx + svg_attr_f64(line, "x");
+        let y = dy + svg_attr_f64(line, "y");
+        let txt = line.split('>').nth(1).unwrap().split('<').next().unwrap();
+        let char_w = if line.contains("font-weight=\"700\"") {
+            fs * 0.72
+        } else {
+            fs * 0.62
+        };
+        let w = (txt.chars().count() as f64) * char_w;
+        let (x0, x1) = match anc {
+            "start" => (x, x + w),
+            "end" => (x - w, x),
+            _ => (x - w * 0.5, x + w * 0.5),
+        };
+        (txt.to_string(), x0, y - fs, x1, y + 2.0)
+    };
+
+    #[derive(Clone, Copy)]
+    enum Scope {
+        None,
+        Comp,
+        Wires(f64, f64),
+    }
+
+    let mut scope = Scope::None;
+    let mut flag_count = 0usize;
+    let mut protected: Vec<(String, f64, f64, f64, f64)> = Vec::new();
+    let mut v_segs: Vec<(f64, f64, f64)> = Vec::new();
+    let mut wire_boxes: Vec<(String, f64, f64, f64, f64)> = Vec::new();
+
+    for line in svg.lines() {
+        let t = line.trim();
+        if t.starts_with("<g class=\"component\"") {
+            scope = Scope::Comp;
+        } else if t.contains("id=\"local_wires_0\"") {
+            let tr = svg_attr(t, "transform");
+            let (gx, gy) = parse_xy(tr.trim_start_matches("translate(").trim_end_matches(')'));
+            scope = Scope::Wires(gx, gy);
+        } else if t == "</g>" {
+            scope = Scope::None;
+        } else {
+            match scope {
+                Scope::Comp if t.starts_with("<rect ") => {
+                    let (x0, y0, x1, y1) = rect_bbox(t, 0.0, 0.0);
+                    protected.push(("box".into(), x0, y0, x1, y1));
+                }
+                Scope::Comp if t.starts_with("<polygon ") => {
+                    flag_count += 1;
+                    let (x0, y0, x1, y1) = svg_attr(t, "points")
+                        .split_whitespace()
+                        .map(&parse_xy)
+                        .fold(
+                            (
+                                f64::INFINITY,
+                                f64::INFINITY,
+                                f64::NEG_INFINITY,
+                                f64::NEG_INFINITY,
+                            ),
+                            |(a, b, c, d), (px, py)| (a.min(px), b.min(py), c.max(px), d.max(py)),
+                        );
+                    protected.push(("flag".into(), x0, y0, x1, y1));
+                }
+                Scope::Comp if t.starts_with("<text ") => {
+                    let (txt, x0, y0, x1, y1) = text_bbox(t, 0.0, 0.0);
+                    protected.push((format!("text:{txt}"), x0, y0, x1, y1));
+                }
+                Scope::Wires(gx, gy) if t.starts_with("<path ") => {
+                    let parts: Vec<&str> = svg_attr(t, "d").split_whitespace().collect();
+                    let (x0, y0) = parse_xy(&parts[0][1..]);
+                    let (x1, y1) = parse_xy(&parts[1][1..]);
+                    if (x0 - x1).abs() < 0.01 {
+                        v_segs.push((gx + x0, gy + y0.min(y1), gy + y0.max(y1)));
+                    }
+                }
+                Scope::Wires(gx, gy) if t.starts_with("<rect ") => {
+                    let (x0, y0, x1, y1) = rect_bbox(t, gx, gy);
+                    wire_boxes.push(("wire_rect".into(), x0, y0, x1, y1));
+                }
+                Scope::Wires(gx, gy) if t.starts_with("<text ") => {
+                    let (txt, x0, y0, x1, y1) = text_bbox(t, gx, gy);
+                    wire_boxes.push((format!("wire_text:{txt}"), x0, y0, x1, y1));
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(flag_count > 0, "expected GlobalFlag polygons");
+    assert!(!v_segs.is_empty(), "expected vertical bus segments");
+    assert!(
+        wire_boxes.iter().any(|(k, ..)| k.starts_with("wire_text:")),
+        "expected wire label <text> elements"
+    );
+
+    for &(vx, vy0, vy1) in &v_segs {
+        for (kind, px0, py0, px1, py1) in &protected {
+            assert!(
+                !(vx >= *px0 && vx <= *px1 && vy1 >= *py0 && vy0 <= *py1),
+                "vertical bus at x={vx:.1} ({vy0:.1}..{vy1:.1}) overlaps {kind} ({px0:.1},{py0:.1}..{px1:.1},{py1:.1})"
+            );
+        }
+    }
+    for (wkind, lx0, ly0, lx1, ly1) in &wire_boxes {
+        for (kind, px0, py0, px1, py1) in &protected {
+            assert!(
+                !(lx1 > px0 && lx0 < px1 && ly1 > py0 && ly0 < py1),
+                "{wkind} ({lx0:.1},{ly0:.1}..{lx1:.1},{ly1:.1}) overlaps {kind} ({px0:.1},{py0:.1}..{px1:.1},{py1:.1})"
+            );
+        }
+    }
 }

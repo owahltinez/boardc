@@ -3,7 +3,9 @@ use std::fmt::Write as _;
 
 use crate::ir::{BoardIr, PinType};
 use crate::schematic_extract::{build_electrical_rows, extract_schematic_data};
-use crate::schematic_layout::{FIRST_PIN_Y, PIN_ROW_H, RouteSeg, STUB_LEN, layout_group};
+use crate::schematic_layout::{
+    BOLD10_CHAR_W, FIRST_PIN_Y, PIN_ROW_H, RouteSeg, STUB_LEN, layout_group,
+};
 use crate::svg::xml_escape;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,7 +151,7 @@ fn render_net_flag(
     color: &str,
 ) {
     let full = format_net_label(label, tag);
-    let text_w = (full.chars().count().max(1) as f64) * 6.5 + 14.0;
+    let text_w = (full.chars().count().max(1) as f64) * BOLD10_CHAR_W + 14.0;
     let neck = x + side.dir() * 6.0;
     let far = neck + side.dir() * text_w;
     let (y0, y1, tx, ty, esc) = (
@@ -207,7 +209,7 @@ fn render_wire_routes(out: &mut String, gi: usize, gx: f64, gy: f64, routes: &[R
                 r#"    <circle cx="{jx:.1}" cy="{jy:.1}" r="3.0" fill="{col}" />"#
             );
         }
-        let lw = (r.label.chars().count().max(1) as f64) * 6.2 + 8.0;
+        let lw = (r.label.chars().count().max(1) as f64) * BOLD10_CHAR_W + 8.0;
         let (lx, ly) = r.label_pos;
         let (rx, ry, esc) = (lx - lw * 0.5, ly - 9.5, xml_escape(&r.label));
         let _ = writeln!(
@@ -431,7 +433,8 @@ pub fn render_schematic_svg(board: &BoardIr) -> String {
         comps.len(),
         nets.len()
     );
-    let (px_w, px_h) = (total_w.clamp(640.0, 3200.0), total_h.clamp(320.0, 3200.0));
+    let scale = (3200.0 / total_w.max(total_h)).min(1.0);
+    let (px_w, px_h) = ((total_w * scale).max(1.0), (total_h * scale).max(1.0));
     let (esc_title, esc_sub) = (xml_escape(board.effective_title()), xml_escape(&subtitle));
     let (hx, hy1, hy2) = (margin + 14.0, margin + 24.0, margin + 43.0);
 

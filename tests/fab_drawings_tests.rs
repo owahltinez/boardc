@@ -1017,3 +1017,143 @@ fn roast_regressions_tools_bounds_asymmetric_mirror_and_edge_cases() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn assembly_refdes_scales_inside_0402_and_sod923_outlines() {
+    let spec: BoardSpec = toml::from_str(
+        r#"
+name = "tiny_refdes"
+size_nm = [20000000, 15000000]
+
+[footprints.C_0201]
+kind = "chip2_pin"
+package = "0201"
+
+[footprints.C_0402]
+kind = "chip2_pin"
+package = "0402"
+
+[footprints.SOD923]
+kind = "custom"
+pads = [
+  { name = "1", kind = "smd", shape = { shape = "rect", width = 300000, height = 400000 }, pos = { x = -450000, y = 0 }, layers = ["F.Cu", "F.Mask", "F.Paste"] },
+  { name = "2", kind = "smd", shape = { shape = "rect", width = 300000, height = 400000 }, pos = { x = 450000, y = 0 }, layers = ["F.Cu", "F.Mask", "F.Paste"] },
+]
+graphics = [
+  { kind = "rect", layer = "F.Fab", min = { x = -400000, y = -300000 }, max = { x = 400000, y = 300000 }, width = 50000 },
+]
+
+[footprints.LINE_FAB]
+kind = "custom"
+pads = [
+  { name = "1", kind = "smd", shape = { shape = "rect", width = 500000, height = 500000 }, pos = { x = -500000, y = 0 }, layers = ["F.Cu"] },
+  { name = "2", kind = "smd", shape = { shape = "rect", width = 500000, height = 500000 }, pos = { x = 500000, y = 0 }, layers = ["F.Cu"] },
+]
+graphics = [
+  { kind = "line", layer = "F.Fab", a = { x = -300000, y = 0 }, b = { x = 300000, y = 0 }, width = 100000 },
+]
+
+[[placements]]
+refdes = "SUBMOD_R1"
+footprint = "C_0402"
+pos = { x = 4000000, y = 5000000 }
+rot_deg = 45.0
+
+[[placements]]
+refdes = "SUBMOD_R2"
+footprint = "C_0402"
+pos = { x = 8000000, y = 5000000 }
+rot_deg = 90.0
+
+[[placements]]
+refdes = "SUBMOD_D1"
+footprint = "SOD923"
+pos = { x = 12000000, y = 5000000 }
+
+[[placements]]
+refdes = "SUBMOD_R123456"
+footprint = "C_0201"
+pos = { x = 16000000, y = 5000000 }
+
+[[placements]]
+refdes = "D9"
+footprint = "LINE_FAB"
+pos = { x = 6000000, y = 10000000 }
+
+[[placements]]
+refdes = "SUBMOD_B1"
+footprint = "SOD923"
+pos = { x = 10000000, y = 10000000 }
+side = "bottom"
+"#,
+    )
+    .unwrap();
+    let board = BoardIr::from_spec(&spec).unwrap();
+
+    let top_svg = render_board_svg(
+        &board,
+        None,
+        &SvgOptions {
+            view: SvgView::AssemblyTop,
+            ..Default::default()
+        },
+    );
+    let check_refdes =
+        |svg: &str, refdes: &str, max_span: f64, expect_rot: bool, expect_tl: bool| {
+            let needle = format!(">{refdes}<");
+            let line = svg.lines().find(|l| l.contains(&needle)).unwrap();
+            let fs = parse_attr_f64(line, "font-size");
+            assert!(
+                (0.10..0.30).contains(&fs),
+                "{refdes} font-size {fs} must be in [0.10, 0.30) mm"
+            );
+            assert_eq!(
+                line.contains("rotate(-90"),
+                expect_rot,
+                "{refdes} rotation mismatch: {line}"
+            );
+            let has_tl = line.contains("textLength=\"");
+            if expect_tl {
+                assert!(has_tl, "{refdes} expected textLength attribute: {line}");
+            }
+            let rendered_w = if has_tl {
+                assert!(line.contains("lengthAdjust=\"spacingAndGlyphs\""));
+                parse_attr_f64(line, "textLength")
+            } else {
+                (refdes.chars().count() as f64) * fs * 0.62
+            };
+            assert!(
+                rendered_w <= max_span,
+                "{refdes} width {rendered_w:.4} exceeds {max_span:.4}"
+            );
+            (fs, rendered_w)
+        };
+
+    let (r1_fs, r1_w) = check_refdes(&top_svg, "SUBMOD_R1", 1.0, false, true);
+    let k = std::f64::consts::FRAC_1_SQRT_2;
+    assert!(
+        (r1_w + r1_fs) * k < 0.5,
+        "45-deg SUBMOD_R1 ({r1_w:.4}x{r1_fs:.4}) corners exceed rotated 1.0x0.5 mm 0402 outline"
+    );
+    check_refdes(&top_svg, "SUBMOD_R2", 0.90, true, false);
+    check_refdes(&top_svg, "SUBMOD_D1", 0.75, false, false);
+    check_refdes(&top_svg, "SUBMOD_R123456", 0.50, false, true);
+
+    // Zero-area F.Fab horizontal line falls back to pads (1.5 x 0.5 mm) instead of collapsing to 0.10 mm.
+    let d9_line = top_svg.lines().find(|l| l.contains(">D9<")).unwrap();
+    let d9_fs = parse_attr_f64(d9_line, "font-size");
+    assert!(
+        d9_fs > 0.25,
+        "degenerate line F.Fab must fall back to pads, got font-size {d9_fs}"
+    );
+
+    let bot_svg = render_board_svg(
+        &board,
+        None,
+        &SvgOptions {
+            view: SvgView::AssemblyBottom,
+            ..Default::default()
+        },
+    );
+    check_refdes(&bot_svg, "SUBMOD_B1", 0.75, false, false);
+}
