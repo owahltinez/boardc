@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use crate::drc_connect::disconnected_nets;
 use crate::drc_scene::PadItem;
+use crate::electrical::{ipc2152_min_trace_width_nm, resolve_thermal_context};
 use crate::geom::{EPS_NM, segment_to_segment_dist};
 use crate::ir::{BBoxNm, BoardIr, DiffPairRule, Nm, PadKind, Pt, ResolvedViaSpan, Track, Via};
 use crate::route::RouteOptions;
@@ -71,11 +72,10 @@ enum HopPiece {
 struct PairParams<'a> {
     pos_net: &'a str,
     neg_net: &'a str,
-    width: Nm,
-    gap: Nm,
-    half_pitch_eff: f64,
-    min_miter_leg: Nm,
-    corridor_r: Nm,
+    layer_widths: Vec<Nm>,
+    layer_gaps: Vec<Nm>,
+    max_width: Nm,
+    max_gap: Nm,
     via_dia: Nm,
     via_drill: Nm,
     via_sep: Nm,
@@ -85,12 +85,37 @@ struct PairParams<'a> {
 
 impl<'a> PairParams<'a> {
     #[inline]
-    fn signed_half_pitch(&self) -> f64 {
+    fn width(&self, layer: usize) -> Nm {
+        self.layer_widths[layer]
+    }
+
+    #[inline]
+    fn gap(&self, layer: usize) -> Nm {
+        self.layer_gaps[layer]
+    }
+
+    #[inline]
+    fn half_pitch_eff(&self, layer: usize) -> f64 {
+        (self.width(layer) + self.gap(layer)) as f64 * 0.5 + 2.0
+    }
+
+    #[inline]
+    fn signed_half_pitch(&self, layer: usize) -> f64 {
         if self.pos_on_left {
-            self.half_pitch_eff
+            self.half_pitch_eff(layer)
         } else {
-            -self.half_pitch_eff
+            -self.half_pitch_eff(layer)
         }
+    }
+
+    #[inline]
+    fn min_miter_leg(&self, layer: usize) -> Nm {
+        (2.0 * self.half_pitch_eff(layer) * std::f64::consts::FRAC_PI_8.tan()).ceil() as Nm
+    }
+
+    #[inline]
+    fn corridor_r(&self, layer: usize) -> Nm {
+        ((self.width(layer) + self.gap(layer) + 1) / 2) + self.width(layer) / 2 + 2
     }
 
     #[inline]
@@ -116,10 +141,10 @@ fn diff_via_chains(
     }
     let pos_chain = scene
         .board
-        .select_via_span_chain_with(pos_net, &scene.cu_layers, lo, hi)?;
+        .select_via_span_chain_with(pos_net, scene.cu_layers, lo, hi)?;
     let neg_chain = scene
         .board
-        .select_via_span_chain_with(neg_net, &scene.cu_layers, lo, hi)?;
+        .select_via_span_chain_with(neg_net, scene.cu_layers, lo, hi)?;
     Some((pos_chain, neg_chain))
 }
 
@@ -237,30 +262,18 @@ fn breakout_clean(
     pos_pts: &[Pt],
     neg_pts: &[Pt],
 ) -> bool {
+    let w_lay = params.width(layer_idx);
+    let g_lay = params.gap(layer_idx);
     for w in pos_pts.windows(2) {
         if w[0] != w[1]
-            && !scene.capsule_clean(
-                params.pos_net,
-                None,
-                layer_idx,
-                w[0],
-                w[1],
-                params.width / 2,
-            )
+            && !scene.capsule_clean(params.pos_net, None, layer_idx, w[0], w[1], w_lay / 2)
         {
             return false;
         }
     }
     for w in neg_pts.windows(2) {
         if w[0] != w[1]
-            && !scene.capsule_clean(
-                params.neg_net,
-                None,
-                layer_idx,
-                w[0],
-                w[1],
-                params.width / 2,
-            )
+            && !scene.capsule_clean(params.neg_net, None, layer_idx, w[0], w[1], w_lay / 2)
         {
             return false;
         }
@@ -273,8 +286,8 @@ fn breakout_clean(
             if nw[0] == nw[1] {
                 continue;
             }
-            let d = segment_to_segment_dist(pw[0], pw[1], nw[0], nw[1]) - params.width as f64;
-            if d <= 0.0 || d < params.gap as f64 - EPS_NM {
+            let d = segment_to_segment_dist(pw[0], pw[1], nw[0], nw[1]) - w_lay as f64;
+            if d <= 0.0 || d < g_lay as f64 - EPS_NM {
                 return false;
             }
         }
@@ -292,18 +305,11 @@ fn build_anchor_candidates(
     let mid = end.mid();
     let r_p = ((end.pos_bbox.width() as f64).hypot(end.pos_bbox.height() as f64)) * 0.5;
     let r_n = ((end.neg_bbox.width() as f64).hypot(end.neg_bbox.height() as f64)) * 0.5;
-    let pad_clr = scene
+    let base_pad_clr = scene
         .board
         .pair_clearance(params.pos_net, params.neg_net, None)
         .max(scene.board.net_clearance(params.pos_net))
         .max(scene.board.net_clearance(params.neg_net));
-    let base_dist = (end.pos_center.dist(mid).max(end.neg_center.dist(mid))
-        + r_p.max(r_n)
-        + pad_clr as f64
-        + params.width as f64 * 0.5
-        + 50_000.0)
-        .ceil() as Nm;
-    let step_out = (r_p.max(r_n) + pad_clr as f64 * 0.5 + 20_000.0).ceil() as Nm;
     let dx_pn = (end.pos_center.x - end.neg_center.x) as f64;
     let dy_pn = (end.pos_center.y - end.neg_center.y) as f64;
     let pn_len = dx_pn.hypot(dy_pn).max(1.0);
@@ -318,6 +324,27 @@ fn build_anchor_candidates(
 
     let mut out = Vec::new();
     for &layer in &end.common_layers {
+        let layer_name = &scene.signal_layers[layer];
+        let pad_clr = scene.voltage.as_ref().map_or(base_pad_clr, |v| {
+            let (surf, _) = v.surface(layer_name, false, true);
+            v.clamp_req(
+                scene.board,
+                params.pos_net,
+                params.neg_net,
+                surf,
+                base_pad_clr,
+            )
+        });
+        let w_lay = params.width(layer);
+        let hp_lay = params.half_pitch_eff(layer);
+        let corridor_r = params.corridor_r(layer);
+        let base_dist = (end.pos_center.dist(mid).max(end.neg_center.dist(mid))
+            + r_p.max(r_n)
+            + pad_clr as f64
+            + w_lay as f64 * 0.5
+            + 50_000.0)
+            .ceil() as Nm;
+        let step_out = (r_p.max(r_n) + pad_clr as f64 * 0.5 + 20_000.0).ceil() as Nm;
         for launch_dist in [base_dist, base_dist + 400_000] {
             for dir in 0..8 {
                 let u = dir_unit(dir);
@@ -332,23 +359,23 @@ fn build_anchor_candidates(
                     mid.x + (u.0 * anchor_sign * launch_dist as f64).round() as Nm,
                     mid.y + (u.1 * anchor_sign * launch_dist as f64).round() as Nm,
                 );
-                if !scene.capsule_clean(
+                if !scene.capsule_clean_anchor(
                     params.pos_net,
                     Some(params.neg_net),
                     layer,
                     anchor,
                     anchor,
-                    params.corridor_r,
+                    corridor_r,
                 ) {
                     continue;
                 }
                 let ap = Pt::new(
-                    anchor.x + (n.0 * params.half_pitch_eff).round() as Nm,
-                    anchor.y + (n.1 * params.half_pitch_eff).round() as Nm,
+                    anchor.x + (n.0 * hp_lay).round() as Nm,
+                    anchor.y + (n.1 * hp_lay).round() as Nm,
                 );
                 let an = Pt::new(
-                    anchor.x - (n.0 * params.half_pitch_eff).round() as Nm,
-                    anchor.y - (n.1 * params.half_pitch_eff).round() as Nm,
+                    anchor.x - (n.0 * hp_lay).round() as Nm,
+                    anchor.y - (n.1 * hp_lay).round() as Nm,
                 );
 
                 let direct_p = if is_src {
@@ -574,8 +601,10 @@ fn find_clean_connector(
     layer_idx: usize,
     params: &PairParams<'_>,
 ) -> Option<Vec<Pt>> {
-    for conn in tangent_connectors(a, start_dir, b, end_dir, params.min_miter_leg) {
-        if !check_connector(&conn, start_dir, end_dir, params.min_miter_leg) {
+    let min_leg = params.min_miter_leg(layer_idx);
+    let corridor_r = params.corridor_r(layer_idx);
+    for conn in tangent_connectors(a, start_dir, b, end_dir, min_leg) {
+        if !check_connector(&conn, start_dir, end_dir, min_leg) {
             continue;
         }
         let ok = conn.windows(2).all(|w| {
@@ -586,7 +615,7 @@ fn find_clean_connector(
                     layer_idx,
                     w[0],
                     w[1],
-                    params.corridor_r,
+                    corridor_r,
                 )
         });
         if ok {
@@ -606,21 +635,25 @@ fn try_via_transition(
     let u = dir_unit(dir);
     let ln = left_normal(u);
     let n = (ln.0 * params.side_sign(), ln.1 * params.side_sign());
+    let hp_from = params.half_pitch_eff(layer_from);
+    let hp_to = params.half_pitch_eff(layer_to);
+    let w_from = params.width(layer_from);
+    let w_to = params.width(layer_to);
     let pre_p = Pt::new(
-        v_pre.x + (n.0 * params.half_pitch_eff).round() as Nm,
-        v_pre.y + (n.1 * params.half_pitch_eff).round() as Nm,
+        v_pre.x + (n.0 * hp_from).round() as Nm,
+        v_pre.y + (n.1 * hp_from).round() as Nm,
     );
     let pre_n = Pt::new(
-        v_pre.x - (n.0 * params.half_pitch_eff).round() as Nm,
-        v_pre.y - (n.1 * params.half_pitch_eff).round() as Nm,
+        v_pre.x - (n.0 * hp_from).round() as Nm,
+        v_pre.y - (n.1 * hp_from).round() as Nm,
     );
     let post_p = Pt::new(
-        v_post.x + (n.0 * params.half_pitch_eff).round() as Nm,
-        v_post.y + (n.1 * params.half_pitch_eff).round() as Nm,
+        v_post.x + (n.0 * hp_to).round() as Nm,
+        v_post.y + (n.1 * hp_to).round() as Nm,
     );
     let post_n = Pt::new(
-        v_post.x - (n.0 * params.half_pitch_eff).round() as Nm,
-        v_post.y - (n.1 * params.half_pitch_eff).round() as Nm,
+        v_post.x - (n.0 * hp_to).round() as Nm,
+        v_post.y - (n.1 * hp_to).round() as Nm,
     );
 
     let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
@@ -685,56 +718,41 @@ fn try_via_transition(
         if !pos_ok || !neg_ok {
             continue;
         }
-        let segs_ok = scene.capsule_clean(
-            params.pos_net,
-            None,
-            layer_from,
-            pre_p,
-            via_p,
-            params.width / 2,
-        ) && scene.capsule_clean(
-            params.neg_net,
-            None,
-            layer_from,
-            pre_n,
-            via_n,
-            params.width / 2,
-        ) && scene.capsule_clean(
-            params.pos_net,
-            None,
-            layer_to,
-            via_p,
-            post_p,
-            params.width / 2,
-        ) && scene.capsule_clean(
-            params.neg_net,
-            None,
-            layer_to,
-            via_n,
-            post_n,
-            params.width / 2,
-        );
+        let segs_ok =
+            scene.capsule_clean(params.pos_net, None, layer_from, pre_p, via_p, w_from / 2)
+                && scene.capsule_clean(params.neg_net, None, layer_from, pre_n, via_n, w_from / 2)
+                && scene.capsule_clean(params.pos_net, None, layer_to, via_p, post_p, w_to / 2)
+                && scene.capsule_clean(params.neg_net, None, layer_to, via_n, post_n, w_to / 2);
         if !segs_ok {
             continue;
         }
-        let check_pair = |pa: Pt, pb: Pt, na: Pt, nb: Pt| -> bool {
-            let d = segment_to_segment_dist(pa, pb, na, nb) - params.width as f64;
+        let check_pair = |layer_sig: usize, pa: Pt, pb: Pt, na: Pt, nb: Pt| -> bool {
+            let layer = &scene.signal_layers[layer_sig];
+            let w_lay = params.width(layer_sig);
+            let g_lay = params.gap(layer_sig);
+            let d = segment_to_segment_dist(pa, pb, na, nb) - w_lay as f64;
             d > 0.0
-                && d >= params.gap as f64 - EPS_NM
+                && d >= g_lay as f64 - EPS_NM
                 && via_clears_track(
                     scene.board,
-                    (params.neg_net, via_n, max_n_dia, max_n_drill),
-                    (params.pos_net, pa, pb, params.width),
+                    scene.voltage.as_ref(),
+                    layer,
+                    (params.neg_net, via_n, max_n_dia, max_n_drill, true),
+                    (params.pos_net, pa, pb, w_lay),
                     hole_clr,
                 )
                 && via_clears_track(
                     scene.board,
-                    (params.pos_net, via_p, max_p_dia, max_p_drill),
-                    (params.neg_net, na, nb, params.width),
+                    scene.voltage.as_ref(),
+                    layer,
+                    (params.pos_net, via_p, max_p_dia, max_p_drill, true),
+                    (params.neg_net, na, nb, w_lay),
                     hole_clr,
                 )
         };
-        if check_pair(pre_p, via_p, pre_n, via_n) && check_pair(via_p, post_p, via_n, post_n) {
+        if check_pair(layer_from, pre_p, via_p, pre_n, via_n)
+            && check_pair(layer_to, via_p, post_p, via_n, post_n)
+        {
             return Some(ViaTransition {
                 layer_from,
                 layer_to,
@@ -816,7 +834,7 @@ fn astar_hop(
             scene,
             params.pos_net,
             params.neg_net,
-            params.gap,
+            &params.layer_gaps,
             &hop_tracks,
             &hop_vias,
         ) {
@@ -824,9 +842,13 @@ fn astar_hop(
         }
     }
 
-    let grid_nm = (params.width + params.gap)
+    let max_miter_leg = (0..scene.signal_layers.len())
+        .map(|li| params.min_miter_leg(li))
+        .max()
+        .unwrap_or(0);
+    let grid_nm = (params.max_width + params.max_gap)
         .clamp(150_000, 400_000)
-        .max(params.min_miter_leg + 10_000);
+        .max(max_miter_leg + 10_000);
     let bounds = search_bounds(scene, src.anchor, dst.anchor);
     let origin = src.anchor;
     let to_pt = |gx: i32, gy: i32| -> Pt {
@@ -911,7 +933,7 @@ fn astar_hop(
                 node.layer,
                 pos,
                 npos,
-                params.corridor_r,
+                params.corridor_r(node.layer),
             ) {
                 continue;
             }
@@ -1054,9 +1076,9 @@ fn emit_hop_copper(
     tracks_out: &mut Vec<Track>,
     vias_out: &mut Vec<Via>,
 ) -> bool {
-    let signed_hp = params.signed_half_pitch();
     let mut push_poly = |net: &str, layer_idx: usize, pts: &[Pt]| {
         let layer = &scene.signal_layers[layer_idx];
+        let w_lay = params.width(layer_idx);
         for w in pts.windows(2) {
             if w[0] != w[1] {
                 tracks_out.push(Track {
@@ -1064,7 +1086,7 @@ fn emit_hop_copper(
                     layer: layer.clone(),
                     a: w[0],
                     b: w[1],
-                    width: params.width,
+                    width: w_lay,
                     locked: false,
                 });
             }
@@ -1081,6 +1103,7 @@ fn emit_hop_copper(
         match piece {
             HopPiece::Centerline { layer, pts } => {
                 let simp = simplify_collinear(pts);
+                let signed_hp = params.signed_half_pitch(*layer);
                 let mut pos_pts = offset_centerline(&simp, signed_hp);
                 let mut neg_pts = offset_centerline(&simp, -signed_hp);
                 if pos_pts.is_empty() || neg_pts.is_empty() {
@@ -1151,17 +1174,42 @@ fn route_single_pair(
     deadline: Option<Instant>,
 ) -> Option<(Vec<Track>, Vec<Via>)> {
     let ends = collect_pair_ends(scene, &rule.pos_net, &rule.neg_net)?;
-    let w = scene.board.diff_pair_width_nm(rule);
-    let g = scene.board.diff_pair_gap_nm(rule);
-    let half_pitch_eff = (w + g) as f64 * 0.5 + 2.0;
-    let min_miter_leg = (2.0 * half_pitch_eff * std::f64::consts::FRAC_PI_8.tan()).ceil() as Nm;
-    let corridor_r = ((w + g + 1) / 2) + w / 2 + 2;
+    let rule_w = scene.board.diff_pair_width_nm(rule);
+    let g_base = scene.board.diff_pair_gap_nm(rule);
+    let req_pos = scene.board.net_max_current_ma(&rule.pos_net);
+    let req_neg = scene.board.net_max_current_ma(&rule.neg_net);
+    let dt_pos = scene.board.net_max_temp_rise_c(&rule.pos_net);
+    let dt_neg = scene.board.net_max_temp_rise_c(&rule.neg_net);
+    let mut layer_widths = Vec::with_capacity(scene.signal_layers.len());
+    let mut layer_gaps = Vec::with_capacity(scene.signal_layers.len());
+    for l in &scene.signal_layers {
+        let mut w_lay = rule_w;
+        if req_pos.is_some() || req_neg.is_some() {
+            let ctx = resolve_thermal_context(scene.board, l);
+            if let Some(ma) = req_pos {
+                w_lay = w_lay.max(ipc2152_min_trace_width_nm(&ctx, ma, dt_pos));
+            }
+            if let Some(ma) = req_neg {
+                w_lay = w_lay.max(ipc2152_min_trace_width_nm(&ctx, ma, dt_neg));
+            }
+        }
+        let g_lay = scene.voltage.as_ref().map_or(g_base, |v| {
+            let (surf, _) = v.surface(l, false, false);
+            v.clamp_req(scene.board, &rule.pos_net, &rule.neg_net, surf, g_base)
+        });
+        layer_widths.push(w_lay);
+        layer_gaps.push(g_lay);
+    }
+    let w_max = layer_widths.iter().copied().max().unwrap_or(rule_w);
+    let g_max = layer_gaps.iter().copied().max().unwrap_or(g_base);
+    let half_pitch_max = (w_max + g_max) as f64 * 0.5 + 2.0;
+
     let pos_spans = scene
         .board
-        .resolved_via_spans_with(&rule.pos_net, &scene.cu_layers);
+        .resolved_via_spans_with(&rule.pos_net, scene.cu_layers);
     let neg_spans = scene
         .board
-        .resolved_via_spans_with(&rule.neg_net, &scene.cu_layers);
+        .resolved_via_spans_with(&rule.neg_net, scene.cu_layers);
     let via_dia = pos_spans
         .iter()
         .chain(&neg_spans)
@@ -1174,23 +1222,45 @@ fn route_single_pair(
         .map(|s| s.via_drill_nm)
         .max()
         .unwrap_or(scene.board.rules.via_drill_nm);
-    let via_clr = scene.board.pair_clearance(
-        &rule.pos_net,
-        &rule.neg_net,
-        scene.board.rules.via_to_via_nm,
+    let clamp_worst = |layers: &[String], base: Nm| -> Nm {
+        scene
+            .voltage
+            .as_ref()
+            .and_then(|v| {
+                v.worst_shared_surface_and_layer(
+                    layers.iter().map(String::as_str),
+                    |_| false,
+                    |_| false,
+                )
+                .map(|(_, surf, _)| {
+                    v.clamp_req(scene.board, &rule.pos_net, &rule.neg_net, surf, base)
+                })
+            })
+            .unwrap_or(base)
+    };
+    let via_clr = clamp_worst(
+        scene.cu_layers,
+        scene.board.pair_clearance(
+            &rule.pos_net,
+            &rule.neg_net,
+            scene.board.rules.via_to_via_nm,
+        ),
     );
-    let via_track_clr = scene.board.pair_clearance(
-        &rule.pos_net,
-        &rule.neg_net,
-        scene.board.rules.via_to_track_nm,
+    let via_track_clr = clamp_worst(
+        &scene.signal_layers,
+        scene.board.pair_clearance(
+            &rule.pos_net,
+            &rule.neg_net,
+            scene.board.rules.via_to_track_nm,
+        ),
     );
     let hole_clr = scene.board.rules.effective_hole_clearance_nm();
     let drill_clr = scene
         .board
         .pair_clearance(&rule.pos_net, &rule.neg_net, None)
         .max(hole_clr);
-    let r_via_track = ((via_dia + w) as f64 * 0.5 + via_track_clr as f64)
-        .max((via_drill + w) as f64 * 0.5 + drill_clr as f64);
+    let r_via_track = ((via_dia + w_max) as f64 * 0.5 + via_track_clr as f64)
+        .max((via_drill + w_max) as f64 * 0.5 + drill_clr as f64);
     let via_sep = (via_dia + via_clr)
         .max(via_drill + scene.board.rules.hole_to_hole_nm)
         .max((via_dia + via_drill) / 2 + drill_clr)
@@ -1198,12 +1268,12 @@ fn route_single_pair(
         + 2_000;
     let hs = via_sep as f64 * 0.5;
     let req_vt = r_via_track + 2_000.0;
-    let fanout_from_end = (req_vt * req_vt - (hs + half_pitch_eff).powi(2))
+    let fanout_from_end = (req_vt * req_vt - (hs + half_pitch_max).powi(2))
         .max(0.0)
         .sqrt();
-    let fanout_from_perp = req_vt * (hs - half_pitch_eff).max(0.0)
+    let fanout_from_perp = req_vt * (hs - half_pitch_max).max(0.0)
         / ((via_sep as f64).powi(2) - req_vt * req_vt).max(1.0).sqrt();
-    let fanout_len = (((via_sep - (w + g)) / 2 + 15_000) as f64)
+    let fanout_len = (((via_sep - (w_max + g_max)) / 2 + 15_000) as f64)
         .max(fanout_from_end + 10_000.0)
         .max(fanout_from_perp + 10_000.0)
         .max(50_000.0)
@@ -1218,11 +1288,10 @@ fn route_single_pair(
         let params = PairParams {
             pos_net: &rule.pos_net,
             neg_net: &rule.neg_net,
-            width: w,
-            gap: g,
-            half_pitch_eff,
-            min_miter_leg,
-            corridor_r,
+            layer_widths: layer_widths.clone(),
+            layer_gaps: layer_gaps.clone(),
+            max_width: w_max,
+            max_gap: g_max,
             via_dia,
             via_drill,
             via_sep,
@@ -1264,7 +1333,7 @@ fn route_single_pair(
                             scene,
                             &rule.pos_net,
                             &rule.neg_net,
-                            g,
+                            &params.layer_gaps,
                             &hop_tracks,
                             &hop_vias,
                         ) {
@@ -1291,7 +1360,7 @@ fn route_single_pair(
                     scene,
                     &rule.pos_net,
                     &rule.neg_net,
-                    g,
+                    &params.layer_gaps,
                     &all_tracks,
                     &all_vias,
                 ))
@@ -1428,7 +1497,8 @@ pub(crate) fn route_diff_pairs(
     let mut committed_clear: HashSet<String> = HashSet::new();
 
     {
-        let mut scene = DiffScene::new(board, base_tracks, base_vias);
+        let cu_layers = board.copper_layer_names();
+        let mut scene = DiffScene::new(board, &cu_layers, base_tracks, base_vias);
         for rule in &pairs_to_route {
             if should_stop(stop_flag, deadline) {
                 out.stopped_early = true;

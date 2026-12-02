@@ -65,6 +65,8 @@ mod route_bridge;
 mod route_diff;
 mod route_diff_geom;
 mod route_mask;
+mod route_resolve;
+mod route_resolve_pofv;
 mod route_spans;
 pub mod schematic;
 mod schematic_extract;

@@ -10,6 +10,7 @@ use viahop::{
     RoutedVia, RouterConfig, route_board, validate_reroute_nets,
 };
 
+use crate::drc::Violation;
 use crate::drc_connect::open_net_counts;
 use crate::drc_constraints::count_length_violations;
 use crate::drc_dangling::CopperContext;
@@ -25,6 +26,10 @@ use crate::route_bridge::{
     pt_from_viahop, pt_to_viahop, to_viahop_board_with_layers, via_spanned_indices,
 };
 use crate::route_diff::route_diff_pairs;
+use crate::route_resolve::{
+    count_unlocked_routed_drc_errors, count_unlocked_routed_drc_errors_in_viols,
+    resolve_post_route_conflicts,
+};
 use crate::route_spans::{apply_post_route_via_spans, plan_span_phases};
 use crate::spec_validate::{validate_diff_pairs, validate_via_spans};
 use crate::tune::{TuneOptions, tune_match_groups};
@@ -483,20 +488,19 @@ fn count_routed_copper(board: &BoardIr, pred: impl Fn(&str) -> bool) -> (usize, 
 }
 
 #[derive(Default)]
-struct PhaseAccum {
-    passes_run: usize,
-    starts_run: usize,
-    drc_violations: usize,
-    length_violations: usize,
-    dense_bga_pads: usize,
-    pofv_capable_pads: usize,
-    grid_step_um: f64,
-    stopped_early: bool,
-    elapsed_ms: u128,
+pub(crate) struct PhaseAccum {
+    pub(crate) passes_run: usize,
+    pub(crate) starts_run: usize,
+    pub(crate) length_violations: usize,
+    pub(crate) dense_bga_pads: usize,
+    pub(crate) pofv_capable_pads: usize,
+    pub(crate) grid_step_um: f64,
+    pub(crate) stopped_early: bool,
+    pub(crate) elapsed_ms: u128,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_viahop_phase(
+pub(crate) fn run_viahop_phase(
     board: &mut BoardIr,
     vboard: &ViahopBoard,
     cfg: &RouteOptions,
@@ -531,7 +535,6 @@ fn run_viahop_phase(
     let s = result.stats;
     acc.passes_run = acc.passes_run.max(s.passes_run);
     acc.starts_run = acc.starts_run.max(s.starts_run);
-    acc.drc_violations += s.drc_violations;
     acc.length_violations += s.length_violations;
     acc.dense_bga_pads = acc.dense_bga_pads.max(s.dense_bga_pads);
     acc.pofv_capable_pads = acc.pofv_capable_pads.max(s.pofv_capable_pads);
@@ -700,6 +703,7 @@ pub(crate) fn route_board_ir_inner(
         None
     };
 
+    let mut resolved_viols: Option<Vec<Violation>> = None;
     let (mut summary, unconnected_nets) = if has_viahop_work {
         let use_initial = cfg.resume || eff_reroute.is_some();
         let mut acc = PhaseAccum {
@@ -779,14 +783,28 @@ pub(crate) fn route_board_ir_inner(
                 board,
                 vboard,
                 cfg,
-                eff_ignored,
-                eff_reroute,
-                length_constraints,
+                eff_ignored.clone(),
+                eff_reroute.clone(),
+                length_constraints.clone(),
                 phase_timeout,
                 use_initial,
-                stop_flag,
+                stop_flag.clone(),
                 &mut acc,
             );
+        }
+
+        if !acc.stopped_early {
+            resolved_viols = Some(resolve_post_route_conflicts(
+                board,
+                vboard,
+                cfg,
+                &eff_ignored,
+                eff_reroute.as_ref(),
+                &length_constraints,
+                diff_deadline,
+                stop_flag.as_ref(),
+                &mut acc,
+            )?);
         }
 
         let (routable_nets, routed_nets, unconnected_pairs, unconnected_nets) =
@@ -803,7 +821,7 @@ pub(crate) fn route_board_ir_inner(
             total_wirelength_um,
             passes_run: acc.passes_run,
             starts_run: acc.starts_run,
-            drc_violations: acc.drc_violations,
+            drc_violations: 0,
             length_violations: acc.length_violations,
             dense_bga_pads: acc.dense_bga_pads,
             pofv_capable_pads: acc.pofv_capable_pads,
@@ -843,8 +861,9 @@ pub(crate) fn route_board_ir_inner(
         (summary, unconnected_nets)
     };
 
+    let mut tuned_modified = false;
     if cfg.tune_match_groups && !summary.stopped_early {
-        apply_match_group_tuning(
+        tuned_modified = apply_match_group_tuning(
             board,
             &mut summary,
             cfg.reroute_nets.clone(),
@@ -853,5 +872,14 @@ pub(crate) fn route_board_ir_inner(
     } else if board.constraints.has_tune_rules() || !board.constraints.max_lengths.is_empty() {
         summary.length_violations = count_length_violations(board);
     }
+    summary.drc_violations = match resolved_viols.as_deref() {
+        Some(viols) if !tuned_modified => count_unlocked_routed_drc_errors_in_viols(
+            board,
+            viols,
+            cfg.reroute_nets.as_ref(),
+            &cfg.ignored_nets,
+        ),
+        _ => count_unlocked_routed_drc_errors(board, cfg.reroute_nets.as_ref(), &cfg.ignored_nets),
+    };
     Ok((summary, unconnected_nets))
 }

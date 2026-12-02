@@ -59,6 +59,10 @@ impl<'a> VoltageCtx<'a> {
         })
     }
 
+    pub(crate) fn is_outer(&self, layer: &str) -> bool {
+        is_outer_layer(self.cu_layers, layer)
+    }
+
     pub(crate) fn surface(
         &self,
         layer: &str,

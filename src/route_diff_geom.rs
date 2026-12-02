@@ -4,6 +4,8 @@ use crate::drc_scene::{
     BoardEdgeIndex, KeepoutItem, PadItem, PourItem, collect_keepouts, collect_pads, collect_pours,
     compute_max_clearance, ply_spans_overlap, via_ply_span,
 };
+use crate::drc_voltage::VoltageCtx;
+use crate::electrical::ConductorSurface;
 use crate::geom::{
     EPS_NM, GridQueryScratch, SpatialGrid, pad_query_bbox, point_in_polygon, point_to_segment_dist,
     segment_to_segment_dist, segments_intersect,
@@ -47,8 +49,9 @@ fn via_bbox(v: &Via) -> BBoxNm {
 
 pub(crate) fn via_clears_via(
     board: &BoardIr,
-    (net_a, pos_a, dia_a, drill_a, ply_a): (&str, Pt, Nm, Nm, (usize, usize)),
-    (net_b, pos_b, dia_b, drill_b, ply_b): (&str, Pt, Nm, Nm, (usize, usize)),
+    voltage: Option<&VoltageCtx<'_>>,
+    (net_a, pos_a, dia_a, drill_a, ply_a, tented_a): (&str, Pt, Nm, Nm, (usize, usize), bool),
+    (net_b, pos_b, dia_b, drill_b, ply_b, tented_b): (&str, Pt, Nm, Nm, (usize, usize), bool),
     (h2h, hole_clr, cu_layers_len): (Nm, Nm, usize),
 ) -> bool {
     let dist_c = pos_a.dist(pos_b);
@@ -61,8 +64,21 @@ pub(crate) fn via_clears_via(
     if !shares_cu || same_named_net(net_a, net_b) {
         return true;
     }
-    let req = board.pair_clearance(net_a, net_b, board.rules.via_to_via_nm);
+    let mut req = board.pair_clearance(net_a, net_b, board.rules.via_to_via_nm);
     let d_req = board.pair_clearance(net_a, net_b, None).max(hole_clr);
+    if let Some(v) = voltage {
+        let slo = ply_a.0.max(ply_b.0);
+        let shi = ply_a.1.min(ply_b.1);
+        let on_outer = cu_layers_len <= 1 || slo == 0 || shi + 1 == cu_layers_len;
+        let surf = if !on_outer {
+            ConductorSurface::Internal
+        } else if !tented_a || !tented_b {
+            ConductorSurface::ExternalUncoated
+        } else {
+            ConductorSurface::ExternalCoated
+        };
+        req = v.clamp_req(board, net_a, net_b, surf, req);
+    }
     dist_c - ((dia_a + dia_b) as f64 * 0.5) >= req as f64 - EPS_NM
         && dist_c - ((drill_a + dia_b) as f64 * 0.5) >= d_req as f64 - EPS_NM
         && dist_c - ((dia_a + drill_b) as f64 * 0.5) >= d_req as f64 - EPS_NM
@@ -70,11 +86,17 @@ pub(crate) fn via_clears_via(
 
 pub(crate) fn via_clears_track(
     board: &BoardIr,
-    (via_net, pos, dia, drill): (&str, Pt, Nm, Nm),
+    voltage: Option<&VoltageCtx<'_>>,
+    layer: &str,
+    (via_net, pos, dia, drill, via_tented): (&str, Pt, Nm, Nm, bool),
     (tr_net, a, b, width): (&str, Pt, Pt, Nm),
     hole_clr: Nm,
 ) -> bool {
-    let req = board.pair_clearance(via_net, tr_net, board.rules.via_to_track_nm);
+    let base_req = board.pair_clearance(via_net, tr_net, board.rules.via_to_track_nm);
+    let req = voltage.map_or(base_req, |v| {
+        let (surf, _) = v.surface(layer, !via_tented && v.is_outer(layer), false);
+        v.clamp_req(board, via_net, tr_net, surf, base_req)
+    });
     let d_req = board.pair_clearance(via_net, tr_net, None).max(hole_clr);
     let d = point_to_segment_dist(pos, a, b);
     d - (dia + width) as f64 * 0.5 >= req as f64 - EPS_NM
@@ -83,8 +105,9 @@ pub(crate) fn via_clears_track(
 
 pub(crate) struct DiffScene<'a> {
     pub board: &'a BoardIr,
-    pub cu_layers: Vec<String>,
+    pub cu_layers: &'a [String],
     pub signal_layers: Vec<String>,
+    pub voltage: Option<VoltageCtx<'a>>,
     pub edge_idx: Option<BoardEdgeIndex>,
     pub pads: Vec<PadItem>,
     pub pad_grid: SpatialGrid,
@@ -104,8 +127,12 @@ pub(crate) struct DiffScene<'a> {
 }
 
 impl<'a> DiffScene<'a> {
-    pub(crate) fn new(board: &'a BoardIr, tracks: Vec<Track>, vias: Vec<Via>) -> Self {
-        let cu_layers = board.copper_layer_names();
+    pub(crate) fn new(
+        board: &'a BoardIr,
+        cu_layers: &'a [String],
+        tracks: Vec<Track>,
+        vias: Vec<Via>,
+    ) -> Self {
         let eff_layers = board.effective_layers();
         let mut signal_layers: Vec<String> = eff_layers
             .iter()
@@ -113,9 +140,9 @@ impl<'a> DiffScene<'a> {
             .map(|l| l.name.clone())
             .collect();
         if signal_layers.is_empty() {
-            signal_layers = cu_layers.clone();
+            signal_layers = cu_layers.to_vec();
         }
-        let pads = collect_pads(board, &cu_layers);
+        let pads = collect_pads(board, cu_layers);
         let keepouts = collect_keepouts(board);
         // Only dedicated LayerKind::Plane pours can constrain tracks; signal pours refill around routes.
         let has_plane_sig = signal_layers.iter().any(|sl| {
@@ -135,13 +162,16 @@ impl<'a> DiffScene<'a> {
         } else {
             Vec::new()
         };
-        let max_clr = compute_max_clearance(board, &plane_pours);
+        let voltage = VoltageCtx::new(board, cu_layers);
+        let max_clr = compute_max_clearance(board, &plane_pours)
+            .max(voltage.as_ref().map_or(0, |v| v.max_v_clr_nm));
         let (mask_to_copper, top_masks, bot_masks) =
-            MaskIndex::build_pair(board, &cu_layers, &pads, None);
+            MaskIndex::build_pair(board, cu_layers, &pads, None);
         Self {
             board,
             cu_layers,
             signal_layers,
+            voltage,
             edge_idx: BoardEdgeIndex::new(board),
             pad_grid: SpatialGrid::new(
                 pads.iter()
@@ -205,6 +235,32 @@ impl<'a> DiffScene<'a> {
         b: Pt,
         radius: Nm,
     ) -> bool {
+        self.capsule_clean_inner(pos_net, partner_net, layer_idx, a, b, radius, false)
+    }
+
+    pub(crate) fn capsule_clean_anchor(
+        &mut self,
+        pos_net: &str,
+        partner_net: Option<&str>,
+        layer_idx: usize,
+        a: Pt,
+        b: Pt,
+        radius: Nm,
+    ) -> bool {
+        self.capsule_clean_inner(pos_net, partner_net, layer_idx, a, b, radius, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn capsule_clean_inner(
+        &mut self,
+        pos_net: &str,
+        partner_net: Option<&str>,
+        layer_idx: usize,
+        a: Pt,
+        b: Pt,
+        radius: Nm,
+        skip_pair_pad_b2: bool,
+    ) -> bool {
         let layer = self.signal_layers[layer_idx].as_str();
         let is_corridor = partner_net.is_some();
         let shape = ResolvedShape::Capsule { a, b, radius };
@@ -242,6 +298,20 @@ impl<'a> DiffScene<'a> {
                 .max(self.board.pair_clearance(p, other, ov)),
             None => self.board.pair_clearance(pos_net, other, ov),
         };
+        let clamp_v = |other: &str, exp_other: bool, mut req: Nm| -> Nm {
+            if let Some(ref v) = self.voltage {
+                let (surf, _) = v.surface(layer, false, exp_other);
+                if !same_named_net(pos_net, other) {
+                    req = v.clamp_req(self.board, pos_net, other, surf, req);
+                }
+                if let Some(p) = partner_net
+                    && !same_named_net(p, other)
+                {
+                    req = v.clamp_req(self.board, p, other, surf, req);
+                }
+            }
+            req
+        };
 
         self.pad_grid
             .query_with(q_bb, &mut self.scratch, &mut self.cands);
@@ -262,7 +332,14 @@ impl<'a> DiffScene<'a> {
             if !same_layer && pad.kind != PadKind::Tht {
                 continue;
             }
-            let req = net_pair_clr(&pad.net, None);
+            let is_pair_pad = same_named_net(pos_net, &pad.net)
+                || partner_net.is_some_and(|p| same_named_net(p, &pad.net));
+            let exp_pad = !(skip_pair_pad_b2 && is_pair_pad)
+                && self
+                    .voltage
+                    .as_ref()
+                    .is_some_and(|v| v.pad_exposed(pad, layer));
+            let req = clamp_v(&pad.net, exp_pad, net_pair_clr(&pad.net, None));
             if same_layer
                 && seg_bb.expand(req).intersects(pad.bbox)
                 && pad.shape.dist_to_shape(&shape) < req as f64 - EPS_NM
@@ -271,9 +348,19 @@ impl<'a> DiffScene<'a> {
             }
             if pad.kind == PadKind::Tht
                 && let Some(ref dshape) = pad.drill_shape
-                && dshape.dist_to_shape(&shape) < req.max(hole_clr) as f64 - EPS_NM
             {
-                return false;
+                let d_req = if same_layer {
+                    req.max(hole_clr)
+                } else {
+                    clamp_v(
+                        &pad.net,
+                        !(skip_pair_pad_b2 && is_pair_pad),
+                        req.max(hole_clr),
+                    )
+                };
+                if dshape.dist_to_shape(&shape) < d_req as f64 - EPS_NM {
+                    return false;
+                }
             }
         }
 
@@ -284,13 +371,14 @@ impl<'a> DiffScene<'a> {
             if tr.layer != layer || (!is_corridor && same_named_net(pos_net, &tr.net)) {
                 continue;
             }
-            let req = if !is_corridor
+            let base_req = if !is_corridor
                 && let Some(rule) = self.board.diff_pair_for_nets(pos_net, &tr.net)
             {
                 self.board.diff_pair_gap_nm(rule)
             } else {
                 net_pair_clr(&tr.net, None)
             };
+            let req = clamp_v(&tr.net, false, base_req);
             if seg_bb.expand(req).intersects(track_bbox(tr))
                 && shape.dist_to_capsule(tr.a, tr.b, tr.width / 2) < req as f64 - EPS_NM
             {
@@ -307,7 +395,15 @@ impl<'a> DiffScene<'a> {
             {
                 continue;
             }
-            let req = net_pair_clr(&v.net, self.board.rules.via_to_track_nm);
+            let exposed = self
+                .voltage
+                .as_ref()
+                .is_some_and(|vc| !v.tented && vc.is_outer(layer));
+            let req = clamp_v(
+                &v.net,
+                exposed,
+                net_pair_clr(&v.net, self.board.rules.via_to_track_nm),
+            );
             let d_req = net_pair_clr(&v.net, None).max(hole_clr);
             if seg_bb.expand(req.max(d_req)).intersects(via_bbox(v))
                 && (shape.dist_to_circle(v.pos, v.diameter / 2) < req as f64 - EPS_NM
@@ -324,7 +420,7 @@ impl<'a> DiffScene<'a> {
             {
                 continue;
             }
-            let req = match partner_net {
+            let base_req = match partner_net {
                 Some(p) => self
                     .board
                     .pour_pair_clearance(pour.net, pour.clearance_override, pos_net)
@@ -336,6 +432,7 @@ impl<'a> DiffScene<'a> {
                     .board
                     .pour_pair_clearance(pour.net, pour.clearance_override, pos_net),
             };
+            let req = clamp_v(pour.net, false, base_req);
             if seg_bb.expand(req).intersects(pour.bbox)
                 && pour.indexed.dist_to_shape_bounded(&shape, req) < req as f64 - EPS_NM
             {
@@ -449,7 +546,22 @@ impl<'a> DiffScene<'a> {
                 let rule_ov = (pad.kind == PadKind::Smd)
                     .then_some(self.board.rules.via_to_smd_nm)
                     .flatten();
-                let req = self.board.pair_clearance(net, &pad.net, rule_ov);
+                let base_req = self.board.pair_clearance(net, &pad.net, rule_ov);
+                let req = self
+                    .voltage
+                    .as_ref()
+                    .and_then(|v| {
+                        v.worst_shared_surface_and_layer(
+                            span_layers
+                                .iter()
+                                .filter(|cl| pad.layers.iter().any(|l| l == *cl))
+                                .map(String::as_str),
+                            |_| false,
+                            |l| v.pad_exposed(pad, l),
+                        )
+                        .map(|(_, surf, _)| v.clamp_req(self.board, net, &pad.net, surf, base_req))
+                    })
+                    .unwrap_or(base_req);
                 if via_bb.expand(req).intersects(pad.bbox)
                     && pad.shape.dist_to_circle(pos, dia / 2) < req as f64 - EPS_NM
                 {
@@ -461,9 +573,25 @@ impl<'a> DiffScene<'a> {
             }
             if pad.kind == PadKind::Tht
                 && let Some(ref dshape) = pad.drill_shape
-                && dshape.dist_to_circle(pos, dia / 2) < d_req as f64 - EPS_NM
             {
-                return false;
+                let v_d_req = self
+                    .voltage
+                    .as_ref()
+                    .and_then(|v| {
+                        v.worst_shared_surface_and_layer(
+                            span_layers
+                                .iter()
+                                .filter(|cl| !pad.layers.iter().any(|l| l == *cl))
+                                .map(String::as_str),
+                            |_| false,
+                            |_| true,
+                        )
+                        .map(|(_, surf, _)| v.clamp_req(self.board, net, &pad.net, surf, d_req))
+                    })
+                    .unwrap_or(d_req);
+                if dshape.dist_to_circle(pos, dia / 2) < v_d_req as f64 - EPS_NM {
+                    return false;
+                }
             }
         }
 
@@ -477,7 +605,9 @@ impl<'a> DiffScene<'a> {
             if via_bb.expand(self.max_clr).intersects(track_bbox(tr))
                 && !via_clears_track(
                     self.board,
-                    (net, pos, dia, drill),
+                    self.voltage.as_ref(),
+                    &tr.layer,
+                    (net, pos, dia, drill, true),
                     (&tr.net, tr.a, tr.b, tr.width),
                     hole_clr,
                 )
@@ -490,11 +620,12 @@ impl<'a> DiffScene<'a> {
             .query_with(q_bb, &mut self.scratch, &mut self.cands);
         for &vi in &self.cands {
             let v = &self.vias[vi];
-            let v_ply = via_ply_span(v, &self.cu_layers, &self.board.layers);
+            let v_ply = via_ply_span(v, self.cu_layers, &self.board.layers);
             if !via_clears_via(
                 self.board,
-                (net, pos, dia, drill, ply_span),
-                (&v.net, v.pos, v.diameter, v.drill, v_ply),
+                self.voltage.as_ref(),
+                (net, pos, dia, drill, ply_span, true),
+                (&v.net, v.pos, v.diameter, v.drill, v_ply, v.tented),
                 (h2h, hole_clr, n_cu),
             ) {
                 return false;
@@ -593,7 +724,7 @@ pub(crate) fn verify_emitted_pair(
     scene: &mut DiffScene<'_>,
     pos_net: &str,
     neg_net: &str,
-    target_gap: Nm,
+    layer_gaps: &[Nm],
     tracks: &[Track],
     vias: &[Via],
 ) -> bool {
@@ -613,7 +744,7 @@ pub(crate) fn verify_emitted_pair(
         }
     }
     for v in vias {
-        let v_ply = via_ply_span(v, &scene.cu_layers, &scene.board.layers);
+        let v_ply = via_ply_span(v, scene.cu_layers, &scene.board.layers);
         if !scene.single_via_clean(&v.net, v.pos, v.diameter, v.drill, v_ply) {
             return false;
         }
@@ -623,6 +754,11 @@ pub(crate) fn verify_emitted_pair(
     let n_cu = scene.cu_layers.len();
 
     for pt in &pos_tracks {
+        let target_gap = scene
+            .signal_layers
+            .iter()
+            .position(|l| l == &pt.layer)
+            .map_or(0, |li| layer_gaps[li]);
         for nt in &neg_tracks {
             if pt.layer != nt.layer {
                 continue;
@@ -635,13 +771,14 @@ pub(crate) fn verify_emitted_pair(
         }
     }
     for (i, va) in vias.iter().enumerate() {
-        let va_ply = via_ply_span(va, &scene.cu_layers, &scene.board.layers);
+        let va_ply = via_ply_span(va, scene.cu_layers, &scene.board.layers);
         for vb in vias.iter().skip(i + 1) {
-            let vb_ply = via_ply_span(vb, &scene.cu_layers, &scene.board.layers);
+            let vb_ply = via_ply_span(vb, scene.cu_layers, &scene.board.layers);
             if !via_clears_via(
                 scene.board,
-                (&va.net, va.pos, va.diameter, va.drill, va_ply),
-                (&vb.net, vb.pos, vb.diameter, vb.drill, vb_ply),
+                scene.voltage.as_ref(),
+                (&va.net, va.pos, va.diameter, va.drill, va_ply, va.tented),
+                (&vb.net, vb.pos, vb.diameter, vb.drill, vb_ply, vb.tented),
                 (h2h, hole_clr, n_cu),
             ) {
                 return false;
@@ -652,7 +789,9 @@ pub(crate) fn verify_emitted_pair(
                 && va.touches_layer(&tr.layer, &scene.board.layers)
                 && !via_clears_track(
                     scene.board,
-                    (&va.net, va.pos, va.diameter, va.drill),
+                    scene.voltage.as_ref(),
+                    &tr.layer,
+                    (&va.net, va.pos, va.diameter, va.drill, va.tented),
                     (&tr.net, tr.a, tr.b, tr.width),
                     hole_clr,
                 )

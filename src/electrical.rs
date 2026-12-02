@@ -248,6 +248,66 @@ pub fn ipc2221_min_clearance_nm(delta_v: f64, surface: ConductorSurface) -> Nm {
     base.saturating_add(extra).min(MAX_ELECTRICAL_NM)
 }
 
+pub(crate) fn compute_net_voltage_deltas(
+    board: &BoardIr,
+    net_names: &[String],
+    has_nonet_copper: bool,
+) -> Vec<f64> {
+    if !board.has_voltage_rules() {
+        return Vec::new();
+    }
+    let ranges: Vec<Option<(f64, f64)>> = net_names
+        .iter()
+        .map(|n| board.net_voltage_range_v(n))
+        .collect();
+    if !ranges.iter().any(Option::is_some) {
+        return Vec::new();
+    }
+    let mut deltas = vec![0.0_f64; net_names.len()];
+    let peaks: Vec<f64> = ranges
+        .iter()
+        .map(|r| r.map_or(0.0, |(lo, hi)| lo.abs().max(hi.abs())))
+        .collect();
+    for i in 0..net_names.len() {
+        let Some((a_lo, a_hi)) = ranges[i] else {
+            continue;
+        };
+        if has_nonet_copper {
+            deltas[i] = deltas[i].max(peaks[i]);
+        }
+        for j in 0..net_names.len() {
+            if i != j && (j > i || ranges[j].is_none()) {
+                let (b_lo, b_hi) = ranges[j].unwrap_or((0.0, 0.0));
+                let dv = (a_hi - b_lo).abs().max((b_hi - a_lo).abs());
+                if dv > 0.0 {
+                    if peaks[i] >= peaks[j] {
+                        deltas[i] = deltas[i].max(dv);
+                    }
+                    if peaks[j] >= peaks[i] {
+                        deltas[j] = deltas[j].max(dv);
+                    }
+                }
+            }
+        }
+    }
+    deltas
+}
+
+pub(crate) fn net_min_current_width_nm(
+    board: &BoardIr,
+    net: &str,
+    routable_ctxs: impl Iterator<Item = TraceThermalContext>,
+) -> Nm {
+    let Some(req_ma) = board.net_max_current_ma(net) else {
+        return 0;
+    };
+    let dt = board.net_max_temp_rise_c(net);
+    routable_ctxs
+        .map(|ctx| ipc2152_min_trace_width_nm(&ctx, req_ma, dt))
+        .max()
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

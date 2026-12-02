@@ -7,6 +7,7 @@ use crate::drc_scene::{
     BoardEdgeIndex, KeepoutItem, PadItem, PourItem, collect_keepouts, collect_pads, collect_pours,
     cu_spans_overlap, via_ply_span,
 };
+use crate::drc_voltage::VoltageCtx;
 use crate::geom::{EPS_NM, GridQueryScratch, point_in_polygon, point_to_segment_dist};
 use crate::ir::{BoardIr, LayerKind, Nm, PadKind, Pt, ResolvedViaSpan, Via, same_named_net};
 use crate::poly_index::indexed_shape_edge_clearance;
@@ -106,6 +107,7 @@ pub(crate) fn plan_span_phases(
 struct SpanObstacleCtx<'a> {
     board: &'a BoardIr,
     cu_layers: &'a [String],
+    voltage: Option<VoltageCtx<'a>>,
     pads: &'a [PadItem],
     keepouts: Vec<KeepoutItem>,
     edge_idx: Option<BoardEdgeIndex>,
@@ -120,6 +122,7 @@ fn span_clears_obstacles(
     out_vias: &[Via],
     net: &str,
     pos: Pt,
+    v_tented: bool,
     span: &ResolvedViaSpan,
 ) -> bool {
     let (board, cu_layers) = (ctx.board, ctx.cu_layers);
@@ -201,7 +204,7 @@ fn span_clears_obstacles(
         if same_named_net(net, &pad.net) {
             continue;
         }
-        let d_req = board.pair_clearance(net, &pad.net, None).max(hole_clr) as f64 - EPS_NM;
+        let d_req = board.pair_clearance(net, &pad.net, None).max(hole_clr);
         if pad
             .layers
             .iter()
@@ -210,17 +213,47 @@ fn span_clears_obstacles(
             let ov = (pad.kind == PadKind::Smd)
                 .then_some(board.rules.via_to_smd_nm)
                 .flatten();
-            let req = board.pair_clearance(net, &pad.net, ov) as f64 - EPS_NM;
+            let base_req = board.pair_clearance(net, &pad.net, ov);
+            let req = ctx
+                .voltage
+                .as_ref()
+                .and_then(|v| {
+                    v.worst_shared_surface_and_layer(
+                        pad.layers
+                            .iter()
+                            .filter(|l| span_layers.iter().any(|cl| cl == *l))
+                            .map(String::as_str),
+                        |l| v.pad_exposed(pad, l),
+                        |l| !v_tented && v.is_outer(l),
+                    )
+                    .map(|(_, surf, _)| v.clamp_req(board, net, &pad.net, surf, base_req))
+                })
+                .unwrap_or(base_req) as f64
+                - EPS_NM;
             if pad.shape.dist_to_circle(pos, dia / 2) < req
-                || pad.shape.dist_to_circle(pos, drill / 2) < d_req
+                || pad.shape.dist_to_circle(pos, drill / 2) < d_req as f64 - EPS_NM
             {
                 return false;
             }
         }
-        if let Some(ref ds) = pad.drill_shape
-            && ds.dist_to_circle(pos, dia / 2) < d_req
-        {
-            return false;
+        if let Some(ref ds) = pad.drill_shape {
+            let td_req = if pad.kind == PadKind::Tht
+                && let Some(ref v) = ctx.voltage
+                && let Some((_, surf, _)) = v.worst_shared_surface_and_layer(
+                    span_layers
+                        .iter()
+                        .filter(|cl| !pad.layers.iter().any(|l| l == *cl))
+                        .map(String::as_str),
+                    |_| true,
+                    |l| !v_tented && v.is_outer(l),
+                ) {
+                v.clamp_req(board, net, &pad.net, surf, d_req)
+            } else {
+                d_req
+            };
+            if ds.dist_to_circle(pos, dia / 2) < td_req as f64 - EPS_NM {
+                return false;
+            }
         }
     }
     if board.tracks.iter().any(|tr| {
@@ -228,7 +261,9 @@ fn span_clears_obstacles(
             && span_layers.iter().any(|l| l == &tr.layer)
             && !via_clears_track(
                 board,
-                (net, pos, dia, drill),
+                ctx.voltage.as_ref(),
+                &tr.layer,
+                (net, pos, dia, drill, v_tented),
                 (&tr.net, tr.a, tr.b, tr.width),
                 hole_clr,
             )
@@ -239,7 +274,11 @@ fn span_clears_obstacles(
         if !same_named_net(net, p.net)
             && p.layer_idx.is_some_and(|li| li >= span.lo && li <= span.hi)
         {
-            let req = board.pair_clearance(net, p.net, p.clearance_override);
+            let base_req = board.pair_clearance(net, p.net, p.clearance_override);
+            let req = ctx.voltage.as_ref().map_or(base_req, |v| {
+                let (surf, _) = v.surface(p.layer, !v_tented && v.is_outer(p.layer), false);
+                v.clamp_req(board, net, p.net, surf, base_req)
+            });
             let d_req = board.pair_clearance(net, p.net, None).max(hole_clr);
             if via_bb.expand(req.max(d_req)).intersects(p.bbox)
                 && (p.indexed.dist_to_shape_bounded(&via_shape, req) < req as f64 - EPS_NM
@@ -254,13 +293,15 @@ fn span_clears_obstacles(
         let other_ply = via_ply_span(other, cu_layers, &board.layers);
         via_clears_via(
             board,
-            (net, pos, dia, drill, (span.lo, span.hi)),
+            ctx.voltage.as_ref(),
+            (net, pos, dia, drill, (span.lo, span.hi), v_tented),
             (
                 &other.net,
                 other.pos,
                 other.diameter,
                 other.drill,
                 other_ply,
+                other.tented,
             ),
             (h2h, hole_clr, n_cu),
         )
@@ -425,6 +466,7 @@ pub(crate) fn apply_post_route_via_spans(
     let ctx = SpanObstacleCtx {
         board,
         cu_layers: &cu_layers,
+        voltage: VoltageCtx::new(board, &cu_layers),
         pads: &pads,
         keepouts: collect_keepouts(board),
         edge_idx: BoardEdgeIndex::new(board),
@@ -453,7 +495,9 @@ pub(crate) fn apply_post_route_via_spans(
                     || s.via_drill_nm > v.drill
                     || s.lo < v_lo
                     || s.hi > v_hi;
-                if !needs_check || span_clears_obstacles(&ctx, &out_vias, &v.net, v.pos, s) {
+                if !needs_check
+                    || span_clears_obstacles(&ctx, &out_vias, &v.net, v.pos, v.tented, s)
+                {
                     dims.push((s.via_dia_nm, s.via_drill_nm));
                 } else if chain.len() == 1
                     && s.lo >= v_lo

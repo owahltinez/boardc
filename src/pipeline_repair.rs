@@ -18,6 +18,10 @@ use crate::pipeline_repair_pour::{
 use crate::route::{
     RouteOptions, RouteSummary, apply_match_group_tuning, route_board_ir, route_board_ir_inner,
 };
+use crate::route_resolve::{
+    count_unlocked_routed_drc_errors, count_unlocked_routed_drc_errors_in_viols,
+    is_unlocked_routed_item,
+};
 use crate::zones::{ZoneReport, fill_zones};
 
 const BASE_REROUTE_PAD_MM: f64 = 2.0;
@@ -153,27 +157,13 @@ fn is_repairable_kind(kind: ViolationKind) -> bool {
             | ViolationKind::TrackDangling
             | ViolationKind::ViaDangling
             | ViolationKind::MinTraceWidth
+            | ViolationKind::CurrentCapacity
+            | ViolationKind::VoltageClearance
             | ViolationKind::MaxLength
             | ViolationKind::MaxVias
             | ViolationKind::DiffPairGap
             | ViolationKind::DiffPairSkew
     )
-}
-
-fn is_unlocked_routed_item(board: &BoardIr, item: &str) -> bool {
-    if let Some(idx) = item
-        .strip_prefix("track#")
-        .and_then(|s| s.parse::<usize>().ok())
-    {
-        return board.tracks.get(idx).is_some_and(|t| !t.locked);
-    }
-    if let Some(idx) = item
-        .strip_prefix("via#")
-        .and_then(|s| s.parse::<usize>().ok())
-    {
-        return board.vias.get(idx).is_some_and(|v| !v.locked);
-    }
-    false
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -611,19 +601,27 @@ impl<'a> RepairState<'a> {
         &mut self,
         board: &mut BoardIr,
         snap: BoardSnapshot,
-        cand_summary: RouteSummary,
+        mut cand_summary: RouteSummary,
         targets: impl IntoIterator<Item = String>,
         extra_keepouts: Vec<Keepout>,
     ) -> Result<bool, String> {
         let cand_zone_rep = self.zone_state.is_some().then(|| fill_zones(board));
-        let cand_eval = eval_repair_state_with_static(
+        let viols = check_repair_drc(board, &self.drc_static);
+        let cand_drc_errors = count_unlocked_routed_drc_errors_in_viols(
             board,
+            &viols,
+            self.cfg.reroute_nets.as_ref(),
+            &self.cfg.ignored_nets,
+        );
+        let cand_eval = eval_repair_violations(
+            board,
+            viols,
             &self.cfg.ignored_nets,
             cand_summary.unconnected_pairs,
             cand_zone_rep.as_ref(),
-            &self.drc_static,
         );
         if cand_eval.score.is_better_than(&self.cur_eval.score) {
+            cand_summary.drc_violations = cand_drc_errors;
             self.summary = cand_summary;
             self.repaired_nets.extend(targets);
             self.cur_eval = cand_eval;
@@ -1206,9 +1204,6 @@ pub(crate) fn route_with_repair_and_zones(
     };
 
     let mut summary = state.summary;
-    if !state.pour_keepouts.is_empty() {
-        summary.drc_violations = state.cur_eval.score.geom_viols;
-    }
     let repaired_nets = state.repaired_nets;
     let can_tune = cfg.tune_match_groups && hard_deadline.is_none_or(|dl| Instant::now() < dl);
     let has_tune_rules = board.constraints.has_tune_rules();
@@ -1232,6 +1227,10 @@ pub(crate) fn route_with_repair_and_zones(
         }
         false
     };
+    if tuned_tracks || !saved_filled_pours.is_empty() {
+        summary.drc_violations =
+            count_unlocked_routed_drc_errors(board, cfg.reroute_nets.as_ref(), &cfg.ignored_nets);
+    }
 
     let precomputed_zones = if !tuned_tracks {
         state.zone_state.map(|rep| (saved_filled_pours, rep))

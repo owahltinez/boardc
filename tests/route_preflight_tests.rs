@@ -4,9 +4,10 @@ use std::time::Instant;
 
 use boardc::drc::{ViolationKind, check_board_drc};
 use boardc::ir::{
-    BoardIr, BoardSpec, CapProximityRule, Constraints, DesignRules, FootprintSpec, Keepout,
-    KeepoutKind, LayerDef, LayerKind, MatchGroupRule, MaxLengthRule, NetClass, NetDef, PadDef,
-    PadKind, PadShape, Placement, PourSpec, Pt, Side, Track, Via, mm, um,
+    BoardIr, BoardSpec, CapProximityRule, Constraints, DesignRules, DiffPairRule, FilledPour,
+    FootprintSpec, Keepout, KeepoutKind, LayerDef, LayerKind, MatchGroupRule, MaxLengthRule,
+    NetClass, NetDef, PadDef, PadKind, PadShape, Placement, PourPoly, PourSpec, Pt, Side, Track,
+    Via, mm, um,
 };
 use boardc::preflight::{PreflightSummary, run_preflight};
 use boardc::route::{RouteOptions, RouteSummary, route_board_ir, to_viahop_board};
@@ -2201,5 +2202,822 @@ fn route_bridge_circumscribes_roundrect_pads_to_match_exact_drc() {
         drc.passed,
         "routed track past RoundRect pads must pass exact DRC: {:?}",
         drc.violations
+    );
+}
+
+#[test]
+fn issue71_route_enforces_ipc2152_width_and_ipc2221_clearance_without_inflating_0v_nets() {
+    let layer_t = |name: &str, kind: LayerKind, side: Option<Side>, thickness_nm: i64| LayerDef {
+        name: name.into(),
+        kind,
+        side,
+        thickness_nm: Some(thickness_nm),
+    };
+    let mut footprints = BTreeMap::new();
+    footprints.insert("P1".into(), term_fp(mm(0.8), &["F.Cu", "F.Mask"]));
+
+    let mut nets = BTreeMap::new();
+    nets.insert(
+        "PWR".into(),
+        NetDef {
+            max_current_ma: Some(500.0),
+            voltage_v: Some(5.0),
+            ..Default::default()
+        },
+    );
+    nets.insert(
+        "SIG_A".into(),
+        NetDef {
+            voltage_v: Some(0.0),
+            ..Default::default()
+        },
+    );
+    nets.insert(
+        "SIG_B".into(),
+        NetDef {
+            voltage_v: Some(0.0),
+            ..Default::default()
+        },
+    );
+
+    let spec = BoardSpec {
+        name: "issue71".into(),
+        outline: rect_pts(0.0, 0.0, 20.0, 15.0),
+        layers: vec![
+            layer_t("F.Cu", LayerKind::Signal, Some(Side::Top), 35_000),
+            layer_t("In1.Cu", LayerKind::Signal, None, 17_500),
+            layer_t("In2.Cu", LayerKind::Plane, None, 17_500),
+            layer_t("B.Cu", LayerKind::Signal, Some(Side::Bottom), 35_000),
+        ],
+        footprints,
+        placements: vec![
+            place_1pin("U1", "P1", (4.0, 7.0), Side::Top, "PWR"),
+            place_1pin("U2", "P1", (16.0, 7.0), Side::Top, "PWR"),
+            place_1pin("U3", "P1", (10.0, 7.0), Side::Top, "SIG_A"),
+            place_1pin("U4", "P1", (10.0, 11.0), Side::Top, "SIG_A"),
+            place_1pin("U5", "P1", (4.0, 11.0), Side::Top, "SIG_B"),
+            place_1pin("U6", "P1", (16.0, 11.0), Side::Top, "SIG_B"),
+        ],
+        nets,
+        rules: DesignRules {
+            track_width_nm: um(90.0),
+            clearance_nm: um(75.0),
+            via_dia_nm: um(300.0),
+            via_drill_nm: um(150.0),
+            min_annular_ring_nm: um(75.0),
+            hole_to_hole_nm: um(200.0),
+            edge_clearance_nm: um(300.0),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut board = BoardIr::from_spec(&spec).unwrap();
+    let vboard = to_viahop_board(&board, &HashSet::new(), None).unwrap();
+    let pwr_rules = &vboard.nets[vboard.net_name_to_id["PWR"]].rules;
+    let siga_rules = &vboard.nets[vboard.net_name_to_id["SIG_A"]].rules;
+    let sigb_rules = &vboard.nets[vboard.net_name_to_id["SIG_B"]].rules;
+    assert!(
+        pwr_rules.width > 105.0 && pwr_rules.clearance >= 100.0,
+        "PWR rules should enforce IPC-2152 width and B2 voltage clearance: width={}, clr={}",
+        pwr_rules.width,
+        pwr_rules.clearance
+    );
+    assert!(
+        (siga_rules.clearance - 75.0).abs() < 1e-6 && (sigb_rules.clearance - 75.0).abs() < 1e-6,
+        "0V nets must keep base 75 um clearance without voltage inflation: a={}, b={}",
+        siga_rules.clearance,
+        sigb_rules.clearance
+    );
+
+    let summary = route_board_ir(&mut board, &RouteOptions::default()).unwrap();
+    assert_eq!(summary.unconnected_pairs, 0);
+    assert_eq!(summary.drc_violations, 0);
+    let drc = check_board_drc(&board);
+    assert!(
+        drc.passed,
+        "issue #71 repro must pass full DRC with 0 current_capacity/voltage_clearance errors: {:?}",
+        drc.violations
+    );
+}
+
+fn rect_pad_fp(w_nm: i64, h_nm: i64) -> FootprintSpec {
+    custom_fp(vec![PadDef {
+        name: "1".into(),
+        kind: PadKind::Smd,
+        shape: PadShape::Rect {
+            width: w_nm,
+            height: h_nm,
+        },
+        pos: Pt::new(0, 0),
+        rot_deg: 0.0,
+        drill_nm: None,
+        drill_size_nm: None,
+        layers: vec!["F.Cu".into(), "F.Mask".into()],
+        mask_margin_nm: None,
+        paste_margin_nm: None,
+    }])
+}
+
+fn build_offgrid_pofv_board(pad_h_nm: i64, in2_corridor_top_mm: f64) -> BoardIr {
+    let mut footprints = BTreeMap::new();
+    footprints.insert("P_RECT".into(), rect_pad_fp(um(250.0), pad_h_nm));
+    footprints.insert("P_SM".into(), term_fp(um(600.0), &["F.Cu", "F.Mask"]));
+
+    let mut net_classes = BTreeMap::new();
+    net_classes.insert(
+        "Power".into(),
+        NetClass {
+            name: "Power".into(),
+            track_width_nm: um(220.0),
+            clearance_nm: um(102.0),
+            via_dia_nm: um(300.0),
+            via_drill_nm: um(150.0),
+            diff_pair_width_nm: None,
+            diff_pair_gap_nm: None,
+            via_layers: None,
+            max_current_ma: None,
+            max_temp_rise_c: None,
+            voltage_v: None,
+            min_voltage_v: None,
+        },
+    );
+    let mut nets = BTreeMap::new();
+    nets.insert(
+        "PWR".into(),
+        NetDef {
+            class: "Power".into(),
+            ..Default::default()
+        },
+    );
+    nets.insert(
+        "SIG".into(),
+        NetDef {
+            class: "Default".into(),
+            ..Default::default()
+        },
+    );
+
+    let spec = BoardSpec {
+        name: "offgrid_pofv".into(),
+        outline: rect_pts(0.0, 0.0, 16.0, 14.0),
+        layers: vec![
+            layer_sig("F.Cu", Some(Side::Top)),
+            layer_plane("In1.Cu"),
+            layer_sig("In2.Cu", None),
+            layer_sig("B.Cu", Some(Side::Bottom)),
+        ],
+        footprints,
+        placements: vec![
+            place_1pin("U3", "P_RECT", (7.25, 7.3625), Side::Top, "SIG"),
+            place_1pin("U4", "P_SM", (10.0, 10.5), Side::Top, "SIG"),
+            place_1pin("P1", "P_SM", (4.0, 7.05), Side::Top, "PWR"),
+            place_1pin("P2", "P_SM", (11.0, 7.05), Side::Top, "PWR"),
+        ],
+        keepouts: vec![
+            Keepout {
+                kind: KeepoutKind::Track,
+                layers: vec!["F.Cu".into(), "B.Cu".into()],
+                poly: rect_pts(5.5, 1.0, 7.12, 13.0),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::Track,
+                layers: vec!["F.Cu".into(), "B.Cu".into()],
+                poly: rect_pts(7.38, 1.0, 9.0, 13.0),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::Track,
+                layers: vec!["F.Cu".into(), "B.Cu".into()],
+                poly: rect_pts(7.12, 1.0, 7.38, 7.01),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::Track,
+                layers: vec!["F.Cu".into(), "B.Cu".into()],
+                poly: rect_pts(7.12, 7.72, 7.38, 13.0),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::All,
+                layers: vec!["In2.Cu".into()],
+                poly: rect_pts(5.5, 0.0, 9.0, 6.90),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::All,
+                layers: vec!["In2.Cu".into()],
+                poly: rect_pts(5.5, in2_corridor_top_mm, 9.0, 14.0),
+                max_height_nm: None,
+            },
+        ],
+        net_classes,
+        nets,
+        rules: DesignRules {
+            track_width_nm: um(95.0),
+            clearance_nm: um(90.0),
+            via_dia_nm: um(250.0),
+            via_drill_nm: um(125.0),
+            min_annular_ring_nm: um(50.0),
+            hole_to_hole_nm: um(150.0),
+            edge_clearance_nm: um(300.0),
+            via_at_smd: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    BoardIr::from_spec(&spec).unwrap()
+}
+
+#[test]
+fn issue73_offgrid_pofv_tight_corridor_routes_drc_clean() {
+    let mut board = build_offgrid_pofv_board(um(700.0), 7.70);
+    let summary = route_board_ir(
+        &mut board,
+        &RouteOptions {
+            via_at_smd: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(summary.unconnected_pairs, 0);
+    assert_eq!(summary.drc_violations, 0);
+    let drc = check_board_drc(&board);
+    assert!(
+        drc.passed,
+        "issue #73 offgrid POFV tight corridor must pass DRC: {:?}",
+        drc.violations
+    );
+}
+
+#[test]
+fn issue73_small_pad_offgrid_pofv_detours_wide_inner_track() {
+    // 250x250 um pad pins the POFV via at (7.25, 7.3625), so PWR must detour through y > 7.70 on In2.Cu.
+    let mut board = build_offgrid_pofv_board(um(250.0), 8.20);
+    let summary = route_board_ir(
+        &mut board,
+        &RouteOptions {
+            via_at_smd: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(summary.unconnected_pairs, 0);
+    assert_eq!(summary.drc_violations, 0);
+    let drc = check_board_drc(&board);
+    assert!(
+        drc.passed,
+        "small-pad offgrid POFV must pass DRC by detouring wide inner track: {:?}",
+        drc.violations
+    );
+}
+
+#[test]
+fn high_voltage_48v_separates_b2_b4_and_handles_swing_and_nonet_pour() {
+    let mut footprints = BTreeMap::new();
+    footprints.insert("P1".into(), term_fp(mm(0.8), &["F.Cu", "F.Mask"]));
+
+    let mut nets = BTreeMap::new();
+    nets.insert(
+        "HV".into(),
+        NetDef {
+            voltage_v: Some(48.0),
+            ..Default::default()
+        },
+    );
+    nets.insert(
+        "SWING".into(),
+        NetDef {
+            min_voltage_v: Some(-12.0),
+            voltage_v: Some(12.0),
+            ..Default::default()
+        },
+    );
+    nets.insert(
+        "POS12".into(),
+        NetDef {
+            voltage_v: Some(12.0),
+            ..Default::default()
+        },
+    );
+    nets.insert(
+        "SIG".into(),
+        NetDef {
+            voltage_v: Some(0.0),
+            ..Default::default()
+        },
+    );
+
+    let spec = BoardSpec {
+        name: "hv48".into(),
+        outline: rect_pts(0.0, 0.0, 24.0, 18.0),
+        layers: vec![
+            layer_sig("F.Cu", Some(Side::Top)),
+            layer_plane("In1.Cu"),
+            layer_sig("B.Cu", Some(Side::Bottom)),
+        ],
+        footprints,
+        placements: vec![
+            place_1pin("U1", "P1", (4.0, 6.0), Side::Top, "HV"),
+            place_1pin("U2", "P1", (20.0, 6.0), Side::Top, "HV"),
+            place_1pin("U3", "P1", (4.0, 12.0), Side::Top, "SWING"),
+            place_1pin("U4", "P1", (12.0, 12.0), Side::Top, "POS12"),
+            place_1pin("U5", "P1", (12.0, 15.0), Side::Top, "SIG"),
+        ],
+        pours: vec![PourSpec {
+            name: "NONET_PLANE".into(),
+            net: String::new(),
+            layer: "In1.Cu".into(),
+            outline: rect_pts(1.0, 1.0, 23.0, 17.0),
+            ..Default::default()
+        }],
+        nets,
+        rules: DesignRules {
+            track_width_nm: um(120.0),
+            clearance_nm: um(80.0),
+            via_dia_nm: um(300.0),
+            via_drill_nm: um(150.0),
+            min_annular_ring_nm: um(75.0),
+            hole_to_hole_nm: um(200.0),
+            edge_clearance_nm: um(300.0),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut board = BoardIr::from_spec(&spec).unwrap();
+    let vboard = to_viahop_board(&board, &HashSet::new(), None).unwrap();
+    let hv = &vboard.nets[vboard.net_name_to_id["HV"]].rules;
+    let swing = &vboard.nets[vboard.net_name_to_id["SWING"]].rules;
+    let pos12 = &vboard.nets[vboard.net_name_to_id["POS12"]].rules;
+
+    // 48V: B2 = 600um (pad clearance), B4 = 130um (via_wire / via_via with tented vias).
+    assert!(
+        hv.clearance >= 600.0 - 1e-3 && hv.smd_smd >= 600.0 - 1e-3,
+        "HV pad clearance must use B2 (>=600um): {:?}",
+        hv
+    );
+    assert!(
+        (hv.via_wire - 130.0).abs() < 1e-3 && (hv.via_via - 130.0).abs() < 1e-3,
+        "HV via_wire/via_via must use B4 (130um) without B2 clobbering: {:?}",
+        hv
+    );
+    // SWING (-12..12V) vs POS12 (+12V) has dV=24V (B2=100um) even though both peak at 12V.
+    assert!(
+        swing.clearance >= 100.0 - 1e-3 && pos12.clearance >= 100.0 - 1e-3,
+        "equal-peak swinging nets must both receive 24V B2 floor: swing={}, pos12={}",
+        swing.clearance,
+        pos12.clearance
+    );
+
+    // Also verify routing HV next to no-net plane pour passes full DRC.
+    let summary = route_board_ir(&mut board, &RouteOptions::default()).unwrap();
+    assert_eq!(summary.unconnected_pairs, 0);
+    assert_eq!(summary.drc_violations, 0);
+    let drc = check_board_drc(&board);
+    assert!(drc.passed, "HV board DRC failed: {:?}", drc.violations);
+}
+
+#[test]
+fn diff_pair_current_voltage_and_npth_tuning_match_drc() {
+    let layer_t = |name: &str, kind: LayerKind, side: Option<Side>, thickness_nm: i64| LayerDef {
+        name: name.into(),
+        kind,
+        side,
+        thickness_nm: Some(thickness_nm),
+    };
+    let mut footprints = BTreeMap::new();
+    footprints.insert(
+        "PAIR_HDR".into(),
+        custom_fp(vec![
+            PadDef {
+                name: "1".into(),
+                kind: PadKind::Smd,
+                shape: PadShape::Rect {
+                    width: um(400.0),
+                    height: um(500.0),
+                },
+                pos: Pt::new(0, um(600.0)),
+                rot_deg: 0.0,
+                drill_nm: None,
+                drill_size_nm: None,
+                layers: vec!["F.Cu".into(), "F.Mask".into()],
+                mask_margin_nm: None,
+                paste_margin_nm: None,
+            },
+            PadDef {
+                name: "2".into(),
+                kind: PadKind::Smd,
+                shape: PadShape::Rect {
+                    width: um(400.0),
+                    height: um(500.0),
+                },
+                pos: Pt::new(0, um(-600.0)),
+                rot_deg: 0.0,
+                drill_nm: None,
+                drill_size_nm: None,
+                layers: vec!["F.Cu".into(), "F.Mask".into()],
+                mask_margin_nm: None,
+                paste_margin_nm: None,
+            },
+        ]),
+    );
+    footprints.insert("P1".into(), term_fp(um(600.0), &["F.Cu", "F.Mask"]));
+    footprints.insert(
+        "MH".into(),
+        custom_fp(vec![PadDef {
+            name: "1".into(),
+            kind: PadKind::Npth,
+            shape: PadShape::Circle {
+                diameter: um(1000.0),
+            },
+            pos: Pt::new(0, 0),
+            rot_deg: 0.0,
+            drill_nm: Some(um(1000.0)),
+            drill_size_nm: None,
+            layers: Vec::new(),
+            mask_margin_nm: None,
+            paste_margin_nm: None,
+        }]),
+    );
+
+    let mut nets = BTreeMap::new();
+    nets.insert(
+        "DP_P".into(),
+        NetDef {
+            max_current_ma: Some(1200.0),
+            voltage_v: Some(48.0),
+            ..Default::default()
+        },
+    );
+    nets.insert(
+        "DP_N".into(),
+        NetDef {
+            max_current_ma: Some(1200.0),
+            voltage_v: Some(0.0),
+            ..Default::default()
+        },
+    );
+    nets.insert(
+        "MG_A".into(),
+        NetDef {
+            voltage_v: Some(48.0),
+            ..Default::default()
+        },
+    );
+    nets.insert(
+        "MG_B".into(),
+        NetDef {
+            voltage_v: Some(48.0),
+            ..Default::default()
+        },
+    );
+
+    let spec = BoardSpec {
+        name: "dp_curr_volt_npth".into(),
+        outline: rect_pts(0.0, 0.0, 30.0, 20.0),
+        layers: vec![
+            layer_t("F.Cu", LayerKind::Signal, Some(Side::Top), 35_000),
+            layer_t("In1.Cu", LayerKind::Signal, None, 17_500),
+            layer_t("In2.Cu", LayerKind::Plane, None, 17_500),
+            layer_t("B.Cu", LayerKind::Signal, Some(Side::Bottom), 35_000),
+        ],
+        footprints,
+        placements: vec![
+            place_2pin("J1", "PAIR_HDR", (4.0, 6.0), 0.0, Side::Top, "DP_P", "DP_N"),
+            place_2pin(
+                "J2",
+                "PAIR_HDR",
+                (22.0, 6.0),
+                0.0,
+                Side::Top,
+                "DP_P",
+                "DP_N",
+            ),
+            place_1pin("U1", "P1", (4.0, 14.0), Side::Top, "MG_A"),
+            place_1pin("U2", "P1", (16.0, 14.0), Side::Top, "MG_A"),
+            place_1pin("U3", "P1", (4.0, 17.0), Side::Top, "MG_B"),
+            place_1pin("U4", "P1", (24.0, 17.0), Side::Top, "MG_B"),
+            // NPTH mounting hole placed above the MG_A straight line so tuning meanders pass near it.
+            place_1pin("H1", "MH", (10.0, 15.05), Side::Top, ""),
+        ],
+        nets,
+        constraints: Constraints {
+            diff_pairs: vec![DiffPairRule {
+                name: "DP".into(),
+                pos_net: "DP_P".into(),
+                neg_net: "DP_N".into(),
+                width_nm: Some(um(100.0)),
+                gap_nm: Some(um(100.0)),
+                gap_tolerance_nm: None,
+                max_uncoupled_nm: Some(mm(4.0)),
+                max_skew_nm: Some(um(500.0)),
+                target_zdiff_ohm: None,
+                zdiff_tolerance_pct: None,
+                ref_layers: Vec::new(),
+                check_ref_plane: false,
+            }],
+            match_groups: vec![MatchGroupRule {
+                name: "MG".into(),
+                nets: vec!["MG_A".into(), "MG_B".into()],
+                tolerance_nm: um(200.0),
+                target_nm: None,
+            }],
+            ..Default::default()
+        },
+        rules: DesignRules {
+            track_width_nm: um(100.0),
+            clearance_nm: um(100.0),
+            via_dia_nm: um(300.0),
+            via_drill_nm: um(150.0),
+            min_annular_ring_nm: um(75.0),
+            hole_to_hole_nm: um(200.0),
+            hole_clearance_nm: Some(um(150.0)),
+            edge_clearance_nm: um(300.0),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut board = BoardIr::from_spec(&spec).unwrap();
+    let summary = route_board_ir(&mut board, &RouteOptions::default()).unwrap();
+    assert_eq!(summary.unconnected_pairs, 0);
+    assert_eq!(summary.drc_violations, 0);
+    let drc = check_board_drc(&board);
+    assert!(
+        drc.passed,
+        "diff-pair with current+voltage and 48V tuning near NPTH must pass DRC: {:?}",
+        drc.violations
+    );
+    assert_eq!(
+        drc.violations
+            .iter()
+            .filter(|v| matches!(
+                v.kind,
+                ViolationKind::DiffPairGap
+                    | ViolationKind::CurrentCapacity
+                    | ViolationKind::VoltageClearance
+            ))
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn step2_pofv_skips_unmovable_first_via_and_fixes_second_via() {
+    // Cluster 1 at y=4.0: tiny 250um unmovable pad with PWR1 detour blocked (unmovable).
+    // Cluster 2 at y=10.0: 700um movable pad with PWR2 tight corridor (must still be fixed!).
+    let mut footprints = BTreeMap::new();
+    footprints.insert("P_TINY".into(), rect_pad_fp(um(250.0), um(250.0)));
+    footprints.insert("P_LARGE".into(), rect_pad_fp(um(250.0), um(700.0)));
+    footprints.insert("P_SM".into(), term_fp(um(600.0), &["F.Cu", "F.Mask"]));
+
+    let mut net_classes = BTreeMap::new();
+    net_classes.insert(
+        "Power".into(),
+        NetClass {
+            name: "Power".into(),
+            track_width_nm: um(220.0),
+            clearance_nm: um(102.0),
+            via_dia_nm: um(300.0),
+            via_drill_nm: um(150.0),
+            diff_pair_width_nm: None,
+            diff_pair_gap_nm: None,
+            via_layers: None,
+            max_current_ma: None,
+            max_temp_rise_c: None,
+            voltage_v: None,
+            min_voltage_v: None,
+        },
+    );
+    let mut nets = BTreeMap::new();
+    for pwr in ["PWR1", "PWR2"] {
+        nets.insert(
+            pwr.into(),
+            NetDef {
+                class: "Power".into(),
+                ..Default::default()
+            },
+        );
+    }
+    for sig in ["SIG1", "SIG2"] {
+        nets.insert(
+            sig.into(),
+            NetDef {
+                class: "Default".into(),
+                ..Default::default()
+            },
+        );
+    }
+
+    let spec = BoardSpec {
+        name: "two_pofv_clusters".into(),
+        outline: rect_pts(0.0, 0.0, 16.0, 16.0),
+        layers: vec![
+            layer_sig("F.Cu", Some(Side::Top)),
+            layer_plane("In1.Cu"),
+            layer_sig("In2.Cu", None),
+            layer_sig("B.Cu", Some(Side::Bottom)),
+        ],
+        footprints,
+        placements: vec![
+            // Cluster 1 (y=4.0): tiny unmovable pad
+            place_1pin("U1", "P_TINY", (7.25, 4.3625), Side::Top, "SIG1"),
+            place_1pin("U1B", "P_SM", (10.0, 2.0), Side::Top, "SIG1"),
+            place_1pin("P1A", "P_SM", (4.0, 4.05), Side::Top, "PWR1"),
+            place_1pin("P1B", "P_SM", (11.0, 4.05), Side::Top, "PWR1"),
+            // Cluster 2 (y=11.0): movable large pad
+            place_1pin("U2", "P_LARGE", (7.25, 11.3625), Side::Top, "SIG2"),
+            place_1pin("U2B", "P_SM", (10.0, 14.0), Side::Top, "SIG2"),
+            place_1pin("P2A", "P_SM", (4.0, 11.05), Side::Top, "PWR2"),
+            place_1pin("P2B", "P_SM", (11.0, 11.05), Side::Top, "PWR2"),
+        ],
+        keepouts: vec![
+            // Block F.Cu/B.Cu around U1 & U2 and pinch In2.Cu corridors at both clusters.
+            Keepout {
+                kind: KeepoutKind::Track,
+                layers: vec!["F.Cu".into(), "B.Cu".into()],
+                poly: rect_pts(5.5, 0.5, 7.12, 15.5),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::Track,
+                layers: vec!["F.Cu".into(), "B.Cu".into()],
+                poly: rect_pts(7.38, 0.5, 9.0, 15.5),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::Track,
+                layers: vec!["F.Cu".into(), "B.Cu".into()],
+                poly: rect_pts(7.12, 0.5, 7.38, 4.01),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::Track,
+                layers: vec!["F.Cu".into(), "B.Cu".into()],
+                poly: rect_pts(7.12, 4.72, 7.38, 11.01),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::Track,
+                layers: vec!["F.Cu".into(), "B.Cu".into()],
+                poly: rect_pts(7.12, 11.72, 7.38, 15.5),
+                max_height_nm: None,
+            },
+            // Cluster 1 In2.Cu corridor too tight for PWR1 + U1 via, forcing unresolvable conflict on SIG1/PWR1.
+            Keepout {
+                kind: KeepoutKind::All,
+                layers: vec!["In2.Cu".into()],
+                poly: rect_pts(5.5, 0.0, 9.0, 3.85),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::All,
+                layers: vec!["In2.Cu".into()],
+                poly: rect_pts(5.5, 4.25, 9.0, 10.90),
+                max_height_nm: None,
+            },
+            // Cluster 2 In2.Cu corridor allows U2 POFV nudge inside 700um pad.
+            Keepout {
+                kind: KeepoutKind::All,
+                layers: vec!["In2.Cu".into()],
+                poly: rect_pts(5.5, 11.70, 9.0, 16.0),
+                max_height_nm: None,
+            },
+        ],
+        net_classes,
+        nets,
+        rules: DesignRules {
+            track_width_nm: um(95.0),
+            clearance_nm: um(90.0),
+            via_dia_nm: um(250.0),
+            via_drill_nm: um(125.0),
+            min_annular_ring_nm: um(50.0),
+            hole_to_hole_nm: um(150.0),
+            edge_clearance_nm: um(300.0),
+            via_at_smd: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut board = BoardIr::from_spec(&spec).unwrap();
+    let _summary = route_board_ir(
+        &mut board,
+        &RouteOptions {
+            via_at_smd: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let drc = check_board_drc(&board);
+    let cluster2_viols: Vec<_> = drc
+        .violations
+        .iter()
+        .filter(|v| {
+            v.net_a == "SIG2" || v.net_a == "PWR2" || v.net_b == "SIG2" || v.net_b == "PWR2"
+        })
+        .collect();
+    assert!(
+        cluster2_viols.is_empty(),
+        "Step 2 must not starve on Cluster 1 and must fix Cluster 2: {:?}",
+        cluster2_viols
+    );
+}
+
+#[test]
+fn reroute_ignored_locked_via_and_stale_signal_pour_summary_accuracy() {
+    let mut footprints = BTreeMap::new();
+    footprints.insert("P1".into(), term_fp(mm(0.8), &["F.Cu", "F.Mask"]));
+
+    let spec = BoardSpec {
+        name: "reroute_stale_pour".into(),
+        outline: rect_pts(0.0, 0.0, 20.0, 15.0),
+        layers: vec![
+            layer_sig("F.Cu", Some(Side::Top)),
+            layer_sig("B.Cu", Some(Side::Bottom)),
+        ],
+        footprints,
+        placements: vec![
+            place_1pin("U1", "P1", (3.0, 5.0), Side::Top, "SIG"),
+            place_1pin("U2", "P1", (15.0, 5.0), Side::Top, "SIG"),
+            place_1pin("U3", "P1", (3.0, 10.0), Side::Top, "IGN"),
+            place_1pin("U4", "P1", (15.0, 10.0), Side::Top, "IGN"),
+        ],
+        rules: DesignRules {
+            track_width_nm: um(150.0),
+            clearance_nm: um(150.0),
+            via_dia_nm: um(300.0),
+            via_drill_nm: um(150.0),
+            min_annular_ring_nm: um(75.0),
+            hole_to_hole_nm: um(200.0),
+            edge_clearance_nm: um(300.0),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut board = BoardIr::from_spec(&spec).unwrap();
+    // Pre-existing locked via on SIG (must remain locked!).
+    board.vias.push(Via {
+        net: "SIG".into(),
+        pos: Pt::new(mm(9.0), mm(3.0)),
+        diameter: um(300.0),
+        drill: um(150.0),
+        layers: ("F.Cu".into(), "B.Cu".into()),
+        locked: true,
+        tented: true,
+    });
+    // Unlocked IGN tracks violating clearance against each other / pads.
+    board.tracks.push(Track {
+        net: "IGN".into(),
+        layer: "F.Cu".into(),
+        a: Pt::new(mm(3.0), mm(10.0)),
+        b: Pt::new(mm(15.0), mm(10.0)),
+        width: um(150.0),
+        locked: false,
+    });
+    board.tracks.push(Track {
+        net: "OTHER_IGN".into(),
+        layer: "F.Cu".into(),
+        a: Pt::new(mm(6.0), mm(10.05)),
+        b: Pt::new(mm(12.0), mm(10.05)),
+        width: um(150.0),
+        locked: false,
+    });
+    // Stale signal-layer filled pour on F.Cu across the SIG route path.
+    board.filled_pours.push(FilledPour {
+        net: "GND".into(),
+        layer: "F.Cu".into(),
+        priority: 0,
+        polys: vec![PourPoly {
+            outer: rect_pts(1.0, 1.0, 19.0, 14.0),
+            holes: Vec::new(),
+        }],
+    });
+
+    let cfg = RouteOptions {
+        reroute_nets: Some(HashSet::from(["SIG".into()])),
+        ignored_nets: HashSet::from(["IGN".into(), "OTHER_IGN".into()]),
+        ..Default::default()
+    };
+    let summary = route_board_ir(&mut board, &cfg).unwrap();
+    assert_eq!(summary.unconnected_pairs, 0);
+    assert_eq!(
+        summary.drc_violations, 0,
+        "ignored nets and stale signal pours must not inflate summary.drc_violations"
+    );
+    assert!(
+        board
+            .vias
+            .iter()
+            .any(|v| v.net == "SIG" && v.pos == Pt::new(mm(9.0), mm(3.0)) && v.locked),
+        "pre-existing locked via must remain locked"
+    );
+    assert_eq!(
+        board.filled_pours.len(),
+        1,
+        "stale signal-layer filled_pours must be restored after conflict resolution"
     );
 }

@@ -8,7 +8,7 @@ use crate::drc_copper::{
     check_via_to_via_and_pad,
 };
 use crate::drc_dangling;
-use crate::drc_electrical::check_electrical_rules;
+use crate::drc_electrical::{check_electrical_rules, check_trace_current_capacity};
 use crate::drc_impedance::check_impedance_and_ref_planes;
 use crate::drc_layout::{
     check_courtyards_and_component_edges, check_height_clearances, check_keepouts,
@@ -141,8 +141,8 @@ pub fn check_board_drc(board: &BoardIr) -> DrcReport {
 
 /// Precomputed routing-invariant board state shared across repair-pass DRC evaluations.
 pub(crate) struct RepairDrcStatic {
-    cu_layers: Vec<String>,
-    pads: Vec<PadItem>,
+    pub(crate) cu_layers: Vec<String>,
+    pub(crate) pads: Vec<PadItem>,
     keepouts: Vec<KeepoutItem>,
     edge_idx: Option<BoardEdgeIndex>,
     pad_grid: SpatialGrid,
@@ -288,7 +288,7 @@ fn run_drc(board: &BoardIr, static_ctx: Option<&RepairDrcStatic>, full: bool) ->
         max_clr,
     };
 
-    let vctx = full.then(|| VoltageCtx::new(board, cu_layers)).flatten();
+    let vctx = VoltageCtx::new(board, cu_layers);
     let voltage = vctx.as_ref();
 
     let mut violations = std::thread::scope(|s| {
@@ -331,6 +331,9 @@ fn run_drc(board: &BoardIr, static_ctx: Option<&RepairDrcStatic>, full: bool) ->
                 check_electrical_rules(board, &inputs, &mut v);
                 check_silkscreen(board, edge_idx, shared_openings_ref, &mut v);
             } else {
+                if board.has_current_rules() {
+                    check_trace_current_capacity(board, &inputs, &mut v);
+                }
                 check_repair_constraints(board, pads, &mut v);
             }
             v

@@ -8,11 +8,16 @@ use viahop::board::{
 use viahop::dsn::KeepoutKind as ViahopKeepoutKind;
 use viahop::geometry::{BBox, Point, Shape};
 
-use crate::geom::{
-    ensure_ccw, local_to_board, pad_copper_layers, pad_drill_world_shape, pad_to_world_shape,
-    remap_layer_for_side,
+use crate::drc_voltage::layer_mask_side_bit;
+use crate::electrical::{
+    ConductorSurface, TraceThermalContext, compute_net_voltage_deltas, ipc2221_min_clearance_nm,
+    is_outer_layer, net_min_current_width_nm, resolve_thermal_context,
 };
-use crate::ir::{BoardIr, KeepoutKind, LayerKind, Nm, PadKind, Pt, nm_to_um, um};
+use crate::geom::{
+    GridQueryScratch, SpatialGrid as NmSpatialGrid, ensure_ccw, local_to_board, pad_copper_layers,
+    pad_drill_world_shape, pad_to_world_shape, remap_layer_for_side,
+};
+use crate::ir::{BBoxNm, BoardIr, KeepoutKind, LayerKind, Nm, PadKind, Pt, nm_to_um, um};
 use crate::route_mask::collect_mask_guards;
 use crate::shapes::ResolvedShape;
 
@@ -176,69 +181,81 @@ pub(crate) fn via_spanned_indices(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_net_rules(
     board: &BoardIr,
-    net_name: &str,
     class_name: &str,
-    signal_layers: &[usize],
-    num_layers: usize,
+    min_curr_w: Nm,
+    lo: usize,
+    hi: usize,
+    eff_dia_nm: Nm,
+    eff_drill_nm: Nm,
+    (v_pad_clr, v_via_wire_clr, v_via_via_clr): (Nm, Nm, Nm),
 ) -> NetRules {
     let nc = board.net_classes.get(class_name);
     let width = nm_to_um(
         nc.map_or(board.rules.track_width_nm, |c| c.track_width_nm)
-            .max(1),
+            .max(1)
+            .max(min_curr_w),
     );
-    let clearance = nm_to_um(
-        nc.map_or(board.rules.clearance_nm, |c| c.clearance_nm)
-            .max(0),
-    );
-    let clr_or = |v: Option<Nm>| match v {
-        Some(ov) if class_name == "Default" => nm_to_um(ov.max(0)),
-        Some(ov) => nm_to_um(ov.max(0)).max(clearance),
-        None => clearance,
+    let base_clr_nm = nc
+        .map_or(board.rules.clearance_nm, |c| c.clearance_nm)
+        .max(0);
+    let clearance = nm_to_um(base_clr_nm.max(v_pad_clr));
+    let clr_or = |v: Option<Nm>, v_floor: Nm| match v {
+        Some(ov) if class_name == "Default" => nm_to_um(ov.max(0).max(v_floor)),
+        Some(ov) => nm_to_um(ov.max(0).max(base_clr_nm).max(v_floor)),
+        None => nm_to_um(base_clr_nm.max(v_floor)),
     };
-    let spans = board.resolved_via_spans(net_name);
-    let covers_all_sig =
-        |s: &crate::ir::ResolvedViaSpan| signal_layers.iter().all(|&sl| s.lo <= sl && sl <= s.hi);
-    let (lo, hi, eff_dia_nm, eff_drill_nm) =
-        if let Some(s) = spans.iter().find(|s| covers_all_sig(s)) {
-            (s.lo, s.hi, s.via_dia_nm, s.via_drill_nm)
-        } else if spans.len() == 1 {
-            let s = &spans[0];
-            (s.lo, s.hi, s.via_dia_nm, s.via_drill_nm)
-        } else {
-            let lo = spans.iter().map(|s| s.lo).min().unwrap_or(0);
-            let hi = spans
-                .iter()
-                .map(|s| s.hi)
-                .max()
-                .unwrap_or_else(|| num_layers.saturating_sub(1));
-            let dia = spans
-                .iter()
-                .map(|s| s.via_dia_nm)
-                .max()
-                .unwrap_or(board.rules.via_dia_nm);
-            let drill = spans
-                .iter()
-                .map(|s| s.via_drill_nm)
-                .max()
-                .unwrap_or(board.rules.via_drill_nm);
-            (lo, hi, dia, drill)
-        };
     let via_dia = nm_to_um(eff_dia_nm.max(1));
     let via_drill = nm_to_um(eff_drill_nm.max(1));
     let via_padstack = format!("Via[{lo}-{hi}]_{via_dia:.0}:{via_drill:.0}_um");
     NetRules {
         width,
         clearance,
-        smd_smd: clr_or(board.rules.smd_to_smd_nm),
-        via_wire: clr_or(board.rules.via_to_track_nm),
-        via_via: clr_or(board.rules.via_to_via_nm),
-        via_smd: clr_or(board.rules.via_to_smd_nm),
+        smd_smd: clr_or(board.rules.smd_to_smd_nm, v_pad_clr),
+        via_wire: clr_or(board.rules.via_to_track_nm, v_via_wire_clr),
+        via_via: clr_or(board.rules.via_to_via_nm, v_via_via_clr),
+        via_smd: clr_or(board.rules.via_to_smd_nm, v_pad_clr),
         via_padstack,
         via_radius: via_dia * 0.5,
         via_drill,
         via_layers: (lo..=hi).collect(),
+    }
+}
+
+fn net_span_bounds(
+    board: &BoardIr,
+    net_name: &str,
+    signal_layers: &[usize],
+    num_layers: usize,
+) -> (usize, usize, Nm, Nm) {
+    let spans = board.resolved_via_spans(net_name);
+    let covers_all_sig =
+        |s: &crate::ir::ResolvedViaSpan| signal_layers.iter().all(|&sl| s.lo <= sl && sl <= s.hi);
+    if let Some(s) = spans.iter().find(|s| covers_all_sig(s)) {
+        (s.lo, s.hi, s.via_dia_nm, s.via_drill_nm)
+    } else if spans.len() == 1 {
+        let s = &spans[0];
+        (s.lo, s.hi, s.via_dia_nm, s.via_drill_nm)
+    } else {
+        let lo = spans.iter().map(|s| s.lo).min().unwrap_or(0);
+        let hi = spans
+            .iter()
+            .map(|s| s.hi)
+            .max()
+            .unwrap_or_else(|| num_layers.saturating_sub(1));
+        let dia = spans
+            .iter()
+            .map(|s| s.via_dia_nm)
+            .max()
+            .unwrap_or(board.rules.via_dia_nm);
+        let drill = spans
+            .iter()
+            .map(|s| s.via_drill_nm)
+            .max()
+            .unwrap_or(board.rules.via_drill_nm);
+        (lo, hi, dia, drill)
     }
 }
 
@@ -346,21 +363,149 @@ pub(crate) fn to_viahop_board_with_layers(
         }
     }
 
+    let outer_sig_bits: u8 = signal_layers.iter().fold(0u8, |acc, &li| {
+        acc | layer_mask_side_bit(&layer_names, &layer_names[li])
+    });
+    let any_outer = signal_layers
+        .iter()
+        .any(|&li| is_outer_layer(&layer_names, &layer_names[li]));
+    let mut surf_pad = ConductorSurface::Internal;
+    let mut surf_via_wire = ConductorSurface::Internal;
+    let mut surf_via_via = ConductorSurface::Internal;
+    let v_deltas = if board.has_voltage_rules() {
+        let mut has_outer_exposed = false;
+        let mut has_outer_tht = false;
+        let mut has_outer_untented_via = false;
+        let mut has_nonet_copper = false;
+        for pl in &board.placements {
+            let Some(fp) = board.footprints.get(&pl.footprint) else {
+                continue;
+            };
+            for pad in &fp.pads {
+                if pad.kind == PadKind::Npth {
+                    continue;
+                }
+                if !pin_to_net.contains_key(&(pl.refdes.as_str(), pad.name.as_str())) {
+                    has_nonet_copper = true;
+                }
+                if any_outer {
+                    if pad.kind == PadKind::Tht {
+                        has_outer_exposed = true;
+                        has_outer_tht = true;
+                    } else {
+                        for raw in &pad.layers {
+                            let bit = match remap_layer_for_side(raw, pl.side).as_str() {
+                                "*.Mask" => 0b11,
+                                "F.Mask" => 0b01,
+                                "B.Mask" => 0b10,
+                                _ => 0,
+                            };
+                            if (bit & outer_sig_bits) != 0 {
+                                has_outer_exposed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for t in &board.tracks {
+            if (t.locked || t.net.is_empty() || is_net_ignored(&t.net))
+                && !net_name_to_id.contains_key(&t.net)
+                && layer_name_to_idx
+                    .get(&t.layer)
+                    .is_some_and(|l| active_layers.is_none_or(|a| a.contains(l)))
+            {
+                has_nonet_copper = true;
+                break;
+            }
+        }
+        for v in &board.vias {
+            if !v.locked && !v.net.is_empty() && !is_net_ignored(&v.net) {
+                continue;
+            }
+            let vlayers = via_spanned_indices(&v.layers, &layer_name_to_idx, num_layers);
+            if active_layers.is_some_and(|a| !vlayers.iter().any(|l| a.contains(l))) {
+                continue;
+            }
+            if !net_name_to_id.contains_key(&v.net) {
+                has_nonet_copper = true;
+            }
+            if !v.tented
+                && any_outer
+                && vlayers
+                    .iter()
+                    .any(|&l| is_outer_layer(&layer_names, &layer_names[l]))
+            {
+                has_outer_exposed = true;
+                has_outer_untented_via = true;
+            }
+        }
+        if !has_nonet_copper {
+            let pour_is_nonet = |net: &str, layer: &str| -> bool {
+                (net.is_empty() || !net_name_to_id.contains_key(net))
+                    && layer_name_to_idx
+                        .get(layer)
+                        .is_some_and(|l| active_layers.is_none_or(|a| a.contains(l)))
+            };
+            has_nonet_copper = board.pours.iter().any(|p| pour_is_nonet(&p.net, &p.layer))
+                || board
+                    .filled_pours
+                    .iter()
+                    .any(|fp| pour_is_nonet(&fp.net, &fp.layer));
+        }
+
+        surf_pad = if !any_outer {
+            ConductorSurface::Internal
+        } else if has_outer_exposed {
+            ConductorSurface::ExternalUncoated
+        } else {
+            ConductorSurface::ExternalCoated
+        };
+        surf_via_wire = if !any_outer {
+            ConductorSurface::Internal
+        } else if has_outer_untented_via {
+            ConductorSurface::ExternalUncoated
+        } else {
+            ConductorSurface::ExternalCoated
+        };
+        surf_via_via = if !any_outer {
+            ConductorSurface::Internal
+        } else if has_outer_untented_via || has_outer_tht {
+            ConductorSurface::ExternalUncoated
+        } else {
+            ConductorSurface::ExternalCoated
+        };
+        compute_net_voltage_deltas(board, &net_names, has_nonet_copper)
+    } else {
+        Vec::new()
+    };
+    let v_floor = |id: usize, surf: ConductorSurface| -> Nm {
+        v_deltas
+            .get(id)
+            .copied()
+            .map_or(0, |dv| ipc2221_min_clearance_nm(dv, surf))
+    };
+
     let mut min_routable_clr = board.rules.clearance_nm.max(0);
     let mut saw_active_net = false;
-    for name in &net_names {
+    let mut net_pad_clrs = Vec::with_capacity(net_names.len());
+    for (id, name) in net_names.iter().enumerate() {
+        let class_name = board.nets.get(name).map_or("Default", |d| d.class.as_str());
+        let nc = board.net_classes.get(class_name);
+        let base_clr = nc
+            .map_or(board.rules.clearance_nm, |c| c.clearance_nm)
+            .max(0);
+        let clr = base_clr.max(v_floor(id, surf_pad));
+        net_pad_clrs.push(clr);
         if is_net_ignored(name) {
             continue;
         }
-        let class_name = board.nets.get(name).map_or("Default", |d| d.class.as_str());
-        let nc = board.net_classes.get(class_name);
-        let clr = nc
-            .map_or(board.rules.clearance_nm, |c| c.clearance_nm)
-            .max(0);
+        let v_vv = v_floor(id, surf_via_via);
         let via_clr = match board.rules.via_to_via_nm {
-            Some(ov) if class_name == "Default" => ov.max(0),
-            Some(ov) => ov.max(0).max(clr),
-            None => clr,
+            Some(ov) if class_name == "Default" => ov.max(0).max(v_vv),
+            Some(ov) => ov.max(0).max(base_clr).max(v_vv),
+            None => base_clr.max(v_vv),
         };
         let net_min = clr.min(via_clr);
         min_routable_clr = if saw_active_net {
@@ -373,7 +518,9 @@ pub(crate) fn to_viahop_board_with_layers(
     let hole_extra_um =
         nm_to_um((board.rules.effective_hole_clearance_nm().max(0) - min_routable_clr).max(0));
 
+    let has_current_rules = board.has_current_rules();
     let mut pads = Vec::new();
+    let mut pad_geom: Vec<Option<(PadKind, ResolvedShape, BBoxNm)>> = Vec::new();
     let mut net_pad_ids = vec![Vec::new(); net_names.len()];
     let mut keepouts = Vec::new();
 
@@ -449,6 +596,7 @@ pub(crate) fn to_viahop_board_with_layers(
 
             let mut layer_shapes = Vec::new();
             let mut bbox: Option<BBox> = None;
+            let mut npth_drill_shape: Option<ResolvedShape> = None;
             if pad.kind == PadKind::Npth {
                 if let Some(drill_shape) = pad_drill_world_shape(pad, pl) {
                     let hole = drill_to_viahop(&drill_shape, hole_extra_um);
@@ -456,6 +604,7 @@ pub(crate) fn to_viahop_board_with_layers(
                     for l in 0..num_layers {
                         layer_shapes.push((l, hole.clone()));
                     }
+                    npth_drill_shape = Some(drill_shape);
                 }
             } else {
                 let mut bb: Option<BBox> = None;
@@ -492,6 +641,17 @@ pub(crate) fn to_viahop_board_with_layers(
             let id = pads.len();
             if let Some(nid) = net_id {
                 net_pad_ids[nid].push(id);
+            }
+            if has_current_rules {
+                let shape_nm = if pad.kind == PadKind::Npth {
+                    npth_drill_shape
+                } else {
+                    Some(world_shape)
+                };
+                pad_geom.push(shape_nm.map(|s| {
+                    let bb = s.bbox();
+                    (pad.kind, s, bb)
+                }));
             }
             pads.push(Pad {
                 id,
@@ -559,15 +719,146 @@ pub(crate) fn to_viahop_board_with_layers(
         });
     }
 
+    let layer_ctxs: Vec<TraceThermalContext> = if has_current_rules {
+        layer_names
+            .iter()
+            .map(|l| resolve_thermal_context(board, l))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let pad_nm_grid = has_current_rules.then(|| {
+        NmSpatialGrid::new(
+            pad_geom.iter().map(|g| {
+                g.as_ref()
+                    .map_or_else(|| BBoxNm::new(0, 0, -1, -1), |x| x.2)
+            }),
+            2_000_000,
+        )
+    });
+    let max_pad_clr_nm = net_pad_clrs
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(board.rules.clearance_nm.max(0))
+        .max(board.rules.effective_hole_clearance_nm().max(0));
+    let hole_clr_nm = board.rules.effective_hole_clearance_nm().max(0);
+    let mut scratch = GridQueryScratch::default();
+    let mut cands = Vec::new();
+
     let mut nets = Vec::with_capacity(net_names.len());
+    let mut pad_layers_buf = Vec::new();
     for (id, name) in net_names.into_iter().enumerate() {
         let net_def = board.nets.get(&name);
         let class_name = net_def
             .map(|d| d.class.clone())
             .unwrap_or_else(|| "Default".into());
-        let mut rules = build_net_rules(board, &name, &class_name, &signal_layers, num_layers);
+        let (lo, hi, eff_dia_nm, eff_drill_nm) =
+            net_span_bounds(board, &name, &signal_layers, num_layers);
+        let min_curr_w = if has_current_rules {
+            pad_layers_buf.clear();
+            for &pid in &net_pad_ids[id] {
+                for &(li, _) in &pads[pid].layer_shapes {
+                    if !pad_layers_buf.contains(&li) {
+                        pad_layers_buf.push(li);
+                    }
+                }
+            }
+            let can_switch = pad_layers_buf.iter().any(|&pl| lo <= pl && pl <= hi)
+                && signal_layers
+                    .iter()
+                    .filter(|&&sl| lo <= sl && sl <= hi)
+                    .count()
+                    >= 2;
+            let all_min_w = net_min_current_width_nm(
+                board,
+                &name,
+                signal_layers
+                    .iter()
+                    .copied()
+                    .filter(|&sl| {
+                        pad_layers_buf.is_empty()
+                            || pad_layers_buf.contains(&sl)
+                            || (can_switch && lo <= sl && sl <= hi)
+                    })
+                    .map(|sl| layer_ctxs[sl]),
+            );
+            let pad_min_w = if pad_layers_buf.is_empty() {
+                0
+            } else {
+                net_min_current_width_nm(
+                    board,
+                    &name,
+                    signal_layers
+                        .iter()
+                        .copied()
+                        .filter(|&sl| pad_layers_buf.contains(&sl))
+                        .map(|sl| layer_ctxs[sl]),
+                )
+            };
+            if all_min_w > pad_min_w
+                && pad_min_w > 0
+                && let Some(ref grid) = pad_nm_grid
+            {
+                let my_clr = net_pad_clrs[id];
+                let tight = net_pad_ids[id].iter().any(|&pid| {
+                    if !pads[pid].is_smd {
+                        return false;
+                    }
+                    let Some((_, ref s_a, bb_a)) = pad_geom[pid] else {
+                        return false;
+                    };
+                    let li = pads[pid].layer_shapes[0].0;
+                    grid.query_with(
+                        bb_a.expand(all_min_w + max_pad_clr_nm),
+                        &mut scratch,
+                        &mut cands,
+                    );
+                    cands.iter().any(|&opid| {
+                        opid != pid
+                            && pads[opid].net_id != Some(id)
+                            && pads[opid].layer_shapes.iter().any(|&(oli, _)| oli == li)
+                            && pad_geom[opid].as_ref().is_some_and(|(okind, s_b, _)| {
+                                let o_clr = if *okind == PadKind::Npth {
+                                    my_clr.max(hole_clr_nm)
+                                } else {
+                                    my_clr.max(
+                                        pads[opid]
+                                            .net_id
+                                            .map_or(board.rules.clearance_nm.max(0), |oid| {
+                                                net_pad_clrs[oid]
+                                            }),
+                                    )
+                                };
+                                s_a.dist_to_shape(s_b) < (all_min_w + o_clr) as f64 - 1.0
+                            })
+                    })
+                });
+                if tight { pad_min_w } else { all_min_w }
+            } else {
+                all_min_w
+            }
+        } else {
+            0
+        };
+        let mut rules = build_net_rules(
+            board,
+            &class_name,
+            min_curr_w,
+            lo,
+            hi,
+            eff_dia_nm,
+            eff_drill_nm,
+            (
+                v_floor(id, surf_pad),
+                v_floor(id, surf_via_wire),
+                v_floor(id, surf_via_via),
+            ),
+        );
         if let Some(dp) = board.diff_pair_for_net(&name) {
-            rules.width = nm_to_um(board.diff_pair_width_nm(dp).max(1));
+            rules.width = rules
+                .width
+                .max(nm_to_um(board.diff_pair_width_nm(dp).max(1)));
         }
         let ignored = is_net_ignored(&name);
         nets.push(NetInfo {

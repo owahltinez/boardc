@@ -706,13 +706,15 @@ impl<'a> PowerViaSolver<'a> {
             let other_ply = via_ply_span(other, &self.cu_layers, &self.board.layers);
             if !via_clears_via(
                 self.board,
-                (net, pos, dia, drill, span_ply),
+                None,
+                (net, pos, dia, drill, span_ply, true),
                 (
                     &other.net,
                     other.pos,
                     other.diameter,
                     other.drill,
                     other_ply,
+                    other.tented,
                 ),
                 (self.board.rules.hole_to_hole_nm, hole_clr, n_cu),
             ) {
@@ -732,7 +734,9 @@ impl<'a> PowerViaSolver<'a> {
             }
             if !via_clears_track(
                 self.board,
-                (net, pos, dia, drill),
+                None,
+                &t.layer,
+                (net, pos, dia, drill, true),
                 (&t.net, t.a, t.b, t.width),
                 hole_clr,
             ) {

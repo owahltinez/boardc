@@ -1678,6 +1678,19 @@ impl BoardIr {
             .and_then(|nd| self.net_classes.get(&nd.class))
     }
 
+    pub fn has_current_rules(&self) -> bool {
+        self.nets.values().any(|nd| nd.max_current_ma.is_some())
+            || self
+                .net_classes
+                .values()
+                .any(|nc| nc.max_current_ma.is_some())
+    }
+
+    pub fn has_voltage_rules(&self) -> bool {
+        self.nets.values().any(|nd| nd.voltage_v.is_some())
+            || self.net_classes.values().any(|nc| nc.voltage_v.is_some())
+    }
+
     pub fn net_max_current_ma(&self, net: &str) -> Option<f64> {
         self.nets
             .get(net)

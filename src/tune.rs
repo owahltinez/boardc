@@ -245,10 +245,13 @@ fn tune_single_net(
         let own = collect_net_tracks(net);
         let partner = collect_net_tracks(partner_net);
         let target_gap = scene.board.diff_pair_gap_nm(rule);
-        let gap_tol = rule
-            .gap_tolerance_nm
-            .unwrap_or_else(|| (target_gap / 5).max(25_000));
-        let (used, _, _) = measure_leg_uncoupled(&own, &partner, target_gap, gap_tol);
+        let (used, _, _) =
+            measure_leg_uncoupled(&own, &partner, target_gap, rule.gap_tolerance_nm, |layer| {
+                scene.voltage.as_ref().map_or(target_gap, |v| {
+                    let (surf, _) = v.surface(layer, false, false);
+                    v.clamp_req(scene.board, &rule.pos_net, &rule.neg_net, surf, target_gap)
+                })
+            });
         (rule.effective_max_uncoupled_nm() as f64 - used).max(0.0)
     });
 
@@ -418,7 +421,8 @@ pub fn tune_match_groups(board: &mut BoardIr, cfg: &TuneOptions) -> TuneReport {
 
     let mut per_net_stats: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     if !ordered.is_empty() {
-        let mut scene = TuneScene::new(board);
+        let cu_layers = board.copper_layer_names();
+        let mut scene = TuneScene::new(board, &cu_layers);
         for (net, tgt, _) in ordered {
             let mut len = initial_lengths.get(&net).copied().unwrap_or(0.0);
             let (m, s) = tune_single_net(&mut scene, &net, &mut len, tgt);

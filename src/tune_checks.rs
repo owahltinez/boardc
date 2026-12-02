@@ -6,6 +6,7 @@ use crate::drc_scene::{
     DrillItem, KeepoutItem, PadItem, PourItem, ViaItem, collect_drills, collect_keepouts,
     collect_pads, collect_pours, collect_vias, compute_max_clearance,
 };
+use crate::drc_voltage::VoltageCtx;
 use crate::geom::{
     EPS_NM, GridQueryScratch, SpatialGrid, pad_query_bbox, point_in_polygon, point_to_segment_dist,
     segment_to_segment_dist,
@@ -31,6 +32,7 @@ pub(crate) struct SpanContext<'a> {
 
 pub(crate) struct TuneScene<'a> {
     pub(crate) board: &'a BoardIr,
+    pub(crate) voltage: Option<VoltageCtx<'a>>,
     outline_idx: Option<IndexedRing>,
     cutout_idxs: Vec<IndexedRing>,
     pads: Vec<PadItem>,
@@ -72,8 +74,7 @@ fn track_bbox(t: &Track) -> BBoxNm {
 }
 
 impl<'a> TuneScene<'a> {
-    pub(crate) fn new(board: &'a BoardIr) -> Self {
-        let cu_layers = board.copper_layer_names();
+    pub(crate) fn new(board: &'a BoardIr, cu_layers: &'a [String]) -> Self {
         let outline_idx = (board.outline.len() >= 3).then(|| IndexedRing::new(&board.outline));
         let cutout_idxs = board
             .cutouts
@@ -81,14 +82,16 @@ impl<'a> TuneScene<'a> {
             .filter(|c| c.len() >= 3)
             .map(|c| IndexedRing::new(c))
             .collect();
-        let pads = collect_pads(board, &cu_layers);
-        let vias = collect_vias(board, &cu_layers);
-        let drills = collect_drills(board, &pads, &vias, &cu_layers);
+        let pads = collect_pads(board, cu_layers);
+        let vias = collect_vias(board, cu_layers);
+        let drills = collect_drills(board, &pads, &vias, cu_layers);
         let pours = collect_pours(board);
         let keepouts = collect_keepouts(board);
-        let max_clr = compute_max_clearance(board, &pours);
+        let voltage = VoltageCtx::new(board, cu_layers);
+        let max_clr = compute_max_clearance(board, &pours)
+            .max(voltage.as_ref().map_or(0, |v| v.max_v_clr_nm));
         let (mask_to_copper, top_masks, bot_masks) =
-            MaskIndex::build_pair(board, &cu_layers, &pads, Some(&vias));
+            MaskIndex::build_pair(board, cu_layers, &pads, Some(&vias));
 
         let mut tracks_by_net: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, t) in board.tracks.iter().enumerate() {
@@ -97,6 +100,7 @@ impl<'a> TuneScene<'a> {
 
         Self {
             board,
+            voltage,
             outline_idx,
             cutout_idxs,
             pad_grid: SpatialGrid::new(
@@ -373,12 +377,20 @@ impl<'a> TuneScene<'a> {
             if same && !is_excursion {
                 continue;
             }
-            let req = if same {
+            let base_req = if same {
                 same_net_clr
             } else if let Some(rule) = self.board.diff_pair_for_nets(net, &o.net) {
                 self.board.diff_pair_gap_nm(rule)
             } else {
                 self.board.pair_clearance(net, &o.net, None)
+            };
+            let req = if same {
+                base_req
+            } else if let Some(ref v) = self.voltage {
+                let (surf, _) = v.surface(layer, false, false);
+                v.clamp_req(self.board, net, &o.net, surf, base_req)
+            } else {
+                base_req
             };
             if !seg_bbox.expand(req).intersects(track_bbox(o)) {
                 continue;
@@ -406,7 +418,11 @@ impl<'a> TuneScene<'a> {
             let req = if same {
                 same_net_clr
             } else {
-                self.board.pair_clearance(net, &pad.net, None)
+                let base_req = self.board.pair_clearance(net, &pad.net, None);
+                self.voltage.as_ref().map_or(base_req, |v| {
+                    let (surf, _) = v.surface(layer, false, v.pad_exposed(pad, layer));
+                    v.clamp_req(self.board, net, &pad.net, surf, base_req)
+                })
             };
             if !seg_bbox.expand(req).intersects(pad.bbox) {
                 continue;
@@ -436,8 +452,13 @@ impl<'a> TuneScene<'a> {
             let req = if same {
                 same_net_clr
             } else {
-                self.board
-                    .pair_clearance(net, &via.net, self.board.rules.via_to_track_nm)
+                let base_req =
+                    self.board
+                        .pair_clearance(net, &via.net, self.board.rules.via_to_track_nm);
+                self.voltage.as_ref().map_or(base_req, |v| {
+                    let (surf, _) = v.surface(layer, false, v.via_exposed(via, layer));
+                    v.clamp_req(self.board, net, &via.net, surf, base_req)
+                })
             };
             if !seg_bbox.expand(req).intersects(via.bbox) {
                 continue;
@@ -456,7 +477,16 @@ impl<'a> TuneScene<'a> {
                 continue;
             }
             let d_net = if d.is_npth { "" } else { d.net.as_str() };
-            let req = self.board.pair_clearance(d_net, net, None).max(hole_clr);
+            let base_req = self.board.pair_clearance(d_net, net, None).max(hole_clr);
+            let uncovered_tht = !d.is_npth
+                && d.pad_idx
+                    .is_some_and(|pi| !self.pads[pi].layers.iter().any(|l| l == layer));
+            let req = if uncovered_tht && let Some(ref v) = self.voltage {
+                let (surf, _) = v.surface(layer, true, false);
+                v.clamp_req(self.board, d_net, net, surf, base_req)
+            } else {
+                base_req
+            };
             if !seg_bbox.expand(req).intersects(d.bbox) {
                 continue;
             }
@@ -472,9 +502,13 @@ impl<'a> TuneScene<'a> {
             {
                 continue;
             }
-            let req = self
+            let base_req = self
                 .board
                 .pour_pair_clearance(pour.net, pour.clearance_override, net);
+            let req = self.voltage.as_ref().map_or(base_req, |v| {
+                let (surf, _) = v.surface(layer, false, false);
+                v.clamp_req(self.board, pour.net, net, surf, base_req)
+            });
             if pour.indexed.dist_to_shape_bounded(&shape, req) < req as f64 - EPS_NM {
                 return false;
             }

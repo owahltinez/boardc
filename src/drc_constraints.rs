@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::drc::{Severity, Violation, ViolationKind};
 use crate::drc_scene::PadItem;
+use crate::drc_voltage::VoltageCtx;
+use crate::electrical::{TraceThermalContext, ipc2152_min_trace_width_nm, resolve_thermal_context};
 use crate::geom::{
     EPS_NM, courtyard_world_polygon, for_each_segment_sample, point_in_polygon,
     point_to_segment_dist, polygon_to_polygon_dist, polygon_violates_clearance,
@@ -353,15 +355,18 @@ fn check_length_constraints(
 pub(crate) fn measure_leg_uncoupled(
     own: &[&Track],
     partner: &[&Track],
-    target_gap: Nm,
-    gap_tol: Nm,
+    base_gap: Nm,
+    gap_tol_override: Option<Nm>,
+    gap_for_layer: impl Fn(&str) -> Nm,
 ) -> (f64, Pt, String) {
-    let step = ((target_gap / 2).max(50_000)) as f64;
+    let step = ((base_gap / 2).max(50_000)) as f64;
     let mut uncoupled = 0.0_f64;
     let mut worst_err = -1.0_f64;
     let mut worst_pos = Pt::default();
     let mut worst_layer = String::new();
     for &tr in own {
+        let target_gap = gap_for_layer(&tr.layer);
+        let gap_tol = gap_tol_override.unwrap_or_else(|| (target_gap / 5).max(25_000));
         let half_w = tr.width as f64 * 0.5;
         for_each_segment_sample(tr.a, tr.b, step, |p, ds| {
             let mut min_dist = f64::INFINITY;
@@ -390,13 +395,23 @@ pub(crate) fn measure_leg_uncoupled(
 }
 
 fn check_diff_pair_gaps(board: &BoardIr, out: &mut Vec<Violation>) {
+    let has_current = board.has_current_rules();
+    let cu_layers = board.copper_layer_names();
+    let vctx = VoltageCtx::new(board, &cu_layers);
+    let mut thermal_ctxs: HashMap<&str, TraceThermalContext> = HashMap::new();
+
     for rule in &board.constraints.diff_pairs {
-        let target_width = board.diff_pair_width_nm(rule);
-        let target_gap = board.diff_pair_gap_nm(rule);
-        let gap_tol = rule
-            .gap_tolerance_nm
-            .unwrap_or_else(|| (target_gap / 5).max(25_000));
+        let rule_w = board.diff_pair_width_nm(rule);
+        let rule_g = board.diff_pair_gap_nm(rule);
         let max_uncoupled = rule.effective_max_uncoupled_nm();
+        let req_pos = has_current
+            .then(|| board.net_max_current_ma(&rule.pos_net))
+            .flatten();
+        let req_neg = has_current
+            .then(|| board.net_max_current_ma(&rule.neg_net))
+            .flatten();
+        let dt_pos = board.net_max_temp_rise_c(&rule.pos_net);
+        let dt_neg = board.net_max_temp_rise_c(&rule.neg_net);
 
         let mut pos_tracks: Vec<&Track> = Vec::new();
         let mut neg_tracks: Vec<&Track> = Vec::new();
@@ -410,35 +425,65 @@ fn check_diff_pair_gaps(board: &BoardIr, out: &mut Vec<Violation>) {
             } else {
                 None
             };
-            if let Some(partner_net) = partner
-                && (tr.width - target_width).abs() > 1_000
-            {
-                out.push(Violation {
-                    kind: ViolationKind::DiffPairGap,
-                    severity: Severity::Error,
-                    layer: tr.layer.clone(),
-                    pos_nm: tr.a.midpoint(tr.b),
-                    measured_nm: tr.width,
-                    required_nm: target_width,
-                    item_a: format!("diff_pair:{}", rule.name),
-                    item_b: Some(format!("track#{ti}")),
-                    net_a: tr.net.clone(),
-                    net_b: partner_net.to_string(),
-                    message: format!(
-                        "diff pair {} track#{ti} width {} nm != target {} nm",
-                        rule.name, tr.width, target_width
-                    ),
-                });
+            if let Some(partner_net) = partner {
+                let mut target_width = rule_w;
+                if req_pos.is_some() || req_neg.is_some() {
+                    let ctx = thermal_ctxs
+                        .entry(tr.layer.as_str())
+                        .or_insert_with(|| resolve_thermal_context(board, &tr.layer));
+                    if let Some(ma) = req_pos {
+                        target_width =
+                            target_width.max(ipc2152_min_trace_width_nm(ctx, ma, dt_pos));
+                    }
+                    if let Some(ma) = req_neg {
+                        target_width =
+                            target_width.max(ipc2152_min_trace_width_nm(ctx, ma, dt_neg));
+                    }
+                }
+                if (tr.width - target_width).abs() > 1_000 {
+                    out.push(Violation {
+                        kind: ViolationKind::DiffPairGap,
+                        severity: Severity::Error,
+                        layer: tr.layer.clone(),
+                        pos_nm: tr.a.midpoint(tr.b),
+                        measured_nm: tr.width,
+                        required_nm: target_width,
+                        item_a: format!("diff_pair:{}", rule.name),
+                        item_b: Some(format!("track#{ti}")),
+                        net_a: tr.net.clone(),
+                        net_b: partner_net.to_string(),
+                        message: format!(
+                            "diff pair {} track#{ti} width {} nm != target {} nm",
+                            rule.name, tr.width, target_width
+                        ),
+                    });
+                }
             }
         }
 
         if pos_tracks.is_empty() && neg_tracks.is_empty() {
             continue;
         }
-        let (unc_p, pos_p, lay_p) =
-            measure_leg_uncoupled(&pos_tracks, &neg_tracks, target_gap, gap_tol);
-        let (unc_n, pos_n, lay_n) =
-            measure_leg_uncoupled(&neg_tracks, &pos_tracks, target_gap, gap_tol);
+        let gap_for_layer = |layer: &str| -> Nm {
+            vctx.as_ref().map_or(rule_g, |v| {
+                let (surf, _) = v.surface(layer, false, false);
+                v.clamp_req(board, &rule.pos_net, &rule.neg_net, surf, rule_g)
+            })
+        };
+        let (unc_p, pos_p, lay_p) = measure_leg_uncoupled(
+            &pos_tracks,
+            &neg_tracks,
+            rule_g,
+            rule.gap_tolerance_nm,
+            gap_for_layer,
+        );
+        let (unc_n, pos_n, lay_n) = measure_leg_uncoupled(
+            &neg_tracks,
+            &pos_tracks,
+            rule_g,
+            rule.gap_tolerance_nm,
+            gap_for_layer,
+        );
         let (worst_unc, worst_pos, worst_layer, worst_net, other_net) = if unc_p >= unc_n {
             (unc_p, pos_p, lay_p, &rule.pos_net, &rule.neg_net)
         } else {

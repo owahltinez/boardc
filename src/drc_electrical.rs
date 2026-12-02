@@ -20,18 +20,17 @@ pub(crate) fn check_electrical_rules(
     inputs: &DrcInputs<'_>,
     out: &mut Vec<Violation>,
 ) {
-    if board.nets.values().any(|nd| nd.max_current_ma.is_some())
-        || board
-            .net_classes
-            .values()
-            .any(|nc| nc.max_current_ma.is_some())
-    {
+    if board.has_current_rules() {
         check_trace_current_capacity(board, inputs, out);
         check_via_current_capacity(board, inputs, out);
     }
 }
 
-fn check_trace_current_capacity(board: &BoardIr, inputs: &DrcInputs<'_>, out: &mut Vec<Violation>) {
+pub(crate) fn check_trace_current_capacity(
+    board: &BoardIr,
+    inputs: &DrcInputs<'_>,
+    out: &mut Vec<Violation>,
+) {
     let layer_ctxs: Vec<TraceThermalContext> = inputs
         .cu_layers
         .iter()
