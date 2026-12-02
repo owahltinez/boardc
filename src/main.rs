@@ -480,6 +480,8 @@ fn sample_spec() -> BoardSpec {
                 pitch_nm: mm(0.5),
                 body_nm: mm(3.0),
                 ep_nm: mm(1.6),
+                ep_paste_grid: None,
+                ep_paste_ratio: None,
                 height_nm: None,
                 pin_types: BTreeMap::new(),
                 pin_names: BTreeMap::new(),

@@ -3,7 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use boardc::drc::{Violation, ViolationKind, check_board_drc, cluster_hotspots};
-use boardc::footprints::{bga, chip_2pin, lqfp, pin_header, qfn, soic, sot23};
+use boardc::footprints::{
+    BgaOptions, bga, bga_with_options, chip_2pin, lqfp, pin_header, qfn, soic, sot23,
+};
 use boardc::ir::{
     AutoRefdes, BoardIr, BoardSpec, FootprintDef, Graphic, PadDef, PadKind, PadShape, Placement,
     Pt, Side, Via, default_two_layer_stackup, mm, um,
@@ -899,4 +901,37 @@ fn pipeline_cache_invalidation_and_hotspot_hints() {
     let hs_silk = cluster_hotspots(&[silk_v], mm(2.0));
     assert!(hs_silk[0].action_hint.contains("silkscreen"));
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vfbga169_mask_bridge() {
+    // Issue #68: VFBGA169 (0.40mm pitch, 230um pad, 0 global expansion) passes 100um bridge at 30um margin and fails at 60um.
+    let check_vfbga = |mask_margin_um: f64| {
+        let mut vb = base_board();
+        vb.rules.mask_expansion_nm = 0;
+        vb.rules.min_mask_bridge_nm = Some(um(100.0));
+        vb.footprints.insert(
+            "VFBGA169".into(),
+            bga_with_options(
+                13,
+                13,
+                um(400.0),
+                BgaOptions {
+                    ball_dia_nm: Some(um(230.0)),
+                    pad_dia_nm: Some(um(230.0)),
+                    mask_margin_nm: Some(um(mask_margin_um)),
+                    paste_margin_nm: None,
+                },
+            )
+            .unwrap(),
+        );
+        vb.placements = vec![place("U1", "VFBGA169", 20.0, 15.0, Side::Top, &[])];
+        viols_of_kind(&vb, ViolationKind::SolderMaskBridge)
+    };
+    let ok_viols = check_vfbga(30.0);
+    assert!(
+        ok_viols.is_empty(),
+        "expected 0 SolderMaskBridge: {ok_viols:?}"
+    );
+    assert!(!check_vfbga(60.0).is_empty());
 }

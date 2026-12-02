@@ -144,6 +144,9 @@ pub fn render_ipc356(board: &BoardIr) -> Result<String, String> {
                         || layers.iter().any(|l| l == "F.Cu");
                     let on_b = bot_cu.is_some_and(|b| layers.iter().any(|l| l == b))
                         || layers.iter().any(|l| l == "B.Cu");
+                    if !on_f && !on_b {
+                        continue;
+                    }
                     let access = match (on_f, on_b) {
                         (true, false) => "A01",
                         (false, true) => "A02",

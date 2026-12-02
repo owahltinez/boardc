@@ -4,10 +4,12 @@ use std::path::PathBuf;
 
 use boardc::drc::{ViolationKind, check_board_drc};
 use boardc::erc::check_board_erc;
+use boardc::fab::render_ipc356;
 use boardc::footprints::{
-    bga, chip_2pin, fiducial, lqfp, mounting_hole, pin_header, pin_header_grid, qfn, soic, sot23,
+    BgaOptions, bga, bga_with_options, chip_2pin, fiducial, lqfp, mounting_hole, pin_header,
+    pin_header_grid, qfn, segment_ep_paste, soic, sot23,
 };
-use boardc::geom::{point_in_polygon, point_to_polygon_edge_dist};
+use boardc::geom::{pad_to_world_shape, point_in_polygon, point_to_polygon_edge_dist};
 use boardc::ir::{
     AutoRefdes, BBoxNm, BoardIr, BoardSpec, DesignRules, FabConfig, FootprintSpec, Graphic,
     KeepoutKind, PadKind, PadShape, PinType, Placement, PourSpec, Pt, Side, mm, um,
@@ -16,9 +18,47 @@ use boardc::kicad_export::{render_kicad_pcb, render_kicad_pro};
 use boardc::kicad_io::parse_kicad_pcb;
 use boardc::pipeline::{BuildOptions, compile_board};
 use boardc::route::{RouteOptions, route_board_ir};
-use boardc::shapes::ResolvedShape;
 use boardc::verify::verify_fab_outputs;
 use boardc::zones::fill_zones;
+
+fn check_pin1_dot(fp: &boardc::ir::FootprintDef, min_copper_clear_nm: f64) {
+    let cy = BBoxNm::from_pts(&fp.courtyard);
+    let (dot_center, dot_r) = fp
+        .graphics
+        .iter()
+        .find_map(|g| match g {
+            Graphic::Circle {
+                layer,
+                center,
+                radius,
+                fill: true,
+                ..
+            } if layer == "F.Silk" => Some((*center, *radius)),
+            _ => None,
+        })
+        .expect("expected F.Silk pin-1 dot");
+    assert!(
+        dot_center.x - dot_r >= cy.min_x
+            && dot_center.x + dot_r <= cy.max_x
+            && dot_center.y - dot_r >= cy.min_y
+            && dot_center.y + dot_r <= cy.max_y,
+        "{} pin-1 dot {:?} r={} outside courtyard {:?}",
+        fp.name,
+        dot_center,
+        dot_r,
+        cy
+    );
+    let origin = Placement::default();
+    for pad in &fp.pads {
+        let clearance = pad_to_world_shape(pad, &origin, 16).dist_to_circle(dot_center, dot_r);
+        assert!(
+            clearance >= min_copper_clear_nm,
+            "{} pin-1 dot clears pad {} by {clearance:.1} nm < {min_copper_clear_nm} nm",
+            fp.name,
+            pad.name
+        );
+    }
+}
 
 fn test_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("boardc_fp_{name}_{}", std::process::id()));
@@ -643,6 +683,8 @@ fn standalone_silk_to_mask_check_across_all_new_footprints() {
             lead_span_nm: mm(6.0),
             ep_width_nm: 0,
             ep_height_nm: 0,
+            ep_paste_grid: None,
+            ep_paste_ratio: None,
             height_nm: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
@@ -657,6 +699,8 @@ fn standalone_silk_to_mask_check_across_all_new_footprints() {
             lead_span_nm: mm(6.4),
             ep_width_nm: mm(2.4),
             ep_height_nm: mm(3.5),
+            ep_paste_grid: None,
+            ep_paste_ratio: None,
             height_nm: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
@@ -670,6 +714,8 @@ fn standalone_silk_to_mask_check_across_all_new_footprints() {
             body_nm: mm(7.0),
             lead_span_nm: mm(9.0),
             ep_nm: 0,
+            ep_paste_grid: None,
+            ep_paste_ratio: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
             height_nm: None,
@@ -833,89 +879,14 @@ fn plated_mounting_hole_with_keepout_routes_pours_and_blocks_other_parts() {
 
 #[test]
 fn soic_lqfp_pin1_dots_and_flush_edge_silk_clearance() {
-    let check_pin1_dot = |fp: boardc::ir::FootprintDef| {
-        let cy = BBoxNm::from_pts(&fp.courtyard);
-        let dot = fp
-            .graphics
-            .iter()
-            .find_map(|g| match g {
-                Graphic::Circle {
-                    layer,
-                    center,
-                    radius,
-                    fill: true,
-                    ..
-                } if layer == "F.Silk" => Some((*center, *radius)),
-                _ => None,
-            })
-            .expect("expected F.Silk pin-1 dot");
-        assert!(
-            dot.0.x - dot.1 >= cy.min_x
-                && dot.0.x + dot.1 <= cy.max_x
-                && dot.0.y - dot.1 >= cy.min_y
-                && dot.0.y + dot.1 <= cy.max_y,
-            "{} pin-1 dot {:?} r={} protrudes outside courtyard {:?}",
-            fp.name,
-            dot.0,
-            dot.1,
-            cy
-        );
-        let make_roundrect = |pos: Pt, w: i64, h: i64, r: i64| {
-            let hx = (w / 2 - r).max(0);
-            let hy = (h / 2 - r).max(0);
-            let corners = [
-                Pt::new(pos.x - hx, pos.y - hy),
-                Pt::new(pos.x + hx, pos.y - hy),
-                Pt::new(pos.x + hx, pos.y + hy),
-                Pt::new(pos.x - hx, pos.y + hy),
-            ];
-            ResolvedShape::RoundRect {
-                corners,
-                radius: r,
-                bbox: BBoxNm::from_pts(&corners).expand(r),
-            }
-        };
-        for pad in &fp.pads {
-            let mask_shape = match &pad.shape {
-                PadShape::Rect { width, height } => {
-                    make_roundrect(pad.pos, width + 100_000, height + 100_000, 50_000)
-                }
-                PadShape::RoundRect {
-                    width,
-                    height,
-                    corner_radius,
-                } => make_roundrect(
-                    pad.pos,
-                    width + 100_000,
-                    height + 100_000,
-                    corner_radius + 50_000,
-                ),
-                PadShape::Circle { diameter } => ResolvedShape::Circle {
-                    center: pad.pos,
-                    radius: diameter / 2 + 50_000,
-                },
-                PadShape::Oval { width, height } => make_roundrect(
-                    pad.pos,
-                    width + 100_000,
-                    height + 100_000,
-                    width.min(height) / 2 + 50_000,
-                ),
-                PadShape::Poly { .. } => unreachable!("unexpected Poly pad"),
-            };
-            let clearance = mask_shape.dist_to_circle(dot.0, dot.1);
-            assert!(
-                clearance >= 150_000.0,
-                "{} pin-1 dot clearance to pad {} mask is {clearance:.1} nm < 150000 nm",
-                fp.name,
-                pad.name
-            );
-        }
-    };
-
-    check_pin1_dot(soic(8, mm(1.27), mm(3.9), mm(6.0), 0, 0).unwrap());
-    check_pin1_dot(soic(16, mm(0.65), mm(4.4), mm(6.4), mm(2.4), mm(3.5)).unwrap());
-    check_pin1_dot(lqfp(12, mm(0.5), mm(7.0), mm(9.0), 0).unwrap());
-    check_pin1_dot(lqfp(8, mm(0.5), mm(5.0), mm(7.0), mm(3.2)).unwrap());
+    for fp in [
+        soic(8, mm(1.27), mm(3.9), mm(6.0), 0, 0).unwrap(),
+        soic(16, mm(0.65), mm(4.4), mm(6.4), mm(2.4), mm(3.5)).unwrap(),
+        lqfp(12, mm(0.5), mm(7.0), mm(9.0), 0).unwrap(),
+        lqfp(8, mm(0.5), mm(5.0), mm(7.0), mm(3.2)).unwrap(),
+    ] {
+        check_pin1_dot(&fp, 200_000.0);
+    }
 
     let mut footprints = BTreeMap::new();
     footprints.insert(
@@ -936,6 +907,8 @@ fn soic_lqfp_pin1_dots_and_flush_edge_silk_clearance() {
             lead_span_nm: mm(6.0),
             ep_width_nm: 0,
             ep_height_nm: 0,
+            ep_paste_grid: None,
+            ep_paste_ratio: None,
             height_nm: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
@@ -949,6 +922,8 @@ fn soic_lqfp_pin1_dots_and_flush_edge_silk_clearance() {
             body_nm: mm(7.0),
             lead_span_nm: mm(9.0),
             ep_nm: 0,
+            ep_paste_grid: None,
+            ep_paste_ratio: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
             height_nm: None,
@@ -963,36 +938,26 @@ fn soic_lqfp_pin1_dots_and_flush_edge_silk_clearance() {
     let cy_lqfp = BBoxNm::from_pts(&fp_lqfp.courtyard);
 
     let min_edge_y = |fp: &boardc::ir::FootprintDef, cy: BBoxNm, edge_clr: i64| {
+        let origin = Placement::default();
         let pad_max_y = fp
             .pads
             .iter()
             .map(|p| {
-                let h = match p.shape {
-                    PadShape::Rect { height, .. }
-                    | PadShape::RoundRect { height, .. }
-                    | PadShape::Oval { height, .. } => height / 2,
-                    PadShape::Circle { diameter } => diameter / 2,
-                    PadShape::Poly { .. } => unreachable!("unexpected Poly pad"),
-                };
-                p.pos.y.abs() + h
+                let bb = pad_to_world_shape(p, &origin, 16).bbox();
+                bb.min_y.abs().max(bb.max_y.abs())
             })
             .max()
             .unwrap_or(0);
         (pad_max_y + edge_clr).max(cy.max_y)
     };
     let min_edge_x = |fp: &boardc::ir::FootprintDef, cy: BBoxNm, edge_clr: i64| {
+        let origin = Placement::default();
         let pad_max_x = fp
             .pads
             .iter()
             .map(|p| {
-                let w = match p.shape {
-                    PadShape::Rect { width, .. }
-                    | PadShape::RoundRect { width, .. }
-                    | PadShape::Oval { width, .. } => width / 2,
-                    PadShape::Circle { diameter } => diameter / 2,
-                    PadShape::Poly { .. } => unreachable!("unexpected Poly pad"),
-                };
-                p.pos.x.abs() + w
+                let bb = pad_to_world_shape(p, &origin, 16).bbox();
+                bb.min_x.abs().max(bb.max_x.abs())
             })
             .max()
             .unwrap_or(0);
@@ -1202,6 +1167,8 @@ fn distinct_adjacent_nets_bottom_side_and_kicad_roundtrip() {
             lead_span_nm: mm(6.0),
             ep_width_nm: 0,
             ep_height_nm: 0,
+            ep_paste_grid: None,
+            ep_paste_ratio: None,
             height_nm: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
@@ -1215,6 +1182,8 @@ fn distinct_adjacent_nets_bottom_side_and_kicad_roundtrip() {
             body_nm: mm(7.0),
             lead_span_nm: mm(9.0),
             ep_nm: mm(3.5),
+            ep_paste_grid: None,
+            ep_paste_ratio: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
             height_nm: None,
@@ -1339,4 +1308,728 @@ fn distinct_adjacent_nets_bottom_side_and_kicad_roundtrip() {
         rt_non_open.is_empty(),
         "expected 0 DRC violations after KiCad export/import roundtrip, got {rt_non_open:?}"
     );
+}
+
+#[test]
+fn qfn_pin1_dot_clears_pads_and_stays_inside_courtyard() {
+    for (pins_per_side, pitch_nm, body_nm, ep_nm) in [
+        (1, um(500.0), mm(1.0), 0),
+        (4, um(500.0), mm(3.0), mm(1.6)),
+        (12, um(400.0), mm(5.0), mm(3.2)),
+        (16, um(400.0), mm(7.0), mm(4.8)),
+    ] {
+        let fp = qfn(pins_per_side, pitch_nm, body_nm, ep_nm).unwrap();
+        check_pin1_dot(&fp, 250_000.0 - 1.0);
+    }
+
+    // QFN-16 (3x3mm) and dense QFN-32 (4x4mm, span/2 branch) pass silk_to_mask_nm = 150um (Top & Bottom).
+    for (pins_per_side, body_nm, ep_nm) in [(4, mm(3.0), mm(1.6)), (8, mm(4.0), mm(2.4))] {
+        let mut spec = BoardSpec {
+            name: "qfn_silk_repro".into(),
+            size_nm: Some([mm(20.0), mm(20.0)]),
+            footprints: BTreeMap::from([(
+                "U_QFN".into(),
+                FootprintSpec::Qfn {
+                    pins_per_side,
+                    pitch_nm: um(500.0),
+                    body_nm,
+                    ep_nm,
+                    ep_paste_grid: None,
+                    ep_paste_ratio: None,
+                    height_nm: None,
+                    pin_types: BTreeMap::new(),
+                    pin_names: BTreeMap::new(),
+                },
+            )]),
+            placements: vec![Placement {
+                refdes: "U1".into(),
+                footprint: "U_QFN".into(),
+                pos: Pt::new(mm(10.0), mm(10.0)),
+                ..Default::default()
+            }],
+            rules: DesignRules {
+                silk_to_mask_nm: Some(um(150.0)),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for side in [Side::Top, Side::Bottom] {
+            spec.placements[0].side = side;
+            let board = BoardIr::from_spec(&spec).unwrap();
+            let silk_viols: Vec<_> = check_board_drc(&board)
+                .violations
+                .into_iter()
+                .filter(|v| v.kind == ViolationKind::SilkOverCopper)
+                .collect();
+            assert!(
+                silk_viols.is_empty(),
+                "QFN ({pins_per_side}/side, {side:?}) failed silk_to_mask_nm=150um: {silk_viols:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ep_paste_segmentation_validation_geometry_and_e2e() {
+    // Reject segment_ep_paste on footprints without an EP.
+    for mut no_ep in [
+        qfn(4, mm(0.5), mm(3.0), 0).unwrap(),
+        soic(8, mm(1.27), mm(3.9), mm(6.0), 0, 0).unwrap(),
+        lqfp(8, mm(0.5), mm(5.0), mm(7.0), 0).unwrap(),
+    ] {
+        assert!(segment_ep_paste(&mut no_ep, Some([2, 2]), Some(0.6)).is_err());
+    }
+
+    // No-op when both grid and ratio are None.
+    let mut noop_qfn = qfn(4, mm(0.5), mm(3.0), mm(1.6)).unwrap();
+    let orig_len = noop_qfn.pads.len();
+    segment_ep_paste(&mut noop_qfn, None, None).unwrap();
+    assert_eq!(noop_qfn.pads.len(), orig_len);
+
+    // Reject invalid (grid, ratio) combinations across QFN, SOIC, and LQFP.
+    for (grid, ratio) in [
+        (Some([0, 2]), None),
+        (Some([2, 0]), None),
+        (Some([300, 300]), None),
+        (None, Some(0.0)),
+        (None, Some(-0.2)),
+        (None, Some(1.01)),
+        (None, Some(f64::NAN)),
+        (None, Some(f64::INFINITY)),
+        (Some([2, 2]), Some(1.0)),
+        (Some([11, 1]), Some(1.0)),
+        (Some([11, 1]), Some(0.9999999)),
+        (Some([2, 2]), Some(1e-12)),
+    ] {
+        for mut fp in [
+            qfn(4, mm(0.5), mm(3.0), mm(1.6)).unwrap(),
+            soic(8, mm(1.27), mm(3.9), mm(6.0), mm(2.0), mm(2.4)).unwrap(),
+            lqfp(8, mm(0.5), mm(5.0), mm(7.0), mm(3.2)).unwrap(),
+        ] {
+            assert!(
+                segment_ep_paste(&mut fp, grid, ratio).is_err(),
+                "expected error for grid={grid:?} ratio={ratio:?}"
+            );
+        }
+    }
+
+    // Ratio-only defaults to [2, 2] when < 1.0 and [1, 1] when == 1.0; pins paste_margin_nm to 0.
+    let mut q_def = qfn(4, mm(0.5), mm(3.0), mm(1.6)).unwrap();
+    segment_ep_paste(&mut q_def, None, Some(0.60)).unwrap();
+    assert_eq!(q_def.pads.len(), 16 + 1 + 4);
+    assert_eq!(q_def.pads[16].name, "EP");
+    assert_eq!(q_def.pads[16].layers, vec!["F.Cu", "F.Mask"]);
+    let paste_area: f64 = q_def.pads[17..]
+        .iter()
+        .map(|p| {
+            assert_eq!(p.name, "");
+            assert_eq!(p.layers, vec!["F.Paste"]);
+            assert_eq!(p.paste_margin_nm, Some(0));
+            match p.shape {
+                PadShape::Rect { width, height } => (width as f64) * (height as f64),
+                _ => panic!("expected rect paste window"),
+            }
+        })
+        .sum();
+    let ep_area = (mm(1.6) as f64) * (mm(1.6) as f64);
+    assert!(((paste_area / ep_area) - 0.60).abs() < 0.005);
+
+    let mut q_full = qfn(4, mm(0.5), mm(3.0), mm(1.6)).unwrap();
+    segment_ep_paste(&mut q_full, None, Some(1.0)).unwrap();
+    assert_eq!(q_full.pads.len(), 16 + 1 + 1);
+    assert_eq!(
+        q_full.pads[17].shape,
+        PadShape::Rect {
+            width: mm(1.6),
+            height: mm(1.6)
+        }
+    );
+    assert_eq!(q_full.pads[17].paste_margin_nm, Some(0));
+
+    // [11, 1] at 0.60 and [3, 2] on LQFP keep valid positive stencil webs.
+    let mut q_11 = qfn(4, mm(0.5), mm(3.0), mm(1.6)).unwrap();
+    segment_ep_paste(&mut q_11, Some([11, 1]), Some(0.60)).unwrap();
+    assert_eq!(q_11.pads.len(), 16 + 1 + 11);
+
+    let mut lqfp_seg = lqfp(8, mm(0.5), mm(5.0), mm(7.0), mm(3.2)).unwrap();
+    segment_ep_paste(&mut lqfp_seg, Some([3, 2]), None).unwrap();
+    assert_eq!(lqfp_seg.pads.len(), 32 + 1 + 6);
+    assert_eq!(lqfp_seg.pads[32].layers, vec!["F.Cu", "F.Mask"]);
+
+    // TOML/JSON roundtrip equality across QFN/SOIC/LQFP/BGA + skip_serializing_if on None.
+    let plain_qfn = FootprintSpec::Qfn {
+        pins_per_side: 4,
+        pitch_nm: mm(0.5),
+        body_nm: mm(3.0),
+        ep_nm: mm(1.6),
+        ep_paste_grid: None,
+        ep_paste_ratio: None,
+        height_nm: None,
+        pin_types: BTreeMap::new(),
+        pin_names: BTreeMap::new(),
+    };
+    let plain_json = serde_json::to_string(&plain_qfn).unwrap();
+    assert!(!plain_json.contains("ep_paste_grid"));
+    assert!(!plain_json.contains("ep_paste_ratio"));
+    let specs_rt = [
+        FootprintSpec::Qfn {
+            pins_per_side: 4,
+            pitch_nm: mm(0.5),
+            body_nm: mm(3.0),
+            ep_nm: mm(1.6),
+            ep_paste_grid: Some([2, 2]),
+            ep_paste_ratio: Some(0.64),
+            height_nm: None,
+            pin_types: BTreeMap::new(),
+            pin_names: BTreeMap::new(),
+        },
+        FootprintSpec::Soic {
+            pins: 8,
+            pitch_nm: mm(1.27),
+            body_width_nm: mm(3.9),
+            lead_span_nm: mm(6.0),
+            ep_width_nm: mm(2.0),
+            ep_height_nm: mm(2.4),
+            ep_paste_grid: Some([3, 2]),
+            ep_paste_ratio: Some(0.6),
+            height_nm: None,
+            pin_types: BTreeMap::new(),
+            pin_names: BTreeMap::new(),
+        },
+        FootprintSpec::Lqfp {
+            pins_per_side: 8,
+            pitch_nm: mm(0.5),
+            body_nm: mm(5.0),
+            lead_span_nm: mm(7.0),
+            ep_nm: mm(3.2),
+            ep_paste_grid: Some([2, 3]),
+            ep_paste_ratio: None,
+            height_nm: None,
+            pin_types: BTreeMap::new(),
+            pin_names: BTreeMap::new(),
+        },
+        FootprintSpec::Bga {
+            rows: 13,
+            cols: 13,
+            pitch_nm: um(400.0),
+            ball_dia_nm: None,
+            pad_dia_nm: Some(um(230.0)),
+            mask_margin_nm: Some(um(30.0)),
+            paste_margin_nm: Some(-um(5.0)),
+            height_nm: None,
+            pin_types: BTreeMap::new(),
+            pin_names: BTreeMap::new(),
+        },
+    ];
+    for fs_item in specs_rt {
+        let j: FootprintSpec =
+            serde_json::from_str(&serde_json::to_string(&fs_item).unwrap()).unwrap();
+        let t: FootprintSpec = toml::from_str(&toml::to_string(&fs_item).unwrap()).unwrap();
+        assert_eq!(fs_item, j);
+        assert_eq!(fs_item, t);
+    }
+
+    // End-to-end compile, ERC, DRC, IPC-356, fab (with global paste_margin_nm = -50um), verify, and KiCad roundtrip.
+    let toml_spec = r#"
+name = "ep_paste_e2e"
+size_nm = [40000000, 30000000]
+
+[[layers]]
+name = "F.Cu"
+kind = "signal"
+side = "top"
+
+[[layers]]
+name = "B.Cu"
+kind = "signal"
+side = "bottom"
+
+[rules]
+silk_to_mask_nm = 100000
+paste_margin_nm = -50000
+
+[footprints.QFN16_SEG]
+kind = "qfn"
+pins_per_side = 4
+pitch_nm = 500000
+body_nm = 3000000
+ep_nm = 1600000
+ep_paste_grid = [2, 2]
+ep_paste_ratio = 0.64
+
+[footprints.SOIC8_SEG]
+kind = "soic"
+pins = 8
+pitch_nm = 1270000
+body_width_nm = 3900000
+lead_span_nm = 6000000
+ep_width_nm = 2000000
+ep_height_nm = 2400000
+ep_paste_grid = [3, 2]
+
+[[placements]]
+refdes = "U1"
+footprint = "QFN16_SEG"
+pos = { x = 12000000, y = 15000000 }
+side = "top"
+pin_nets = { "1" = "SIG", "EP" = "GND" }
+
+[[placements]]
+refdes = "U2"
+footprint = "SOIC8_SEG"
+pos = { x = 28000000, y = 15000000 }
+side = "bottom"
+pin_nets = { "1" = "SIG", "EP" = "GND" }
+
+[[vias]]
+net = "GND"
+pos = { x = 12000000, y = 15000000 }
+diameter = 400000
+drill = 200000
+layers = ["F.Cu", "B.Cu"]
+
+[[vias]]
+net = "GND"
+pos = { x = 28000000, y = 15000000 }
+diameter = 400000
+drill = 200000
+layers = ["F.Cu", "B.Cu"]
+
+[[pours]]
+name = "GND_BOT"
+net = "GND"
+layer = "B.Cu"
+outline = [
+    { x = 1000000, y = 1000000 },
+    { x = 39000000, y = 1000000 },
+    { x = 39000000, y = 29000000 },
+    { x = 1000000, y = 29000000 },
+]
+"#;
+    let spec: BoardSpec = toml::from_str(toml_spec).unwrap();
+    let board = BoardIr::from_spec(&spec).unwrap();
+    assert_eq!(board.footprints["QFN16_SEG"].pads.len(), 21);
+    assert_eq!(board.footprints["SOIC8_SEG"].pads.len(), 15);
+    assert!(check_board_erc(&board).violations.is_empty());
+
+    let out_dir = test_dir("ep_paste_e2e");
+    let compiled = compile_board(
+        board,
+        &BuildOptions {
+            out_dir: Some(out_dir.clone()),
+            use_cache: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        compiled.drc.violations.is_empty(),
+        "unexpected DRC violations: {:?}",
+        compiled.drc.violations
+    );
+    let fab_dir = out_dir.join("fab");
+    let vr = verify_fab_outputs(&compiled.board, &fab_dir).unwrap();
+    assert!(vr.passed, "verify_fab_outputs failed: {:?}", vr.errors);
+
+    // Copper-free segmented paste pads must never emit IPC-356 327N/C records.
+    let ipc = render_ipc356(&compiled.board).unwrap();
+    let smd_records: Vec<&str> = ipc.lines().filter(|l| l.starts_with("327")).collect();
+    assert_eq!(smd_records.len(), 17 + 9, "unexpected 327 records:\n{ipc}");
+    assert!(
+        !smd_records
+            .iter()
+            .any(|l| l.starts_with("327N/C") && l.contains("-    ")),
+        "segmented paste pads emitted bogus 327N/C records:\n{ipc}"
+    );
+
+    // Top paste emits 4 windows honoring 0.64 ratio (0.64x0.64mm) despite -50um global paste_margin_nm.
+    let f_paste = fs::read_to_string(fab_dir.join("F_Paste.gtp")).unwrap();
+    assert!(!f_paste.contains("X12000000Y15000000"));
+    assert!(f_paste.contains("R,0.64X0.64*%"), "F_Paste.gtp:\n{f_paste}");
+    for dx in [-400_000, 400_000] {
+        for dy in [-400_000, 400_000] {
+            let token = format!("X{}Y{}", 12_000_000 + dx, 15_000_000 + dy);
+            assert!(f_paste.contains(&token), "missing {token} in F_Paste.gtp");
+        }
+    }
+    // Bottom paste emits 6 windows honoring default 0.60 ratio (0.516397x0.929516mm) despite -50um global margin.
+    let b_paste = fs::read_to_string(fab_dir.join("B_Paste.gbp")).unwrap();
+    assert!(!b_paste.contains("X28000000Y15000000"));
+    assert!(
+        b_paste.contains("R,0.516396X0.929516*%"),
+        "B_Paste.gbp:\n{b_paste}"
+    );
+    assert!(b_paste.contains("X27333333Y14400000"));
+    assert!(b_paste.contains("X28666667Y15600000"));
+
+    let pcb_txt = render_kicad_pcb(&compiled.board);
+    let pro_txt = render_kicad_pro(&compiled.board);
+    let rt = parse_kicad_pcb(&pcb_txt, Some(&pro_txt)).unwrap();
+    let rt_qfn = &rt.footprints[&rt.placements[0].footprint];
+    assert_eq!(rt_qfn.pads.len(), 21);
+    assert_eq!(
+        rt_qfn
+            .pads
+            .iter()
+            .filter(|p| p.layers == vec!["F.Paste"])
+            .count(),
+        4
+    );
+    assert_eq!(rt.placements[1].side, Side::Bottom);
+    let rt_soic = &rt.footprints[&rt.placements[1].footprint];
+    assert_eq!(rt_soic.pads.len(), 15);
+    assert_eq!(
+        rt_soic
+            .pads
+            .iter()
+            .filter(|p| p.layers == vec!["F.Paste"])
+            .count(),
+        6
+    );
+    let rt_drc: Vec<_> = check_board_drc(&rt)
+        .violations
+        .into_iter()
+        .filter(|v| v.kind != ViolationKind::OpenNet)
+        .collect();
+    assert!(
+        rt_drc.is_empty(),
+        "unexpected DRC violations after KiCad roundtrip: {rt_drc:?}"
+    );
+    let _ = fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+fn bga_pad_dia_and_mask_paste_margins() {
+    // Default 0.8x behavior unchanged.
+    let def_bga = bga(2, 2, mm(0.8), mm(0.4)).unwrap();
+    assert_eq!(
+        def_bga.pads[0].shape,
+        PadShape::Circle {
+            diameter: um(320.0)
+        }
+    );
+    assert_eq!(def_bga.pads[0].mask_margin_nm, None);
+    assert_eq!(def_bga.pads[0].paste_margin_nm, None);
+
+    // Exact Issue #68 VFBGA169 repro: pad_dia_nm overrides 0.8x verbatim + margins propagate.
+    let vfbga = bga_with_options(
+        13,
+        13,
+        um(400.0),
+        BgaOptions {
+            ball_dia_nm: Some(um(230.0)),
+            pad_dia_nm: Some(um(230.0)),
+            mask_margin_nm: Some(um(30.0)),
+            paste_margin_nm: Some(-um(10.0)),
+        },
+    )
+    .unwrap();
+    assert_eq!(vfbga.pads.len(), 169);
+    for pad in &vfbga.pads {
+        assert_eq!(
+            pad.shape,
+            PadShape::Circle {
+                diameter: um(230.0)
+            }
+        );
+        assert_eq!(pad.mask_margin_nm, Some(um(30.0)));
+        assert_eq!(pad.paste_margin_nm, Some(-um(10.0)));
+    }
+
+    // SMD BGA negative mask margin stays valid as long as pad_dia + 2 * margin >= 2.
+    let smd_bga = bga_with_options(
+        2,
+        2,
+        um(400.0),
+        BgaOptions {
+            ball_dia_nm: None,
+            pad_dia_nm: Some(um(280.0)),
+            mask_margin_nm: Some(-um(30.0)),
+            paste_margin_nm: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        smd_bga.pads[0].shape,
+        PadShape::Circle {
+            diameter: um(280.0)
+        }
+    );
+    assert_eq!(smd_bga.pads[0].mask_margin_nm, Some(-um(30.0)));
+
+    // Validation rejections: missing sizes, <2nm collapse, margins collapsing to <=1nm, i64 overflows.
+    let err_cases = [
+        (2, 2, um(400.0), BgaOptions::default()),
+        (
+            2,
+            2,
+            um(400.0),
+            BgaOptions {
+                pad_dia_nm: Some(0),
+                ..Default::default()
+            },
+        ),
+        (
+            2,
+            2,
+            um(400.0),
+            BgaOptions {
+                pad_dia_nm: Some(1),
+                ..Default::default()
+            },
+        ),
+        (
+            2,
+            2,
+            um(400.0),
+            BgaOptions {
+                pad_dia_nm: Some(-um(50.0)),
+                ..Default::default()
+            },
+        ),
+        (
+            2,
+            2,
+            um(400.0),
+            BgaOptions {
+                pad_dia_nm: Some(um(400.0)),
+                ..Default::default()
+            },
+        ),
+        (
+            2,
+            2,
+            um(400.0),
+            BgaOptions {
+                pad_dia_nm: Some(um(450.0)),
+                ..Default::default()
+            },
+        ),
+        (
+            2,
+            2,
+            um(100.0),
+            BgaOptions {
+                ball_dia_nm: Some(um(80.0)),
+                ..Default::default()
+            },
+        ),
+        (
+            2,
+            2,
+            um(100.0) + 1,
+            BgaOptions {
+                ball_dia_nm: Some(um(80.0)),
+                ..Default::default()
+            },
+        ),
+        (
+            2,
+            2,
+            um(400.0),
+            BgaOptions {
+                pad_dia_nm: Some(um(230.0)),
+                ball_dia_nm: Some(0),
+                ..Default::default()
+            },
+        ),
+        (
+            2,
+            2,
+            um(400.0),
+            BgaOptions {
+                pad_dia_nm: Some(um(200.0)),
+                mask_margin_nm: Some(-um(100.0)),
+                ..Default::default()
+            },
+        ),
+        (
+            2,
+            2,
+            um(400.0),
+            BgaOptions {
+                pad_dia_nm: Some(200_001),
+                mask_margin_nm: Some(-100_000),
+                ..Default::default()
+            },
+        ),
+        (
+            2,
+            2,
+            um(400.0),
+            BgaOptions {
+                pad_dia_nm: Some(um(200.0)),
+                paste_margin_nm: Some(-um(120.0)),
+                ..Default::default()
+            },
+        ),
+        (
+            2,
+            2,
+            um(400.0),
+            BgaOptions {
+                pad_dia_nm: Some(200_001),
+                paste_margin_nm: Some(-100_000),
+                ..Default::default()
+            },
+        ),
+        (
+            2,
+            2,
+            um(400.0),
+            BgaOptions {
+                ball_dia_nm: Some(i64::MAX),
+                ..Default::default()
+            },
+        ),
+        (
+            2,
+            10,
+            i64::MAX / 4,
+            BgaOptions {
+                pad_dia_nm: Some(um(200.0)),
+                ..Default::default()
+            },
+        ),
+        (
+            10,
+            2,
+            i64::MAX / 4,
+            BgaOptions {
+                pad_dia_nm: Some(um(200.0)),
+                ..Default::default()
+            },
+        ),
+        (
+            2,
+            2,
+            i64::MAX,
+            BgaOptions {
+                pad_dia_nm: Some(um(200.0)),
+                ..Default::default()
+            },
+        ),
+        (
+            2,
+            2,
+            um(400.0),
+            BgaOptions {
+                pad_dia_nm: Some(um(200.0)),
+                mask_margin_nm: Some(i64::MAX),
+                ..Default::default()
+            },
+        ),
+    ];
+    for (rows, cols, pitch, opts) in err_cases {
+        assert!(
+            bga_with_options(rows, cols, pitch, opts).is_err(),
+            "expected error for ({rows}x{cols}, pitch={pitch}, {opts:?})"
+        );
+    }
+
+    // TOML/JSON parsing, KiCad margin roundtrip, and Gerber + verify_fab_outputs across Top & Bottom.
+    let toml_spec = r#"
+name = "bga_margins_e2e"
+size_nm = [25000000, 20000000]
+
+[[layers]]
+name = "F.Cu"
+kind = "signal"
+side = "top"
+
+[[layers]]
+name = "B.Cu"
+kind = "signal"
+side = "bottom"
+
+[rules]
+mask_expansion_nm = 0
+min_mask_bridge_nm = 100000
+
+[footprints.BGA_TOP]
+kind = "bga"
+rows = 13
+cols = 13
+pitch_nm = 400000
+pad_dia_nm = 230000
+mask_margin_nm = 30000
+paste_margin_nm = -15000
+
+[footprints.BGA_BOT]
+kind = "bga"
+rows = 2
+cols = 2
+pitch_nm = 800000
+pad_dia_nm = 280000
+mask_margin_nm = -30000
+paste_margin_nm = 10000
+
+[[placements]]
+refdes = "U1"
+footprint = "BGA_TOP"
+pos = { x = 8000000, y = 10000000 }
+side = "top"
+
+[[placements]]
+refdes = "U2"
+footprint = "BGA_BOT"
+pos = { x = 18000000, y = 10000000 }
+side = "bottom"
+"#;
+    let spec: BoardSpec = toml::from_str(toml_spec).unwrap();
+    let json = serde_json::to_string(&spec.footprints["BGA_TOP"]).unwrap();
+    assert!(!json.contains("ball_dia_nm"));
+    let board = BoardIr::from_spec(&spec).unwrap();
+    assert_eq!(board.footprints["BGA_TOP"].pads.len(), 169);
+    assert_eq!(
+        board.footprints["BGA_TOP"].pads[0].shape,
+        PadShape::Circle { diameter: 230_000 }
+    );
+    assert_eq!(
+        board.footprints["BGA_TOP"].pads[0].mask_margin_nm,
+        Some(30_000)
+    );
+    assert_eq!(
+        board.footprints["BGA_TOP"].pads[0].paste_margin_nm,
+        Some(-15_000)
+    );
+
+    let pcb_txt = render_kicad_pcb(&board);
+    let rt = parse_kicad_pcb(&pcb_txt, None).unwrap();
+    let rt_pad = &rt.footprints[&rt.placements[0].footprint].pads[0];
+    assert_eq!(rt_pad.mask_margin_nm, Some(30_000));
+    assert_eq!(rt_pad.paste_margin_nm, Some(-15_000));
+
+    let out_dir = test_dir("bga_margins_e2e");
+    let compiled = compile_board(
+        board,
+        &BuildOptions {
+            out_dir: Some(out_dir.clone()),
+            use_cache: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        compiled.drc.violations.is_empty(),
+        "{:?}",
+        compiled.drc.violations
+    );
+    let fab_dir = out_dir.join("fab");
+    let vr = verify_fab_outputs(&compiled.board, &fab_dir).unwrap();
+    assert!(vr.passed, "verify_fab_outputs failed: {:?}", vr.errors);
+
+    let f_cu = fs::read_to_string(fab_dir.join("F_Cu.gtl")).unwrap();
+    let f_mask = fs::read_to_string(fab_dir.join("F_Mask.gts")).unwrap();
+    let f_paste = fs::read_to_string(fab_dir.join("F_Paste.gtp")).unwrap();
+    let b_cu = fs::read_to_string(fab_dir.join("B_Cu.gbl")).unwrap();
+    let b_mask = fs::read_to_string(fab_dir.join("B_Mask.gbs")).unwrap();
+    let b_paste = fs::read_to_string(fab_dir.join("B_Paste.gbp")).unwrap();
+    assert!(f_cu.contains("C,0.23*%"), "F_Cu:\n{f_cu}");
+    assert!(f_mask.contains("C,0.29*%"), "F_Mask:\n{f_mask}");
+    assert!(f_paste.contains("C,0.2*%"), "F_Paste:\n{f_paste}");
+    assert!(b_cu.contains("C,0.28*%"), "B_Cu:\n{b_cu}");
+    assert!(b_mask.contains("C,0.22*%"), "B_Mask:\n{b_mask}");
+    assert!(b_paste.contains("C,0.3*%"), "B_Paste:\n{b_paste}");
+    let _ = fs::remove_dir_all(&out_dir);
 }

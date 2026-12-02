@@ -1,7 +1,6 @@
-use std::collections::BTreeMap;
-
 use crate::footprints::{
-    MAX_GENERATED_PADS, fab_circle, fab_rect, rect_courtyard, silk_pin1_dot, smd_pad, tht_layers,
+    MAX_GENERATED_PADS, checked_courtyard_half, fab_circle, fab_rect, fp_def, rect_courtyard,
+    silk_pin1_dot, smd_pad, tht_layers,
 };
 use crate::ir::{
     FootprintDef, Graphic, Keepout, KeepoutKind, MM, Nm, PadDef, PadKind, PadShape, Pt,
@@ -10,6 +9,109 @@ use crate::shapes::circle_poly;
 
 const SILK_CLEAR_NM: Nm = 280_000;
 const PIN1_DOT_RADIUS_NM: Nm = 120_000;
+
+/// Replaces solid `"EP"` solder paste with a segmented aperture grid with zero paste margin.
+pub fn segment_ep_paste(
+    fp: &mut FootprintDef,
+    grid: Option<[usize; 2]>,
+    ratio: Option<f64>,
+) -> Result<(), String> {
+    if grid.is_none() && ratio.is_none() {
+        return Ok(());
+    }
+    let Some(ep_idx) = fp.pads.iter().position(|p| p.name == "EP") else {
+        return Err("ep_paste_* requires an exposed pad (\"EP\")".into());
+    };
+    let (ep_w, ep_h, ep_pos) = match fp.pads[ep_idx].shape {
+        PadShape::Rect { width, height } if width > 0 && height > 0 => {
+            (width, height, fp.pads[ep_idx].pos)
+        }
+        _ => return Err("ep_paste_* requires a positive rectangular \"EP\" pad".into()),
+    };
+    let r = ratio.unwrap_or(0.60);
+    if !r.is_finite() || r <= 0.0 || r > 1.0 {
+        return Err(format!("ep_paste_ratio ({r}) must be finite and in (0, 1]"));
+    }
+    let [cols, rows] = match grid {
+        Some(g) => g,
+        None if r == 1.0 => [1, 1],
+        None => [2, 2],
+    };
+    if cols == 0 || rows == 0 {
+        return Err("ep_paste_grid dimensions must be >= 1".into());
+    }
+    if (cols > 1 || rows > 1) && r >= 1.0 {
+        return Err("ep_paste_ratio must be < 1.0 for multi-cell ep_paste_grid".into());
+    }
+    let add_count = cols
+        .checked_mul(rows)
+        .filter(|&n| {
+            fp.pads
+                .len()
+                .checked_add(n)
+                .is_some_and(|t| t <= MAX_GENERATED_PADS)
+        })
+        .ok_or_else(|| {
+            format!("segmented EP paste pad count exceeds limit {MAX_GENERATED_PADS}")
+        })?;
+    let scale = r.sqrt();
+    let win_w = ((ep_w as f64) * scale / (cols as f64)).floor() as Nm;
+    let win_h = ((ep_h as f64) * scale / (rows as f64)).floor() as Nm;
+    if win_w < 2 || win_h < 2 {
+        return Err(format!(
+            "segmented EP paste window ({win_w} x {win_h} nm) must be >= 2 nm"
+        ));
+    }
+    let xs = ep_axis_coords(ep_w, cols, win_w, "X")?;
+    let ys = ep_axis_coords(ep_h, rows, win_h, "Y")?;
+    for (base, cs, axis) in [(ep_pos.x, &xs, "X"), (ep_pos.y, &ys, "Y")] {
+        if base.checked_add(cs[0]).is_none() || base.checked_add(cs[cs.len() - 1]).is_none() {
+            return Err(format!("segmented EP paste {axis} overflows i64"));
+        }
+    }
+    fp.pads[ep_idx].layers.retain(|l| l != "F.Paste");
+    fp.pads.reserve(add_count);
+    let shape = PadShape::Rect {
+        width: win_w,
+        height: win_h,
+    };
+    for &cy in &ys {
+        for &cx in &xs {
+            let mut pad = smd_pad("", shape.clone(), Pt::new(ep_pos.x + cx, ep_pos.y + cy));
+            pad.layers = vec!["F.Paste".into()];
+            pad.paste_margin_nm = Some(0);
+            fp.pads.push(pad);
+        }
+    }
+    Ok(())
+}
+
+fn ep_axis_coords(size: Nm, count: usize, win: Nm, axis: &str) -> Result<Vec<Nm>, String> {
+    if count > 1
+        && i64::try_from(count)
+            .ok()
+            .and_then(|n| n.checked_mul(win))
+            .is_none_or(|t| t >= size)
+    {
+        return Err(format!("segmented EP paste {axis} windows leave no web"));
+    }
+    let coords: Vec<Nm> = (0..count)
+        .map(|i| ((((i as f64 + 0.5) / count as f64) - 0.5) * size as f64).round() as Nm)
+        .collect();
+    let (half, w) = (i128::from(size), i128::from(win));
+    let in_bounds = coords
+        .iter()
+        .all(|&c| i128::from(c) * 2 - w >= -half && i128::from(c) * 2 + w <= half);
+    let separated = coords
+        .windows(2)
+        .all(|p| i128::from(p[1]) - i128::from(p[0]) - w >= 1);
+    if !in_bounds || !separated {
+        return Err(format!(
+            "segmented EP paste {axis} windows overlap or overhang EP"
+        ));
+    }
+    Ok(coords)
+}
 
 pub(crate) struct QuadIcPads {
     pub pins_per_side: usize,
@@ -100,9 +202,6 @@ fn gull_wing_dims(
         .checked_add(450_000)
         .ok_or_else(|| "gull-wing lead_span_nm overflows i64".to_string())?
         .clamp(600_000, 1_800_000);
-    if pad_len < 2 {
-        return Err("gull-wing pad_len must be >= 2 nm".into());
-    }
     let pad_outer = (lead_span_nm / 2)
         .checked_add(250_000)
         .ok_or_else(|| "gull-wing lead_span_nm overflows i64".to_string())?;
@@ -122,9 +221,15 @@ fn gull_wing_dims(
     })
 }
 
-fn keepout_circle(kind: KeepoutKind, layer: &str, dia_nm: Nm) -> Keepout {
+fn copper_keepout_circle(layer: &str, dia_nm: Nm, placement: bool) -> Keepout {
     // Circumscribe the 24-gon (+1 nm for vertex rounding) so every chord midpoint stays >= dia_nm / 2.
     let r_circ = ((dia_nm as f64 * 0.5) / (std::f64::consts::PI / 24.0).cos()).ceil() as Nm + 1;
+    let kind = KeepoutKind::Custom {
+        tracks: true,
+        vias: true,
+        copper: true,
+        placement,
+    };
     Keepout {
         kind,
         layers: vec![layer.into()],
@@ -173,19 +278,17 @@ pub fn soic(
         corner_radius: d.corner_r,
     };
     let mut pads = Vec::with_capacity(total_pads);
-    for i in 0..half {
-        pads.push(smd_pad(
-            (i + 1).to_string(),
-            pad_shape.clone(),
-            Pt::new(-d.pad_center, y_top - (i as i64) * pitch_nm),
-        ));
-    }
-    for i in 0..half {
-        pads.push(smd_pad(
-            (half + i + 1).to_string(),
-            pad_shape.clone(),
-            Pt::new(d.pad_center, y_bot + (i as i64) * pitch_nm),
-        ));
+    for (x, y0, dy, base) in [
+        (-d.pad_center, y_top, -pitch_nm, 1),
+        (d.pad_center, y_bot, pitch_nm, half + 1),
+    ] {
+        for i in 0..half {
+            pads.push(smd_pad(
+                (base + i).to_string(),
+                pad_shape.clone(),
+                Pt::new(x, y0 + (i as i64) * dy),
+            ));
+        }
     }
     if has_ep {
         pads.push(smd_pad(
@@ -201,32 +304,23 @@ pub fn soic(
         .checked_add(pitch_nm)
         .ok_or_else(|| "SOIC body height overflows i64".to_string())?
         .max(ep_height_nm);
-    let dot_x = -d.pad_center;
     let dot_y = (y_top + d.pad_w / 2)
         .checked_add(330_000)
-        .ok_or_else(|| "SOIC pin-1 dot overflows i64".to_string())?;
+        .ok_or("SOIC pin-1 dot overflows i64")?;
     let dot_top = dot_y
         .checked_add(PIN1_DOT_RADIUS_NM)
-        .ok_or_else(|| "SOIC pin-1 dot overflows i64".to_string())?;
-    let half_cx = d
-        .pad_outer
-        .checked_add(250_000)
-        .filter(|h| h.checked_mul(2).is_some())
-        .ok_or_else(|| "SOIC courtyard overflows i64".to_string())?;
-    let half_cy = (body_height_nm / 2)
-        .max(dot_top)
-        .checked_add(250_000)
-        .filter(|h| h.checked_mul(2).is_some())
-        .ok_or_else(|| "SOIC courtyard overflows i64".to_string())?;
+        .ok_or("SOIC pin-1 dot overflows i64")?;
+    let half_cx = checked_courtyard_half(d.pad_outer, 250_000, "SOIC")?;
+    let half_cy = checked_courtyard_half((body_height_nm / 2).max(dot_top), 250_000, "SOIC")?;
     let mut graphics = vec![
         fab_rect(body_width_nm / 2, body_height_nm / 2),
-        silk_pin1_dot(Pt::new(dot_x, dot_y), PIN1_DOT_RADIUS_NM),
+        silk_pin1_dot(Pt::new(-d.pad_center, dot_y), PIN1_DOT_RADIUS_NM),
     ];
     let silk_x = d.pad_inner - SILK_CLEAR_NM;
     let silk_y = (body_height_nm / 2).max(if has_ep {
         (ep_height_nm / 2)
             .checked_add(SILK_CLEAR_NM)
-            .ok_or_else(|| "SOIC silkscreen overflows i64".to_string())?
+            .ok_or("SOIC silkscreen overflows i64")?
     } else {
         0
     });
@@ -240,17 +334,14 @@ pub fn soic(
             });
         }
     }
-    Ok(FootprintDef {
-        name: format!("SOIC-{pins}_P{:.2}mm", pitch_nm as f64 / MM as f64),
+    Ok(fp_def(
+        format!("SOIC-{pins}_P{:.2}mm", pitch_nm as f64 / MM as f64),
         pads,
-        courtyard: rect_courtyard(half_cx, half_cy),
+        rect_courtyard(half_cx, half_cy),
         graphics,
-        keepouts: Vec::new(),
-        models: Vec::new(),
-        height_nm: Some(1_750_000),
-        pin_types: BTreeMap::new(),
-        pin_labels: Default::default(),
-    })
+        Vec::new(),
+        Some(1_750_000),
+    ))
 }
 
 /// Parametric IPC-7351B quad flat gull-wing IC footprint (LQFP, TQFP, QFP).
@@ -301,30 +392,23 @@ pub fn lqfp(
         corner_r: d.corner_r,
         ep_nm,
     });
-    let outer_half = d
-        .pad_outer
-        .checked_add(250_000)
-        .filter(|h| h.checked_mul(2).is_some())
-        .ok_or_else(|| "LQFP courtyard overflows i64".to_string())?;
+    let outer_half = checked_courtyard_half(d.pad_outer, 250_000, "LQFP")?;
     let graphics = vec![
         fab_rect(body_nm / 2, body_nm / 2),
         silk_pin1_dot(Pt::new(-d.pad_center, d.pad_center), PIN1_DOT_RADIUS_NM),
     ];
-    Ok(FootprintDef {
-        name: format!(
+    Ok(fp_def(
+        format!(
             "LQFP-{}_{:.2}mm",
             pins_per_side * 4,
             body_nm as f64 / MM as f64
         ),
         pads,
-        courtyard: rect_courtyard(outer_half, outer_half),
+        rect_courtyard(outer_half, outer_half),
         graphics,
-        keepouts: Vec::new(),
-        models: Vec::new(),
-        height_nm: Some(1_600_000),
-        pin_types: BTreeMap::new(),
-        pin_labels: Default::default(),
-    })
+        Vec::new(),
+        Some(1_600_000),
+    ))
 }
 
 /// Parametric plated THT or unplated NPTH mounting hole with optional copper/routing keepout.
@@ -351,62 +435,40 @@ pub fn mounting_hole(
             "mounting_hole keepout_dia_nm ({k}) must be >= {base_dia}"
         ));
     }
-    let outer_dia = keepout_dia_nm.unwrap_or(base_dia);
-    let half = (outer_dia / 2)
-        .checked_add(250_000)
-        .filter(|h| h.checked_mul(2).is_some())
-        .ok_or_else(|| "mounting_hole diameter overflows i64".to_string())?;
+    let half = checked_courtyard_half(
+        keepout_dia_nm.unwrap_or(base_dia) / 2,
+        250_000,
+        "mounting_hole",
+    )?;
     let (name, kind, diameter, layers) = match pad_dia_nm {
-        Some(d) => ("1".into(), PadKind::Tht, d, tht_layers()),
-        None => (
-            String::new(),
-            PadKind::Npth,
-            drill_nm,
-            vec!["*.Mask".into()],
-        ),
+        Some(d) => ("1", PadKind::Tht, d, tht_layers()),
+        None => ("", PadKind::Npth, drill_nm, vec!["*.Mask".into()]),
     };
-    let pad = PadDef {
-        name,
-        kind,
-        shape: PadShape::Circle { diameter },
-        pos: Pt::new(0, 0),
-        rot_deg: 0.0,
-        drill_nm: Some(drill_nm),
-        drill_size_nm: None,
-        layers,
-        mask_margin_nm: None,
-        paste_margin_nm: None,
-    };
+    let mut pad = smd_pad(name, PadShape::Circle { diameter }, Pt::new(0, 0));
+    pad.kind = kind;
+    pad.drill_nm = Some(drill_nm);
+    pad.layers = layers;
     let mut keepouts = Vec::new();
     let mut graphics = vec![fab_circle(drill_nm / 2)];
     if let Some(k) = keepout_dia_nm {
-        let ko_kind = if pad_dia_nm.is_some() {
-            KeepoutKind::Placement
-        } else {
-            KeepoutKind::Custom {
-                tracks: true,
-                vias: true,
-                copper: true,
-                placement: true,
-            }
-        };
-        keepouts.push(keepout_circle(ko_kind, "*.Cu", k));
+        let mut ko = copper_keepout_circle("*.Cu", k, true);
+        if pad_dia_nm.is_some() {
+            ko.kind = KeepoutKind::Placement;
+        }
+        keepouts.push(ko);
         if k > drill_nm {
             graphics.push(fab_circle(k / 2));
         }
     }
     let suffix = if pad_dia_nm.is_some() { "_Pad" } else { "" };
-    Ok(FootprintDef {
-        name: format!("MountingHole_{:.2}mm{suffix}", drill_nm as f64 / MM as f64),
-        pads: vec![pad],
-        courtyard: rect_courtyard(half, half),
+    Ok(fp_def(
+        format!("MountingHole_{:.2}mm{suffix}", drill_nm as f64 / MM as f64),
+        vec![pad],
+        rect_courtyard(half, half),
         graphics,
         keepouts,
-        models: Vec::new(),
-        height_nm: Some(0),
-        pin_types: BTreeMap::new(),
-        pin_labels: Default::default(),
-    })
+        Some(0),
+    ))
 }
 
 /// Parametric optical alignment fiducial with copper disc, solder-mask opening, and copper keepout.
@@ -414,39 +476,22 @@ pub fn fiducial(pad_dia_nm: Nm, mask_dia_nm: Nm) -> Result<FootprintDef, String>
     if pad_dia_nm < 2 || pad_dia_nm.checked_add(2).is_none_or(|m| mask_dia_nm < m) {
         return Err("fiducial requires pad_dia_nm >= 2 and mask_dia_nm >= pad_dia_nm + 2".into());
     }
-    let half = (mask_dia_nm / 2)
-        .checked_add(250_000)
-        .filter(|h| h.checked_mul(2).is_some())
-        .ok_or_else(|| "fiducial mask_dia_nm overflows i64".to_string())?;
-    let pad = PadDef {
-        name: String::new(),
-        kind: PadKind::Smd,
-        shape: PadShape::Circle {
+    let half = checked_courtyard_half(mask_dia_nm / 2, 250_000, "fiducial")?;
+    let mut pad = smd_pad(
+        "",
+        PadShape::Circle {
             diameter: pad_dia_nm,
         },
-        pos: Pt::new(0, 0),
-        rot_deg: 0.0,
-        drill_nm: None,
-        drill_size_nm: None,
-        layers: vec!["F.Cu".into(), "F.Mask".into()],
-        mask_margin_nm: Some((mask_dia_nm - pad_dia_nm) / 2),
-        paste_margin_nm: None,
-    };
-    let ko_kind = KeepoutKind::Custom {
-        tracks: true,
-        vias: true,
-        copper: true,
-        placement: false,
-    };
-    Ok(FootprintDef {
-        name: format!("Fiducial_{:.2}mm", pad_dia_nm as f64 / MM as f64),
-        pads: vec![pad],
-        courtyard: rect_courtyard(half, half),
-        graphics: vec![fab_circle(mask_dia_nm / 2)],
-        keepouts: vec![keepout_circle(ko_kind, "F.Cu", mask_dia_nm)],
-        models: Vec::new(),
-        height_nm: Some(0),
-        pin_types: BTreeMap::new(),
-        pin_labels: Default::default(),
-    })
+        Pt::new(0, 0),
+    );
+    pad.layers = vec!["F.Cu".into(), "F.Mask".into()];
+    pad.mask_margin_nm = Some((mask_dia_nm - pad_dia_nm) / 2);
+    Ok(fp_def(
+        format!("Fiducial_{:.2}mm", pad_dia_nm as f64 / MM as f64),
+        vec![pad],
+        rect_courtyard(half, half),
+        vec![fab_circle(mask_dia_nm / 2)],
+        vec![copper_keepout_circle("F.Cu", mask_dia_nm, false)],
+        Some(0),
+    ))
 }

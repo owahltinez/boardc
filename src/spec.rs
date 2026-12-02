@@ -60,7 +60,14 @@ pub enum FootprintSpec {
         rows: usize,
         cols: usize,
         pitch_nm: Nm,
-        ball_dia_nm: Nm,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ball_dia_nm: Option<Nm>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pad_dia_nm: Option<Nm>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mask_margin_nm: Option<Nm>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paste_margin_nm: Option<Nm>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         height_nm: Option<Nm>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -78,6 +85,10 @@ pub enum FootprintSpec {
         body_nm: Nm,
         #[serde(default)]
         ep_nm: Nm,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ep_paste_grid: Option<[usize; 2]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ep_paste_ratio: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         height_nm: Option<Nm>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -99,6 +110,10 @@ pub enum FootprintSpec {
         #[serde(default)]
         ep_height_nm: Nm,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        ep_paste_grid: Option<[usize; 2]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ep_paste_ratio: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         height_nm: Option<Nm>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         pin_types: BTreeMap<String, PinType>,
@@ -116,6 +131,10 @@ pub enum FootprintSpec {
         lead_span_nm: Nm,
         #[serde(default)]
         ep_nm: Nm,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ep_paste_grid: Option<[usize; 2]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ep_paste_ratio: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         height_nm: Option<Nm>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -295,8 +314,21 @@ impl FootprintSpec {
                 cols,
                 pitch_nm,
                 ball_dia_nm,
+                pad_dia_nm,
+                mask_margin_nm,
+                paste_margin_nm,
                 ..
-            } => footprints::bga(*rows, *cols, *pitch_nm, *ball_dia_nm)?,
+            } => footprints::bga_with_options(
+                *rows,
+                *cols,
+                *pitch_nm,
+                footprints::BgaOptions {
+                    ball_dia_nm: *ball_dia_nm,
+                    pad_dia_nm: *pad_dia_nm,
+                    mask_margin_nm: *mask_margin_nm,
+                    paste_margin_nm: *paste_margin_nm,
+                },
+            )?,
             Self::Qfn {
                 pins_per_side,
                 pitch_nm,
@@ -376,6 +408,24 @@ impl FootprintSpec {
                 }
             }
         };
+        if let Self::Qfn {
+            ep_paste_grid,
+            ep_paste_ratio,
+            ..
+        }
+        | Self::Soic {
+            ep_paste_grid,
+            ep_paste_ratio,
+            ..
+        }
+        | Self::Lqfp {
+            ep_paste_grid,
+            ep_paste_ratio,
+            ..
+        } = self
+        {
+            footprints::segment_ep_paste(&mut fp, *ep_paste_grid, *ep_paste_ratio)?;
+        }
         let meta = self.pin_meta();
         if let Some(h) = meta.height_nm {
             validate_height_nm(&format!("footprint '{name}'"), "height_nm", h)?;

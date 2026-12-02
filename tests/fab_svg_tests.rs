@@ -48,6 +48,8 @@ fn make_4layer_board() -> BoardIr {
             pitch_nm: mm(0.5),
             body_nm: mm(3.0),
             ep_nm: mm(1.4),
+            ep_paste_grid: None,
+            ep_paste_ratio: None,
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
