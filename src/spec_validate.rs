@@ -47,6 +47,20 @@ pub(crate) fn validate_pads(owner: &str, pads: &[PadDef]) -> Result<(), String> 
                 pad.name
             ));
         }
+        if matches!(pad.kind, PadKind::Npth | PadKind::Tht)
+            && pad.drill_nm.is_none()
+            && pad.drill_size_nm.is_none()
+        {
+            let kind_str = if pad.kind == PadKind::Npth {
+                "npth"
+            } else {
+                "tht"
+            };
+            return Err(format!(
+                "{owner} {kind_str} pad '{}' (#{i}) must specify drill_nm or drill_size_nm",
+                pad.name
+            ));
+        }
         if pad.drill_nm.is_some() && pad.drill_size_nm.is_some() {
             return Err(format!(
                 "{owner} pad '{}' (#{i}) sets both drill_nm and drill_size_nm",

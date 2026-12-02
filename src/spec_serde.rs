@@ -44,7 +44,7 @@ fn deserialize_net_pins<'de, D: serde::Deserializer<'de>>(
 }
 
 #[derive(Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct SpecNetDef {
     name: String,
     class: String,
@@ -131,6 +131,36 @@ pub(crate) fn deserialize_nets<'de, D: serde::Deserializer<'de>>(
 ) -> Result<BTreeMap<String, NetDef>, D::Error> {
     let raw = BTreeMap::<String, NetEntry>::deserialize(de)?;
     Ok(raw.into_iter().map(|(k, NetEntry(nd))| (k, nd)).collect())
+}
+
+pub(crate) fn deserialize_f64_or_vec<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Vec<f64>, D::Error> {
+    struct F64OrVecVisitor;
+    impl<'de> serde::de::Visitor<'de> for F64OrVecVisitor {
+        type Value = Vec<f64>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a number or an array of numbers")
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(vec![v as f64])
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(vec![v as f64])
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+            Ok(vec![v])
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            Vec::<f64>::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))
+        }
+    }
+    de.deserialize_any(F64OrVecVisitor)
 }
 
 #[derive(Deserialize)]

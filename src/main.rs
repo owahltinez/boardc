@@ -604,6 +604,9 @@ fn load_spec_as_ir(path: &Path) -> Result<BoardIr, String> {
 #[derive(Default, Deserialize)]
 struct JsonBoardProbe {
     size_nm: Option<serde::de::IgnoredAny>,
+    subcircuits: Option<serde::de::IgnoredAny>,
+    instances: Option<serde::de::IgnoredAny>,
+    footprints: Option<serde_json::Value>,
     filled_pours: Option<serde::de::IgnoredAny>,
     filled_teardrops: Option<serde::de::IgnoredAny>,
 }
@@ -637,7 +640,19 @@ fn load_board_input(path: &Path) -> Result<BoardIr, String> {
     let text = fs::read_to_string(path)
         .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
     if let Ok(probe) = serde_json::from_str::<JsonBoardProbe>(&text) {
-        if probe.size_nm.is_some() {
+        let has_fp_kind = probe
+            .footprints
+            .as_ref()
+            .and_then(|v| v.as_object())
+            .is_some_and(|fps| {
+                fps.values()
+                    .any(|fp| fp.as_object().is_some_and(|obj| obj.contains_key("kind")))
+            });
+        let is_spec = probe.size_nm.is_some()
+            || probe.subcircuits.is_some()
+            || probe.instances.is_some()
+            || has_fp_kind;
+        if is_spec {
             let spec: BoardSpec = serde_json::from_str(&text)
                 .map_err(|e| format!("failed to parse JSON spec '{}': {e}", path.display()))?;
             return BoardIr::from_spec(&spec);

@@ -1386,3 +1386,135 @@ fn roast_cli_impedance_ref_layer_exclusion_and_net_diff() {
     assert_eq!(dp_net_res[0].width_nm, um(240.0));
     assert_eq!(dp_net_res[0].gap_nm, Some(um(180.0)));
 }
+
+#[test]
+fn stackup_dielectric_scalar_float_int_and_array_serde_roundtrip() {
+    let base_layers = r#"
+name = "scalar_stackup"
+size_nm = [30000000, 20000000]
+[[layers]]
+name = "F.Cu"
+kind = "signal"
+side = "top"
+[[layers]]
+name = "In1.Cu"
+kind = "plane"
+[[layers]]
+name = "In2.Cu"
+kind = "plane"
+[[layers]]
+name = "B.Cu"
+kind = "signal"
+side = "bottom"
+"#;
+
+    // Scalar float and integer in TOML.
+    let toml_scalar = format!(
+        "{base_layers}\n[stackup]\nthickness_nm = 1600000\ndielectric_er = 4.5\ndielectric_loss_tangent = 0.02\n"
+    );
+    let spec_f: BoardSpec = toml::from_str(&toml_scalar).unwrap();
+    assert_eq!(spec_f.stackup.dielectric_er, vec![4.5]);
+    assert_eq!(spec_f.stackup.dielectric_loss_tangent, vec![0.02]);
+    let ir_f = BoardIr::from_spec(&spec_f).unwrap();
+    assert_eq!(
+        ir_f.resolved_dielectric_props(),
+        (vec![4.5, 4.5, 4.5], vec![0.02, 0.02, 0.02])
+    );
+
+    let toml_int = format!(
+        "{base_layers}\n[stackup]\nthickness_nm = 1600000\ndielectric_er = 4\ndielectric_loss_tangent = 0\n"
+    );
+    let spec_i: BoardSpec = toml::from_str(&toml_int).unwrap();
+    assert_eq!(spec_i.stackup.dielectric_er, vec![4.0]);
+    assert_eq!(spec_i.stackup.dielectric_loss_tangent, vec![0.0]);
+    let ir_i = BoardIr::from_spec(&spec_i).unwrap();
+    assert_eq!(
+        ir_i.resolved_dielectric_props(),
+        (vec![4.0, 4.0, 4.0], vec![0.0, 0.0, 0.0])
+    );
+
+    // Per-gap array in TOML.
+    let toml_arr = format!(
+        "{base_layers}\n[stackup]\nthickness_nm = 1600000\ndielectric_er = [4.5, 4.2, 4.5]\ndielectric_loss_tangent = [0.015, 0.02, 0.015]\n"
+    );
+    let spec_a: BoardSpec = toml::from_str(&toml_arr).unwrap();
+    let ir_a = BoardIr::from_spec(&spec_a).unwrap();
+    assert_eq!(
+        ir_a.resolved_dielectric_props(),
+        (vec![4.5, 4.2, 4.5], vec![0.015, 0.02, 0.015])
+    );
+
+    // JSON scalar + BoardIr serialization compatibility (always Vec<f64> arrays).
+    let json_scalar = r#"{
+        "name": "json_scalar",
+        "size_nm": [20000000, 20000000],
+        "stackup": { "thickness_nm": 1600000, "dielectric_er": 4, "dielectric_loss_tangent": 0.015 }
+    }"#;
+    let spec_j: BoardSpec = serde_json::from_str(json_scalar).unwrap();
+    assert_eq!(spec_j.stackup.dielectric_er, vec![4.0]);
+    assert_eq!(spec_j.stackup.dielectric_loss_tangent, vec![0.015]);
+    let ir_j = BoardIr::from_spec(&spec_j).unwrap();
+    let ir_json: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&ir_j).unwrap()).unwrap();
+    assert_eq!(
+        ir_json["stackup"]["dielectric_er"],
+        serde_json::json!([4.0])
+    );
+    assert_eq!(
+        ir_json["stackup"]["dielectric_loss_tangent"],
+        serde_json::json!([0.015])
+    );
+
+    // Reject strings, booleans, and non-numeric sequence items.
+    for bad in [
+        r#"dielectric_er = "4.5""#,
+        r#"dielectric_er = true"#,
+        r#"dielectric_er = ["4.5"]"#,
+        r#"dielectric_loss_tangent = "0.02""#,
+        r#"dielectric_loss_tangent = false"#,
+    ] {
+        let bad_toml = format!("{base_layers}\n[stackup]\n{bad}\n");
+        assert!(
+            toml::from_str::<BoardSpec>(&bad_toml).is_err(),
+            "expected parse error for {bad}"
+        );
+    }
+
+    // render_spec_toml roundtrip of scalar, empty array [], and mixed int/float arrays.
+    let rt_toml = boardc::ir::render_spec_toml(&spec_f).unwrap();
+    let rt_spec: BoardSpec = toml::from_str(&rt_toml).unwrap();
+    assert_eq!(rt_spec.stackup.dielectric_er, vec![4.5]);
+    assert_eq!(rt_spec.stackup.dielectric_loss_tangent, vec![0.02]);
+
+    let empty_toml = format!(
+        "{base_layers}\n[stackup]\nthickness_nm = 1600000\ndielectric_er = []\ndielectric_loss_tangent = []\n"
+    );
+    let empty_spec: BoardSpec = toml::from_str(&empty_toml).unwrap();
+    assert!(empty_spec.stackup.dielectric_er.is_empty());
+    assert!(empty_spec.stackup.dielectric_loss_tangent.is_empty());
+    assert!(BoardIr::from_spec(&empty_spec).is_ok());
+
+    let mixed_toml = format!(
+        "{base_layers}\n[stackup]\nthickness_nm = 1600000\ndielectric_er = [4, 4.5, 4]\ndielectric_loss_tangent = [0, 0.02, 0]\n"
+    );
+    let mixed_spec: BoardSpec = toml::from_str(&mixed_toml).unwrap();
+    assert_eq!(mixed_spec.stackup.dielectric_er, vec![4.0, 4.5, 4.0]);
+    assert_eq!(
+        mixed_spec.stackup.dielectric_loss_tangent,
+        vec![0.0, 0.02, 0.0]
+    );
+    assert!(BoardIr::from_spec(&mixed_spec).is_ok());
+
+    // Invalid scalar values (0.5 er, -1.0 loss_tangent) deserialize cleanly then fail BoardIr::from_spec.
+    let bad_scalar_er: BoardSpec = toml::from_str(&format!(
+        "{base_layers}\n[stackup]\nthickness_nm = 1600000\ndielectric_er = 0.5\n"
+    ))
+    .unwrap();
+    assert!(BoardIr::from_spec(&bad_scalar_er).is_err());
+
+    let bad_scalar_td: BoardSpec = toml::from_str(&format!(
+        "{base_layers}\n[stackup]\nthickness_nm = 1600000\ndielectric_loss_tangent = -1.0\n"
+    ))
+    .unwrap();
+    assert!(BoardIr::from_spec(&bad_scalar_td).is_err());
+}

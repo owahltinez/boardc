@@ -1769,3 +1769,482 @@ pos = { x = 15000000, y = 15000000 }
         drc.violations
     );
 }
+
+#[test]
+fn spec_rejects_unknown_fields_across_all_structs() {
+    let base = "name = \"unk\"\nsize_nm = [20000000, 20000000]\n";
+    let bad_toml_cases = [
+        format!("{base}outline = [{{ x = 0, y = 0, z = 1 }}]\n"),
+        format!("{base}[[layers]]\nname = \"F.Cu\"\nextra = 1\n"),
+        format!("{base}[stackup]\nthickness_nm = 1600000\nextra = 1\n"),
+        format!("{base}[fab]\nauto_refdes = true\nextra = 1\n"),
+        format!(
+            "{base}[fab]\nbom_columns = [{{ header = \"Ref\", field = \"designator\", extra = 1 }}]\n"
+        ),
+        format!(
+            "{base}[fab]\ncpl_columns = [{{ header = \"Ref\", field = \"designator\", extra = 1 }}]\n"
+        ),
+        format!(
+            "{base}[footprints.FP]\nkind = \"custom\"\npads = [{{ name = \"1\", kind = \"smd\", shape = {{ shape = \"circle\", diameter = 500000, extra = 1 }}, pos = {{ x = 0, y = 0 }}, layers = [\"F.Cu\"] }}]\n"
+        ),
+        format!(
+            "{base}[footprints.FP]\nkind = \"custom\"\npads = [{{ name = \"1\", kind = \"smd\", shape = {{ shape = \"circle\", diameter = 500000 }}, pos = {{ x = 0, y = 0 }}, layers = [\"F.Cu\"] }}]\nmodels = [{{ path = \"a.step\", extra = 1 }}]\n"
+        ),
+        format!("{base}[[placements]]\nrefdes = \"R1\"\nfootprint = \"R\"\nextra = 1\n"),
+        format!(
+            "{base}[[keepouts]]\nkind = \"all\"\npoly = [{{ x = 0, y = 0 }}, {{ x = 1, y = 0 }}, {{ x = 0, y = 1 }}]\nextra = 1\n"
+        ),
+        format!(
+            "{base}[[keepouts]]\nkind = {{ custom = {{ tracks = true, vias = false, copper = false, placement = false, extra = true }} }}\npoly = [{{ x = 0, y = 0 }}, {{ x = 1, y = 0 }}, {{ x = 0, y = 1 }}]\n"
+        ),
+        format!("{base}[[pours]]\nnet = \"GND\"\nlayer = \"F.Cu\"\noutline = []\nextra = 1\n"),
+        format!(
+            "{base}[[tracks]]\nnet = \"A\"\nlayer = \"F.Cu\"\na = {{ x = 0, y = 0 }}\nb = {{ x = 1, y = 0 }}\nwidth = 100\nextra = 1\n"
+        ),
+        format!(
+            "{base}[[vias]]\nnet = \"A\"\npos = {{ x = 0, y = 0 }}\ndiameter = 400\ndrill = 200\nextra = 1\n"
+        ),
+        format!("{base}[[via_stitching]]\nnet = \"GND\"\nextra = 1\n"),
+        format!("{base}[teardrops]\nenabled = true\nextra = 1\n"),
+        format!(
+            "{base}[net_classes.PWR]\nname = \"PWR\"\ntrack_width_nm = 200000\nclearance_nm = 150000\nvia_dia_nm = 450000\nvia_drill_nm = 200000\nextra = 1\n"
+        ),
+        format!("{base}[nets.VCC]\npins = []\nextra = 1\n"),
+        format!("{base}[rules]\ntrack_width_nm = 150000\nextra = 1\n"),
+        format!("{base}[rules]\nvia_spans = [{{ layers = [\"F.Cu\", \"B.Cu\"], extra = 1 }}]\n"),
+        format!("{base}[constraints]\nextra = 1\n"),
+        format!("{base}[[constraints.max_lengths]]\nnets = [\"A\"]\nmax_nm = 1000\nextra = 1\n"),
+        format!(
+            "{base}[[constraints.match_groups]]\nname = \"G\"\nnets = [\"A\"]\ntolerance_nm = 100\nextra = 1\n"
+        ),
+        format!(
+            "{base}[[constraints.cap_proximity]]\ncap_refdes = \"C1\"\nic_refdes = \"U1\"\nmax_dist_nm = 1000\nextra = 1\n"
+        ),
+        format!("{base}[[constraints.min_vias]]\nnet = \"GND\"\nmin_vias = 1\nextra = 1\n"),
+        format!("{base}[[constraints.max_vias]]\nnets = [\"A\"]\nmax_vias = 2\nextra = 1\n"),
+        format!("{base}[[constraints.bga_shadows]]\nbga_refdes = \"U1\"\nextra = 1\n"),
+        format!(
+            "{base}[[constraints.diff_pairs]]\nname = \"DP\"\npos_net = \"P\"\nneg_net = \"N\"\nextra = 1\n"
+        ),
+        format!(
+            "{base}[[constraints.impedance]]\nname = \"Z\"\nnets = [\"A\"]\ntarget_ohm = 50.0\nextra = 1\n"
+        ),
+        format!(
+            "{base}[[graphics]]\nkind = \"line\"\nlayer = \"F.SilkS\"\na = {{ x = 0, y = 0 }}\nb = {{ x = 1, y = 0 }}\nwidth = 100\nextra = 1\n"
+        ),
+        format!("{base}[subcircuits.S]\nextra = 1\n"),
+        format!("{base}[[instances]]\nsubcircuit = \"S\"\nprefix = \"P\"\nextra = 1\n"),
+    ];
+    for (idx, bad) in bad_toml_cases.iter().enumerate() {
+        let err = toml::from_str::<BoardSpec>(bad)
+            .expect_err(&format!(
+                "expected unknown-field error for case #{idx}: {bad}"
+            ))
+            .to_string();
+        assert!(
+            err.contains("unknown field") || err.contains("unexpected keys"),
+            "case #{idx} error did not mention unknown field: {err}"
+        );
+    }
+
+    // Persisted IR structs stay forward-compatible with unknown fields, while JSON BoardSpec rejects them even via CLI.
+    let compat_ir: BoardIr = serde_json::from_str(
+        r#"{"name":"t","outline":[],"layers":[],"footprints":{"F":{"name":"F","pads":[],"extra_fp":1}},"placements":[],"extra":1}"#,
+    )
+    .expect("BoardIr and FootprintDef accept unknown fields");
+    assert_eq!(compat_ir.name, "t");
+    assert!(
+        serde_json::from_str::<BoardSpec>(
+            r#"{"name":"t","size_nm":[20000000,20000000],"extra":1}"#
+        )
+        .is_err()
+    );
+    let dir = tmp_test_dir("json_spec_typo");
+    let bin = env!("CARGO_BIN_EXE_boardc");
+    for (idx, bad_json) in [
+        r#"{"name":"t","outline":[{"x":0,"y":0},{"x":20000000,"y":0},{"x":20000000,"y":20000000},{"x":0,"y":20000000}],"footprints":{"R":{"kind":"chip2_pin","package":"0402"}},"placements":[],"extra":1}"#,
+        r#"{"name":"t","outline":[{"x":0,"y":0},{"x":20000000,"y":0},{"x":20000000,"y":20000000},{"x":0,"y":20000000}],"subcircuits":{},"extra":1}"#,
+        r#"{"name":"t","outline":[{"x":0,"y":0},{"x":20000000,"y":0},{"x":20000000,"y":20000000},{"x":0,"y":20000000}],"instances":[],"extra":1}"#,
+        r#"{"name":"t","size_nm":[20000000,20000000],"extra":1}"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let p = dir.join(format!("bad_{idx}.json"));
+        fs::write(&p, bad_json).unwrap();
+        let out = std::process::Command::new(bin)
+            .args(["drc", p.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "CLI must reject JSON BoardSpec typo case #{idx} without falling back to BoardIr"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn subcircuit_refdes_map_rewriting_fallback_nested_and_validation() {
+    let toml_spec = r#"
+name = "refdes_map_test"
+size_nm = [60000000, 40000000]
+
+[footprints.R0402]
+kind = "chip2_pin"
+package = "0402"
+
+[footprints.SOT]
+kind = "sot23"
+pin_count = 3
+
+[subcircuits.Inner]
+ports = ["SIG"]
+[[subcircuits.Inner.placements]]
+refdes = "R_IN"
+footprint = "R0402"
+pos = { x = 0, y = 0 }
+[subcircuits.Inner.nets]
+SIG = ["R_IN.1"]
+
+[subcircuits.Limiter]
+ports = ["IN", "OUT", "GND"]
+
+[[subcircuits.Limiter.placements]]
+refdes = "R1"
+footprint = "R0402"
+pos = { x = 0, y = 0 }
+
+[[subcircuits.Limiter.placements]]
+refdes = "R2"
+footprint = "R0402"
+pos = { x = 3000000, y = 0 }
+
+[[subcircuits.Limiter.placements]]
+refdes = "D1"
+footprint = "SOT"
+pos = { x = 6000000, y = 0 }
+
+[[subcircuits.Limiter.placements]]
+refdes = "C1"
+footprint = "R0402"
+pos = { x = 1000000, y = 1000000 }
+
+[[subcircuits.Limiter.instances]]
+subcircuit = "Inner"
+prefix = "SUB"
+ports = { SIG = "MID" }
+pos = { x = 0, y = 3000000 }
+
+[subcircuits.Limiter.nets]
+IN = ["R1.1"]
+MID = ["R1.2", "R2.1", "D1.1"]
+OUT = ["R2.2", "D1.2", "C1.1"]
+GND = ["D1.3", "C1.2", "SUB_R_IN.2"]
+
+[[subcircuits.Limiter.constraints.cap_proximity]]
+cap_refdes = "C1"
+ic_refdes = "D1"
+net = "OUT"
+max_dist_nm = 5000000
+
+[[subcircuits.Limiter.constraints.min_vias]]
+net = "GND"
+refdes = "D1"
+min_vias = 1
+
+[[subcircuits.Limiter.constraints.bga_shadows]]
+bga_refdes = "R1"
+min_clearance_nm = 500000
+
+[[placements]]
+refdes = "R_TOP"
+footprint = "R0402"
+pos = { x = 5000000, y = 20000000 }
+
+[[instances]]
+subcircuit = "Limiter"
+prefix = "CH1"
+refdes_map = { R1 = "R3", R2 = "R4", D1 = "D1", SUB_R_IN = "R5" }
+ports = { IN = "SIG_IN", OUT = "SIG_OUT", GND = "GND" }
+pos = { x = 15000000, y = 20000000 }
+
+[nets]
+SIG_IN = ["R_TOP.1"]
+SIG_OUT = ["R_TOP.2"]
+"#;
+
+    let spec: BoardSpec = toml::from_str(toml_spec).unwrap();
+    // TOML + JSON BoardSpec roundtrip preserves refdes_map.
+    let rt_toml = boardc::ir::render_spec_toml(&spec).unwrap();
+    let spec_rt: BoardSpec = toml::from_str(&rt_toml).unwrap();
+    assert_eq!(spec_rt, spec);
+
+    let ir = BoardIr::from_spec(&spec).unwrap();
+    let by_ref: BTreeMap<&str, &Placement> = ir
+        .placements
+        .iter()
+        .map(|p| (p.refdes.as_str(), p))
+        .collect();
+    assert!(by_ref.contains_key("R3"));
+    assert!(by_ref.contains_key("R4"));
+    assert!(by_ref.contains_key("D1"));
+    assert!(by_ref.contains_key("R5"));
+    assert!(by_ref.contains_key("CH1_C1"));
+    assert!(!by_ref.contains_key("CH1_R1"));
+    assert!(!by_ref.contains_key("CH1_SUB_R_IN"));
+    assert_eq!(by_ref["R3"].subcircuit.as_deref(), Some("CH1 (Limiter)"));
+    assert_eq!(by_ref["R5"].subcircuit.as_deref(), Some("CH1/SUB (Inner)"));
+
+    // Net pins and private nets use mapped refdeses while keeping prefix-scoped private nets.
+    assert!(ir.nets["CH1_MID"].pins.contains(&("R3".into(), "2".into())));
+    assert!(ir.nets["CH1_MID"].pins.contains(&("R4".into(), "1".into())));
+    assert!(ir.nets["CH1_MID"].pins.contains(&("D1".into(), "1".into())));
+    assert!(
+        ir.nets["SIG_OUT"]
+            .pins
+            .contains(&("CH1_C1".into(), "1".into()))
+    );
+    assert!(ir.nets["CH1_MID"].pins.contains(&("R5".into(), "1".into())));
+    assert!(ir.nets["GND"].pins.contains(&("R5".into(), "2".into())));
+
+    // Constraints rewrite mapped refdeses and fall back to prefix for unmapped ones.
+    assert_eq!(ir.constraints.cap_proximity[0].cap_refdes, "CH1_C1");
+    assert_eq!(ir.constraints.cap_proximity[0].ic_refdes, "D1");
+    assert_eq!(ir.constraints.min_vias[0].refdes.as_deref(), Some("D1"));
+    assert_eq!(ir.constraints.bga_shadows[0].bga_refdes, "R3");
+
+    // Validation rejections for refdes_map.
+    let bad_cases = [
+        // Unknown local key in refdes_map.
+        toml_spec.replace("R1 = \"R3\", R2 = \"R4\"", "R1 = \"R3\", NO_SUCH = \"R4\""),
+        // Empty target value.
+        toml_spec.replace("R1 = \"R3\"", "R1 = \"\""),
+        // Whitespace in target value.
+        toml_spec.replace("R1 = \"R3\"", "R1 = \" R3 \""),
+        // Whitespace inside target value.
+        toml_spec.replace("R1 = \"R3\"", "R1 = \"R 3\""),
+        // Two keys mapping to the same target in one refdes_map.
+        toml_spec.replace("R2 = \"R4\"", "R2 = \"R3\""),
+        // Mapped refdes collides with top-level placement.
+        toml_spec.replace("R1 = \"R3\"", "R1 = \"R_TOP\""),
+        // Mapped refdes collides with unmapped fallback in same instance.
+        toml_spec.replace("R1 = \"R3\"", "R1 = \"CH1_C1\""),
+    ];
+    for (idx, bad) in bad_cases.iter().enumerate() {
+        let s: BoardSpec = toml::from_str(bad).expect("valid TOML");
+        assert!(
+            BoardIr::from_spec(&s).is_err(),
+            "expected error for refdes_map bad case #{idx}"
+        );
+    }
+
+    // Cross-instance collision when two instances map to the same refdes.
+    let mut cross_dup = spec;
+    cross_dup.instances.push(SubcircuitInstance {
+        subcircuit: "Limiter".into(),
+        prefix: "CH2".into(),
+        refdes_map: BTreeMap::from([("R1".into(), "R3".into())]),
+        ports: BTreeMap::from([
+            ("IN".into(), "SIG_IN".into()),
+            ("OUT".into(), "SIG_OUT".into()),
+            ("GND".into(), "GND".into()),
+        ]),
+        ..Default::default()
+    });
+    assert!(BoardIr::from_spec(&cross_dup).is_err());
+}
+
+#[test]
+fn refdes_map_nested_pin_nets_whitespace_injectivity_and_diamond_dag() {
+    // Nested [[subcircuits.*.instances]] refdes_map + pin_nets + outer refdes_map + inner constraints.
+    let nested_toml = r#"
+name = "nested_refdes_map"
+size_nm = [60000000, 40000000]
+
+[footprints.R0402]
+kind = "chip2_pin"
+package = "0402"
+
+[subcircuits.Leaf]
+ports = ["A", "B"]
+[[subcircuits.Leaf.placements]]
+refdes = "R_A"
+footprint = "R0402"
+pos = { x = 0, y = 0 }
+pin_nets = { "1" = "A" }
+[[subcircuits.Leaf.placements]]
+refdes = "R_B"
+footprint = "R0402"
+pos = { x = 3000000, y = 0 }
+[[subcircuits.Leaf.placements]]
+refdes = "R_C"
+footprint = "R0402"
+pos = { x = 6000000, y = 0 }
+[subcircuits.Leaf.nets]
+B = ["R_B.1"]
+PRIV = ["R_A.2", "R_C.2"]
+[[subcircuits.Leaf.constraints.cap_proximity]]
+cap_refdes = "R_A"
+ic_refdes = "R_B"
+net = "PRIV"
+max_dist_nm = 5000000
+
+[subcircuits.Mid]
+ports = ["IN", "OUT"]
+[[subcircuits.Mid.instances]]
+subcircuit = "Leaf"
+prefix = "L1"
+refdes_map = { R_A = "MID_RA" }
+ports = { A = "IN", B = "OUT" }
+pos = { x = 0, y = 0 }
+[subcircuits.Mid.nets]
+IN = ["MID_RA.1", "L1_R_B.2"]
+
+[[instances]]
+subcircuit = "Mid"
+prefix = "TOP"
+refdes_map = { MID_RA = "U_RA", L1_R_B = "U_RB" }
+ports = { IN = "NET_IN", OUT = "NET_OUT" }
+pos = { x = 15000000, y = 20000000 }
+"#;
+    let spec: BoardSpec = toml::from_str(nested_toml).unwrap();
+    let ir = BoardIr::from_spec(&spec).unwrap();
+    let by_ref: BTreeMap<&str, &Placement> = ir
+        .placements
+        .iter()
+        .map(|p| (p.refdes.as_str(), p))
+        .collect();
+    assert!(by_ref.contains_key("U_RA"));
+    assert!(by_ref.contains_key("U_RB"));
+    assert_eq!(
+        by_ref["U_RA"].pin_nets.get("1").map(String::as_str),
+        Some("NET_IN")
+    );
+    assert!(
+        ir.nets["NET_IN"]
+            .pins
+            .contains(&("U_RA".into(), "1".into()))
+    );
+    assert!(
+        ir.nets["NET_IN"]
+            .pins
+            .contains(&("U_RB".into(), "2".into()))
+    );
+    assert!(
+        ir.nets["NET_OUT"]
+            .pins
+            .contains(&("U_RB".into(), "1".into()))
+    );
+    assert!(
+        ir.nets["TOP_L1_PRIV"]
+            .pins
+            .contains(&("U_RA".into(), "2".into()))
+    );
+    assert_eq!(ir.constraints.cap_proximity[0].cap_refdes, "U_RA");
+    assert_eq!(ir.constraints.cap_proximity[0].ic_refdes, "U_RB");
+
+    // Reject empty and whitespace-containing refdes_map keys.
+    for bad_key in ["", " R_A", "R_A ", "R A"] {
+        let mut bad = spec.clone();
+        bad.subcircuits.get_mut("Mid").unwrap().instances[0].refdes_map =
+            BTreeMap::from([(bad_key.into(), "X1".into())]);
+        assert!(
+            BoardIr::from_spec(&bad).is_err(),
+            "expected key whitespace error for '{bad_key}'"
+        );
+    }
+
+    // Reject non-injective subtree_refs typo: R1 mapped to CH1_R2, net or constraint typos R2.
+    let typo_base = r#"
+name = "non_injective"
+size_nm = [30000000, 20000000]
+[footprints.R0402]
+kind = "chip2_pin"
+package = "0402"
+[subcircuits.Block]
+ports = ["P"]
+[[subcircuits.Block.placements]]
+refdes = "R1"
+footprint = "R0402"
+pos = { x = 0, y = 0 }
+[[instances]]
+subcircuit = "Block"
+prefix = "CH1"
+refdes_map = { R1 = "CH1_R2" }
+ports = { P = "SIG" }
+pos = { x = 10000000, y = 10000000 }
+"#;
+    let net_typo = format!("{typo_base}[subcircuits.Block.nets]\nP = [\"R2.1\"]\n");
+    assert!(
+        BoardIr::from_spec(&toml::from_str(&net_typo).unwrap()).is_err(),
+        "typo R2.1 must not silently wire to R1 mapped to CH1_R2"
+    );
+    let constraint_typo =
+        format!("{typo_base}[[subcircuits.Block.constraints.bga_shadows]]\nbga_refdes = \"R2\"\n");
+    assert!(
+        BoardIr::from_spec(&toml::from_str(&constraint_typo).unwrap()).is_err(),
+        "constraint typo R2 must not silently target R1 mapped to CH1_R2"
+    );
+
+    // Depth-22 diamond DAG with refdes_map fails fast at MAX_EXPANDED_INSTANCES without OOM/hang.
+    let mut diamond = BoardSpec {
+        name: "diamond_refdes_map".into(),
+        size_nm: Some([mm(20.0), mm(20.0)]),
+        footprints: BTreeMap::from([(
+            "R0402".into(),
+            FootprintSpec::Chip2Pin {
+                package: "0402".into(),
+                pin_types: BTreeMap::new(),
+                pin_names: BTreeMap::new(),
+                height_nm: None,
+            },
+        )]),
+        ..Default::default()
+    };
+    diamond.subcircuits.insert(
+        "D22".into(),
+        SubcircuitSpec {
+            placements: vec![Placement {
+                refdes: "R1".into(),
+                footprint: "R0402".into(),
+                pos: Pt::new(0, 0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    for i in (0..22usize).rev() {
+        let child = format!("D{:02}", i + 1);
+        diamond.subcircuits.insert(
+            format!("D{i:02}"),
+            SubcircuitSpec {
+                instances: vec![
+                    SubcircuitInstance {
+                        subcircuit: child.clone(),
+                        prefix: "L".into(),
+                        refdes_map: if i == 21 {
+                            BTreeMap::from([("R1".into(), "L_R1".into())])
+                        } else {
+                            BTreeMap::new()
+                        },
+                        ..Default::default()
+                    },
+                    SubcircuitInstance {
+                        subcircuit: child,
+                        prefix: "R".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+    }
+    diamond.instances.push(SubcircuitInstance {
+        subcircuit: "D00".into(),
+        prefix: "TOP".into(),
+        ..Default::default()
+    });
+    let err = BoardIr::from_spec(&diamond).unwrap_err();
+    assert!(err.contains("4096"), "{err}");
+}

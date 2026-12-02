@@ -78,19 +78,20 @@ pub(crate) fn parse_footprint_node(
     for child in node.as_list().into_iter().flatten().skip(1) {
         match child.tag() {
             Some("pad") => {
-                let (mut pad, net) = parse_pad(
+                if let Some((mut pad, net)) = parse_pad(
                     child,
                     y_sign,
                     fp_rot,
                     unflip_bottom,
                     is_placed_pcb,
                     net_id_map,
-                )?;
-                pad.mask_margin_nm = pad.mask_margin_nm.or(fp_mask_margin);
-                if !pad.name.is_empty() && !net.is_empty() {
-                    pad_nets.push((pad.name.clone(), net));
+                )? {
+                    pad.mask_margin_nm = pad.mask_margin_nm.or(fp_mask_margin);
+                    if !pad.name.is_empty() && !net.is_empty() {
+                        pad_nets.push((pad.name.clone(), net));
+                    }
+                    pads.push(pad);
                 }
-                pads.push(pad);
             }
             Some("fp_line") | Some("fp_arc") | Some("fp_rect") | Some("fp_circle")
             | Some("fp_poly") | Some("fp_text") => {
@@ -184,6 +185,25 @@ fn parse_model_3d(node: &SExp) -> Option<Model3d> {
     })
 }
 
+fn sanitize_smd_layers(layers: Vec<String>, strip_copper: bool) -> Vec<String> {
+    let mut out = Vec::with_capacity(layers.len());
+    for l in layers {
+        if strip_copper && (l == "*.Cu" || l.ends_with(".Cu")) {
+            continue;
+        }
+        let mapped = match l.as_str() {
+            "*.Cu" => "F.Cu".to_string(),
+            "*.Mask" => "F.Mask".to_string(),
+            "*.Paste" => "F.Paste".to_string(),
+            _ => l,
+        };
+        if !out.contains(&mapped) {
+            out.push(mapped);
+        }
+    }
+    out
+}
+
 fn parse_pad(
     node: &SExp,
     y_sign: i64,
@@ -191,8 +211,8 @@ fn parse_pad(
     unflip_bottom: bool,
     is_placed_pcb: bool,
     net_id_map: &HashMap<i64, String>,
-) -> Result<(PadDef, String), String> {
-    let name = atom_at(node, 1).unwrap_or("").to_string();
+) -> Result<Option<(PadDef, String)>, String> {
+    let mut name = atom_at(node, 1).unwrap_or("").to_string();
     let kind = match atom_at(node, 2) {
         Some("smd") | Some("connect") => PadKind::Smd,
         Some("thru_hole") => PadKind::Tht,
@@ -272,8 +292,24 @@ fn parse_pad(
             }
         })
         .unwrap_or((None, None));
-    let layers = parse_layers_list(node, unflip_bottom.then_some(Side::Bottom));
-    let net = parse_net_ref(node, net_id_map);
+    let undrilled = drill_nm.is_none() && drill_size_nm.is_none();
+    let mut layers = parse_layers_list(node, unflip_bottom.then_some(Side::Bottom));
+    let mut net = parse_net_ref(node, net_id_map);
+    let kind = if undrilled && kind == PadKind::Tht {
+        // KiCad `(drill 0)` / undrilled `thru_hole` pads have no hole barrel.
+        layers = sanitize_smd_layers(layers, false);
+        PadKind::Smd
+    } else if undrilled && kind == PadKind::Npth {
+        layers = sanitize_smd_layers(layers, true);
+        if layers.is_empty() {
+            return Ok(None);
+        }
+        name.clear();
+        net.clear();
+        PadKind::Smd
+    } else {
+        kind
+    };
     let mask_margin_nm = node
         .find_child("solder_mask_margin")
         .and_then(|n| f64_at(n, 1))
@@ -282,7 +318,7 @@ fn parse_pad(
         .find_child("solder_paste_margin")
         .and_then(|n| f64_at(n, 1))
         .map(mm);
-    Ok((
+    Ok(Some((
         PadDef {
             name,
             kind,
@@ -296,7 +332,7 @@ fn parse_pad(
             paste_margin_nm,
         },
         net,
-    ))
+    )))
 }
 
 fn parse_custom_pad_shape(node: &SExp, y_sign: i64, fallback_w: Nm, fallback_h: Nm) -> PadShape {

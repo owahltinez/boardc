@@ -1669,3 +1669,92 @@ fn diagonal_slot_kicad_precision_place_tune_and_auto_courtyard() {
         drc.violations
     );
 }
+
+#[test]
+fn npth_tht_require_positive_drill_and_reject_unknown_pad_drill_field() {
+    // Exact reproduction from #69: `drill = 800000` on custom npth pad fails at TOML parse time.
+    let bad_field_toml = r#"
+name = "issue69_repro"
+size_nm = [20000000, 20000000]
+
+[footprints.MH]
+kind = "custom"
+[[footprints.MH.pads]]
+name = "1"
+kind = "npth"
+shape = { shape = "circle", diameter = 800000 }
+pos = { x = 0, y = 0 }
+drill = 800000
+layers = ["*.Cu", "*.Mask"]
+"#;
+    let err = toml::from_str::<BoardSpec>(bad_field_toml)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("unknown field") && err.contains("drill"),
+        "{err}"
+    );
+
+    // Missing drill_nm / drill_size_nm on npth and tht pads fails validation.
+    for kind in ["npth", "tht"] {
+        let missing_drill_toml = format!(
+            r#"
+name = "missing_drill"
+size_nm = [20000000, 20000000]
+
+[footprints.FP]
+kind = "custom"
+[[footprints.FP.pads]]
+name = "1"
+kind = "{kind}"
+shape = {{ shape = "circle", diameter = 1200000 }}
+pos = {{ x = 0, y = 0 }}
+layers = ["*.Cu", "*.Mask"]
+"#
+        );
+        let spec: BoardSpec = toml::from_str(&missing_drill_toml).unwrap();
+        let val_err = BoardIr::from_spec(&spec).unwrap_err();
+        assert!(
+            val_err.contains(kind) && val_err.contains("drill_nm"),
+            "{val_err}"
+        );
+
+        // Also rejected via BoardIr JSON validation.
+        let dir = fresh_tmp_dir(&format!("missing_{kind}"));
+        let json_path = dir.join("bad.board.json");
+        let ir = BoardIr {
+            name: "missing_drill_ir".into(),
+            outline: rect_pts(0.0, 0.0, 20.0, 20.0),
+            footprints: BTreeMap::from([(
+                "FP".into(),
+                FootprintDef {
+                    name: "FP".into(),
+                    pads: vec![make_pad(
+                        "1",
+                        if kind == "npth" {
+                            PadKind::Npth
+                        } else {
+                            PadKind::Tht
+                        },
+                        PadShape::Circle { diameter: mm(1.2) },
+                        Pt::new(0, 0),
+                        0.0,
+                        None,
+                        vec!["*.Cu", "*.Mask"],
+                    )],
+                    courtyard: Vec::new(),
+                    graphics: Vec::new(),
+                    keepouts: Vec::new(),
+                    models: Vec::new(),
+                    height_nm: None,
+                    pin_types: BTreeMap::new(),
+                    pin_labels: BTreeMap::new(),
+                },
+            )]),
+            ..Default::default()
+        };
+        save_board_json(&ir, &json_path).unwrap();
+        assert!(load_board_json(&json_path).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -1393,7 +1393,7 @@ footprint_libs = ["custom.pretty"]
         assert_eq!(x_ir.nets["NEW_PWR"].class, "HV");
     }
 
-    // 6. KiCad (drill 0) pad and zero-scale (model ... (scale (xyz 0 0 0))) import cleanly.
+    // 6. KiCad (drill 0) and undrilled thru_hole/np_thru_hole pads import cleanly without wildcards or fake copper.
     let quirk_pcb = dir.join("quirks.kicad_pcb");
     fs::write(
         &quirk_pcb,
@@ -1402,7 +1402,9 @@ footprint_libs = ["custom.pretty"]
   (gr_rect (start 0 0) (end 20 20) (stroke (width 0.1)) (layer "Edge.Cuts"))
   (footprint "TP:Zero" (layer "F.Cu") (at 10 10)
     (property "Reference" "TP1")
-    (pad "1" thru_hole circle (at 0 0) (size 1.0 1.0) (drill 0) (layers "*.Cu" "*.Mask"))
+    (pad "1" thru_hole circle (at 0 0) (size 1.0 1.0) (drill 0) (layers "*.Cu" "*.Mask" "*.Paste"))
+    (pad "2" np_thru_hole circle (at 2 0) (size 1.0 1.0) (drill 0) (layers "*.Cu" "*.Mask"))
+    (pad "3" np_thru_hole circle (at 4 0) (size 1.0 1.0) (layers "*.Cu"))
     (model "zero.step" (offset (xyz 0 0 0)) (scale (xyz 0 0 0)) (rotate (xyz 0 0 0))))
 )"#,
     )
@@ -1410,8 +1412,37 @@ footprint_libs = ["custom.pretty"]
     let (quirk_spec, _) = import_kicad_project(&quirk_pcb, &Default::default())
         .expect("(drill 0) and zero-scale model must not abort import");
     let quirk_ir = BoardIr::from_spec(&quirk_spec).unwrap();
-    assert_eq!(quirk_ir.footprints["TP:Zero"].pads[0].drill_nm, None);
-    assert!(quirk_ir.footprints["TP:Zero"].models.is_empty());
+    let tp_fp = &quirk_ir.footprints["TP:Zero"];
+    // Pad "1" (undrilled thru_hole) lowers to Smd with F.Cu/F.Mask/F.Paste and no wildcards.
+    // Pad "2" (undrilled np_thru_hole with mask) lowers to non-copper Smd (name "", ["F.Mask"]).
+    // Pad "3" (undrilled np_thru_hole with only copper) is skipped cleanly.
+    assert_eq!(tp_fp.pads.len(), 2);
+    assert_eq!(tp_fp.pads[0].kind, PadKind::Smd);
+    assert_eq!(tp_fp.pads[0].drill_nm, None);
+    assert_eq!(tp_fp.pads[0].layers, vec!["F.Cu", "F.Mask", "F.Paste"]);
+    assert_eq!(tp_fp.pads[1].kind, PadKind::Smd);
+    assert_eq!(tp_fp.pads[1].name, "");
+    assert_eq!(tp_fp.pads[1].layers, vec!["F.Mask"]);
+    assert!(tp_fp.models.is_empty());
+    let quirk_exp = render_kicad_pcb(&quirk_ir);
+    assert!(
+        !quirk_exp.contains("\"*.Cu\"") && !quirk_exp.contains("\"*.Mask\""),
+        "{quirk_exp}"
+    );
+
+    let mod_undrilled = boardc::kicad_io::parse_kicad_mod(
+        r#"(footprint "ZeroMod" (layer "F.Cu")
+  (pad "1" thru_hole rect (at 0 0) (size 1 1) (layers "*.Cu" "*.Mask"))
+  (pad "2" np_thru_hole circle (at 2 0) (size 1 1) (drill 0) (layers "*.Cu" "*.Mask"))
+)"#,
+    )
+    .unwrap();
+    assert_eq!(mod_undrilled.pads.len(), 2);
+    assert_eq!(mod_undrilled.pads[0].kind, PadKind::Smd);
+    assert_eq!(mod_undrilled.pads[0].layers, vec!["F.Cu", "F.Mask"]);
+    assert_eq!(mod_undrilled.pads[1].kind, PadKind::Smd);
+    assert_eq!(mod_undrilled.pads[1].name, "");
+    assert_eq!(mod_undrilled.pads[1].layers, vec!["F.Mask"]);
 
     // 7. Uppercase sibling extensions (Board.KICAD_PRO, Board.NET) are discovered on Linux.
     let upper_dir = dir.join("upper_sib");

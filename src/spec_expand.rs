@@ -20,7 +20,7 @@ const MAX_EXPANDED_INSTANCES: usize = 4096;
 
 /// Reusable subcircuit block authored with local refdeses, coordinates, and port nets.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SubcircuitSpec {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ports: Vec<String>,
@@ -39,9 +39,12 @@ pub struct SubcircuitSpec {
 
 /// Instantiation of a `SubcircuitSpec` with a refdes/net prefix, port bindings, and board transform.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SubcircuitInstance {
     pub subcircuit: String,
     pub prefix: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub refdes_map: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ports: BTreeMap<String, String>,
     #[serde(default)]
@@ -128,11 +131,12 @@ impl NetScope {
     }
 }
 
-struct ExpandCtx {
+struct ExpandCtx<'a> {
     out: ExpandedSpec,
     nets: NetScope,
     match_group_names: HashSet<String>,
     instance_count: usize,
+    refdes_stack: Vec<(&'a str, &'a BTreeMap<String, String>)>,
 }
 
 fn normalize_prefix(raw: &str) -> Result<&str, String> {
@@ -153,6 +157,30 @@ fn join_prefix(prefix: &str, name: &str) -> String {
     } else {
         format!("{p}_{n}")
     }
+}
+
+fn resolve_refdes(local_ref: &str, stack: &[(&str, &BTreeMap<String, String>)]) -> String {
+    let mut cur = local_ref.trim().to_string();
+    for (prefix, refdes_map) in stack.iter().rev() {
+        cur = match refdes_map.get(&cur) {
+            Some(mapped) => mapped.clone(),
+            None => join_prefix(prefix, &cur),
+        };
+    }
+    cur
+}
+
+fn resolve_local_ref(
+    sub_name: &str,
+    constraint_kind: &str,
+    raw_ref: &str,
+    local_to_final: &HashMap<String, String>,
+) -> Result<String, String> {
+    local_to_final.get(raw_ref.trim()).cloned().ok_or_else(|| {
+        format!(
+            "subcircuit '{sub_name}' {constraint_kind} references unknown local placement '{raw_ref}'"
+        )
+    })
 }
 
 fn compose_rot_side(
@@ -202,6 +230,24 @@ fn validate_instance_slice(
             if inst.ports.get(port).is_none_or(|b| b.trim().is_empty()) {
                 return Err(format!(
                     "subcircuit instance '{p}' of '{sub_name}' must bind port '{port}' to a non-empty net"
+                ));
+            }
+        }
+        let mut seen_targets = HashSet::with_capacity(inst.refdes_map.len());
+        for (k, v) in &inst.refdes_map {
+            if k.is_empty() || k.chars().any(char::is_whitespace) {
+                return Err(format!(
+                    "subcircuit instance '{p}' of '{sub_name}' refdes_map key '{k}' must be non-empty without whitespace"
+                ));
+            }
+            if v.is_empty() || v.chars().any(char::is_whitespace) {
+                return Err(format!(
+                    "subcircuit instance '{p}' of '{sub_name}' refdes_map target '{v}' for '{k}' must be non-empty without whitespace"
+                ));
+            }
+            if !seen_targets.insert(v.as_str()) {
+                return Err(format!(
+                    "subcircuit instance '{p}' of '{sub_name}' refdes_map maps multiple keys to '{v}'"
                 ));
             }
         }
@@ -299,10 +345,12 @@ fn validate_subcircuits(spec: &BoardSpec) -> Result<(), String> {
 }
 
 fn expand_constraints(
+    sub_name: &str,
     sub_constraints: &Constraints,
     eff_prefix: &str,
     scope_ports: &BTreeMap<String, String>,
-    ctx: &mut ExpandCtx,
+    local_to_final: &HashMap<String, String>,
+    ctx: &mut ExpandCtx<'_>,
 ) -> Result<(), String> {
     for r in &sub_constraints.max_lengths {
         let nets = ctx.nets.resolve_all(&r.nets, eff_prefix, scope_ports)?;
@@ -331,17 +379,26 @@ fn expand_constraints(
             ctx.nets.resolve(&r.net, eff_prefix, scope_ports)?
         };
         ctx.out.constraints.cap_proximity.push(CapProximityRule {
-            cap_refdes: join_prefix(eff_prefix, &r.cap_refdes),
-            ic_refdes: join_prefix(eff_prefix, &r.ic_refdes),
+            cap_refdes: resolve_local_ref(
+                sub_name,
+                "cap_proximity",
+                &r.cap_refdes,
+                local_to_final,
+            )?,
+            ic_refdes: resolve_local_ref(sub_name, "cap_proximity", &r.ic_refdes, local_to_final)?,
             net,
             max_dist_nm: r.max_dist_nm,
         });
     }
     for r in &sub_constraints.min_vias {
         let net = ctx.nets.resolve(&r.net, eff_prefix, scope_ports)?;
+        let refdes = match &r.refdes {
+            Some(rf) => Some(resolve_local_ref(sub_name, "min_vias", rf, local_to_final)?),
+            None => None,
+        };
         ctx.out.constraints.min_vias.push(MinViasRule {
             net,
-            refdes: r.refdes.as_ref().map(|rf| join_prefix(eff_prefix, rf)),
+            refdes,
             min_vias: r.min_vias,
         });
     }
@@ -354,7 +411,7 @@ fn expand_constraints(
     }
     for r in &sub_constraints.bga_shadows {
         ctx.out.constraints.bga_shadows.push(BgaShadowRule {
-            bga_refdes: join_prefix(eff_prefix, &r.bga_refdes),
+            bga_refdes: resolve_local_ref(sub_name, "bga_shadows", &r.bga_refdes, local_to_final)?,
             min_clearance_nm: r.min_clearance_nm,
             allow_passives: r.allow_passives,
         });
@@ -377,12 +434,12 @@ fn expand_constraints(
     Ok(())
 }
 
-fn expand_instance(
-    spec: &BoardSpec,
-    inst: &SubcircuitInstance,
+fn expand_instance<'a>(
+    spec: &'a BoardSpec,
+    inst: &'a SubcircuitInstance,
     scope: &ExpandScope,
-    ctx: &mut ExpandCtx,
-) -> Result<(), String> {
+    ctx: &mut ExpandCtx<'a>,
+) -> Result<HashMap<String, String>, String> {
     ctx.instance_count += 1;
     if ctx.instance_count > MAX_EXPANDED_INSTANCES {
         return Err(format!(
@@ -397,6 +454,7 @@ fn expand_instance(
     let sub = &spec.subcircuits[&inst.subcircuit];
     let inst_seg = normalize_prefix(&inst.prefix)?;
     let eff_prefix = join_prefix(&scope.prefix, inst_seg);
+    ctx.refdes_stack.push((inst_seg, &inst.refdes_map));
     let cur_path = if scope.subcircuit_path.is_empty() {
         inst_seg.to_string()
     } else {
@@ -420,11 +478,14 @@ fn expand_instance(
     );
     let (world_rot, world_side) =
         compose_rot_side(scope.rot_deg, scope.side, inst.rot_deg, inst.side);
-    let start_pl = ctx.out.placements.len();
+    let mut local_to_final = HashMap::with_capacity(sub.placements.len());
 
     for pl in &sub.placements {
         let mut new_pl = pl.clone();
-        new_pl.refdes = join_prefix(&eff_prefix, &pl.refdes);
+        let local_key = pl.refdes.trim();
+        let final_ref = resolve_refdes(local_key, &ctx.refdes_stack);
+        local_to_final.insert(local_key.to_string(), final_ref.clone());
+        new_pl.refdes = final_ref;
         new_pl.subcircuit = match pl
             .subcircuit
             .as_deref()
@@ -451,7 +512,6 @@ fn expand_instance(
         ctx.out.placements.push(new_pl);
     }
 
-    expand_constraints(&sub.constraints, &eff_prefix, &child_ports, ctx)?;
     let child_scope = ExpandScope {
         prefix: eff_prefix.clone(),
         subcircuit_path: cur_path,
@@ -462,26 +522,49 @@ fn expand_instance(
         depth: scope.depth + 1,
     };
     for child in &sub.instances {
-        expand_instance(spec, child, &child_scope, ctx)?;
+        let child_seg = normalize_prefix(&child.prefix)?;
+        let child_local_to_final = expand_instance(spec, child, &child_scope, ctx)?;
+        for (child_local, final_ref) in child_local_to_final {
+            let in_sub_ref = child
+                .refdes_map
+                .get(&child_local)
+                .cloned()
+                .unwrap_or_else(|| join_prefix(child_seg, &child_local));
+            local_to_final.insert(in_sub_ref, final_ref);
+        }
     }
 
-    let subtree_refs: HashSet<&str> = ctx.out.placements[start_pl..]
-        .iter()
-        .map(|p| p.refdes.as_str())
-        .collect();
+    for k in inst.refdes_map.keys() {
+        if !local_to_final.contains_key(k) {
+            return Err(format!(
+                "instance '{}' of subcircuit '{}' refdes_map references unknown local placement '{k}'",
+                inst.prefix, inst.subcircuit
+            ));
+        }
+    }
+
+    expand_constraints(
+        &inst.subcircuit,
+        &sub.constraints,
+        &eff_prefix,
+        &child_ports,
+        &local_to_final,
+        ctx,
+    )?;
+
     for (local_net, sub_nd) in &sub.nets {
         if local_net.trim().is_empty() {
             continue;
         }
-        if let Some((r, _)) = sub_nd
-            .pins
-            .iter()
-            .find(|(r, _)| !subtree_refs.contains(join_prefix(&eff_prefix, r).as_str()))
-        {
-            return Err(format!(
-                "subcircuit '{}' net '{local_net}' references unknown local placement '{r}'",
-                inst.subcircuit
-            ));
+        let mut resolved_pins = Vec::with_capacity(sub_nd.pins.len());
+        for (r, p) in &sub_nd.pins {
+            let Some(exp_ref) = local_to_final.get(r.trim()) else {
+                return Err(format!(
+                    "subcircuit '{}' net '{local_net}' references unknown local placement '{r}'",
+                    inst.subcircuit
+                ));
+            };
+            resolved_pins.push((exp_ref.clone(), p.clone()));
         }
         let resolved_net = ctx.nets.resolve(local_net, &eff_prefix, &child_ports)?;
         let entry = ctx
@@ -541,15 +624,15 @@ fn expand_instance(
                 None => (Some(hi_b), sub_nd.min_voltage_v),
             };
         }
-        for (r, p) in &sub_nd.pins {
-            let exp_ref = join_prefix(&eff_prefix, r);
-            entry.pins.push((exp_ref.clone(), p.clone()));
+        for (exp_ref, p) in resolved_pins {
             ctx.out
                 .sub_net_pins
-                .push((resolved_net.clone(), exp_ref, p.clone()));
+                .push((resolved_net.clone(), exp_ref.clone(), p.clone()));
+            entry.pins.push((exp_ref, p));
         }
     }
-    Ok(())
+    ctx.refdes_stack.pop();
+    Ok(local_to_final)
 }
 
 pub(crate) fn expand_subcircuits(spec: &BoardSpec) -> Result<ExpandedSpec, String> {
@@ -593,6 +676,7 @@ pub(crate) fn expand_subcircuits(spec: &BoardSpec) -> Result<ExpandedSpec, Strin
             .map(|r| r.name.trim().to_string())
             .collect(),
         instance_count: 0,
+        refdes_stack: Vec::new(),
     };
 
     let root = ExpandScope::default();

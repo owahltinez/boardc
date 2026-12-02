@@ -88,6 +88,7 @@ pub fn nm_to_um(v: Nm) -> f64 {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Pt {
     pub x: Nm,
     pub y: Nm,
@@ -256,6 +257,7 @@ pub enum LayerKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LayerDef {
     pub name: String,
     #[serde(default)]
@@ -267,7 +269,7 @@ pub struct LayerDef {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Stackup {
     pub thickness_nm: Nm,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -275,9 +277,15 @@ pub struct Stackup {
     pub pofv: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dielectric_nm: Vec<Nm>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        deserialize_with = "crate::spec_serde::deserialize_f64_or_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub dielectric_er: Vec<f64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        deserialize_with = "crate::spec_serde::deserialize_f64_or_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub dielectric_loss_tangent: Vec<f64>,
 }
 
@@ -415,6 +423,7 @@ pub enum CplField {
 
 /// Custom BOM CSV column mapping header text to a `BomField`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BomColumnSpec {
     pub header: String,
     pub field: BomField,
@@ -422,6 +431,7 @@ pub struct BomColumnSpec {
 
 /// Custom CPL CSV column mapping header text to a `CplField`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CplColumnSpec {
     pub header: String,
     pub field: CplField,
@@ -429,7 +439,7 @@ pub struct CplColumnSpec {
 
 /// Fabrication silkscreen and assembly CSV settings (`[fab]` in `BoardSpec` and `BoardIr`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct FabConfig {
     pub auto_refdes: AutoRefdes,
     pub refdes_stroke_nm: Nm,
@@ -497,7 +507,7 @@ pub enum PadKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "shape", rename_all = "snake_case")]
+#[serde(tag = "shape", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PadShape {
     Circle {
         diameter: Nm,
@@ -521,6 +531,7 @@ pub enum PadShape {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PadDef {
     pub name: String,
     pub kind: PadKind,
@@ -567,7 +578,7 @@ fn default_text_stroke_nm() -> Nm {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Graphic {
     Line {
         layer: String,
@@ -628,6 +639,7 @@ fn default_model_scale() -> [f64; 3] {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Model3d {
     pub path: String,
     #[serde(default)]
@@ -738,6 +750,7 @@ pub struct Placement {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PlacementRaw {
     refdes: String,
     #[serde(default)]
@@ -814,7 +827,7 @@ impl<'de> Deserialize<'de> for Placement {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum KeepoutKind {
     #[default]
     All,
@@ -871,6 +884,7 @@ impl KeepoutKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Keepout {
     #[serde(default)]
     pub kind: KeepoutKind,
@@ -898,6 +912,7 @@ fn default_thermal_spoke() -> Nm {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PourSpec {
     #[serde(default)]
     pub name: String,
@@ -954,6 +969,7 @@ pub struct FilledPour {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Track {
     pub net: String,
     pub layer: String,
@@ -969,6 +985,7 @@ fn default_via_layers() -> (String, String) {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Via {
     pub net: String,
     pub pos: Pt,
@@ -1052,6 +1069,7 @@ impl Via {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ViaSpanSpec {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
@@ -1075,6 +1093,7 @@ pub struct ResolvedViaSpan {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NetClass {
     pub name: String,
     pub track_width_nm: Nm,
@@ -1102,7 +1121,7 @@ pub(crate) fn default_net_class() -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct NetDef {
     pub name: String,
     pub class: String,
@@ -1137,7 +1156,7 @@ impl Default for NetDef {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct DesignRules {
     pub track_width_nm: Nm,
     pub clearance_nm: Nm,
@@ -1213,12 +1232,14 @@ impl DesignRules {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MaxLengthRule {
     pub nets: Vec<String>,
     pub max_nm: Nm,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MatchGroupRule {
     pub name: String,
     pub nets: Vec<String>,
@@ -1228,6 +1249,7 @@ pub struct MatchGroupRule {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CapProximityRule {
     pub cap_refdes: String,
     pub ic_refdes: String,
@@ -1237,6 +1259,7 @@ pub struct CapProximityRule {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MinViasRule {
     pub net: String,
     #[serde(default)]
@@ -1245,12 +1268,14 @@ pub struct MinViasRule {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MaxViasRule {
     pub nets: Vec<String>,
     pub max_vias: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BgaShadowRule {
     pub bga_refdes: String,
     #[serde(default)]
@@ -1264,6 +1289,7 @@ fn default_impedance_tolerance_pct() -> f64 {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ImpedanceRule {
     pub name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1282,6 +1308,7 @@ pub struct ImpedanceRule {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DiffPairRule {
     pub name: String,
     pub pos_net: String,
@@ -1313,7 +1340,7 @@ impl DiffPairRule {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Constraints {
     pub max_lengths: Vec<MaxLengthRule>,
     pub match_groups: Vec<MatchGroupRule>,
@@ -1343,7 +1370,7 @@ pub enum ViaStitchMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ViaStitchSpec {
     pub net: String,
     pub mode: ViaStitchMode,
@@ -1383,7 +1410,7 @@ impl Default for ViaStitchSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct TeardropConfig {
     pub enabled: bool,
     pub pads: bool,
