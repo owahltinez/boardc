@@ -531,35 +531,38 @@ fn check_island_narrow_neck(
     })
 }
 
+pub(crate) fn effective_min_neck_width(board: &BoardIr, net: &str, spec: Option<&PourSpec>) -> Nm {
+    spec.and_then(|s| s.min_neck_nm).unwrap_or_else(|| {
+        let base_min_width = spec.map(|s| s.min_width_nm).unwrap_or(200_000);
+        (base_min_width * 2).max(board.net_track_width(net) * 2)
+    })
+}
+
 pub(crate) struct PourChokeInput<'a> {
     pub board_region: &'a Paths64,
     pub scene: &'a LayerScene,
     pub indexed_islands: &'a [IndexedPour],
     pub precomputed_island_terms: Option<&'a [Vec<usize>]>,
-    pub min_neck_override: Option<Nm>,
+    pub min_neck_width: Nm,
 }
 
 pub(crate) fn analyze_single_pour_chokes(
-    board: &BoardIr,
     filled: &FilledPour,
     spec: Option<&PourSpec>,
     input: &PourChokeInput<'_>,
 ) -> Vec<ZoneChoke> {
-    let (board_region, scene, indexed_islands, precomputed_island_terms, min_neck_override) = (
+    let (board_region, scene, indexed_islands, precomputed_island_terms, min_neck_width) = (
         input.board_region,
         input.scene,
         input.indexed_islands,
         input.precomputed_island_terms,
-        input.min_neck_override,
+        input.min_neck_width,
     );
     let mut chokes = Vec::new();
     let pour_name = spec
         .filter(|s| !s.name.is_empty())
         .map(|s| s.name.clone())
         .unwrap_or_else(|| format!("{}_{}", filled.net, filled.layer));
-    let base_min_width = spec.map(|s| s.min_width_nm).unwrap_or(200_000);
-    let min_neck_width = min_neck_override
-        .unwrap_or_else(|| (base_min_width * 2).max(board.net_track_width(&filled.net) * 2));
 
     let computed_terms: Vec<Vec<usize>>;
     let island_terms: &[Vec<usize>] = if let Some(pre) = precomputed_island_terms {
@@ -668,10 +671,7 @@ pub(crate) fn analyze_single_pour_chokes(
     chokes
 }
 
-pub(crate) fn analyze_zone_chokes_with_min_neck(
-    board: &BoardIr,
-    min_neck_override: Option<Nm>,
-) -> Vec<ZoneChoke> {
+pub(crate) fn analyze_zone_chokes(board: &BoardIr) -> Vec<ZoneChoke> {
     if board.filled_pours.is_empty() {
         return Vec::new();
     }
@@ -688,10 +688,7 @@ pub(crate) fn analyze_zone_chokes_with_min_neck(
                 let region_ref = &board_region;
                 s.spawn(move || {
                     let pour_clr_opt = spec.and_then(|s| s.clearance_nm);
-                    let base_min_width = spec.map(|s| s.min_width_nm).unwrap_or(200_000);
-                    let min_neck_width = min_neck_override.unwrap_or_else(|| {
-                        (base_min_width * 2).max(board.net_track_width(&filled.net) * 2)
-                    });
+                    let min_neck_width = effective_min_neck_width(board, &filled.net, spec);
                     let scene_margin = 500_000.max(min_neck_width + 150_000);
                     let outline_bbox = spec
                         .filter(|s| s.outline.len() >= 3)
@@ -707,7 +704,6 @@ pub(crate) fn analyze_zone_chokes_with_min_neck(
                     let indexed: Vec<IndexedPour> =
                         filled.polys.iter().map(IndexedPour::new).collect();
                     analyze_single_pour_chokes(
-                        board,
                         filled,
                         spec,
                         &PourChokeInput {
@@ -715,7 +711,7 @@ pub(crate) fn analyze_zone_chokes_with_min_neck(
                             scene: &scene,
                             indexed_islands: &indexed,
                             precomputed_island_terms: None,
-                            min_neck_override,
+                            min_neck_width,
                         },
                     )
                 })
@@ -789,7 +785,7 @@ mod tests {
                 },
             ],
         });
-        let stub_chokes = analyze_zone_chokes_with_min_neck(&stub_board, None);
+        let stub_chokes = analyze_zone_chokes(&stub_board);
         assert_eq!(stub_chokes.len(), 1);
         assert!(!stub_chokes[0].blockers.is_empty());
 
@@ -853,7 +849,7 @@ mod tests {
                 },
             ],
         });
-        let bnd_chokes = analyze_zone_chokes_with_min_neck(&bnd_board, None);
+        let bnd_chokes = analyze_zone_chokes(&bnd_board);
         assert_eq!(bnd_chokes.len(), 1);
         assert_eq!(bnd_chokes[0].blockers.len(), 1);
         assert!(bnd_chokes[0].blockers[0].label.starts_with("via#0"));

@@ -5,7 +5,7 @@ use std::path::Path;
 use crate::geom::polygon_signed_area_2;
 use crate::ir::{
     BoardIr, DesignRules, DiffPairRule, FootprintDef, Graphic, ImpedanceRule, Keepout, KeepoutKind,
-    Model3d, NetClass, NetDef, Nm, PadDef, PadKind, PinType, Placement, Pt, Stackup,
+    Model3d, NetClass, NetDef, Nm, PadDef, PadKind, PinType, Placement, PourSpec, Pt, Stackup,
     TeardropConfig, ViaStitchSpec,
 };
 
@@ -904,6 +904,22 @@ pub(crate) fn validate_via_stitching(
     Ok(())
 }
 
+pub(crate) fn validate_pours(pours: &[PourSpec]) -> Result<(), String> {
+    for (i, p) in pours.iter().enumerate() {
+        if let Some(neck) = p.min_neck_nm
+            && neck < 0
+        {
+            let label = if p.name.trim().is_empty() {
+                format!("pours[{i}]")
+            } else {
+                format!("pour '{}'", p.name)
+            };
+            return Err(format!("{label} min_neck_nm ({neck}) must be >= 0"));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_teardrops(cfg: &TeardropConfig) -> Result<(), String> {
     if !cfg.length_ratio.is_finite() || cfg.length_ratio <= 0.0 || cfg.length_ratio > 5.0 {
         return Err(format!(
@@ -938,6 +954,7 @@ pub fn validate_board_ir_pins(ir: &BoardIr, path: &Path) -> Result<(), String> {
     )
     .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
     validate_teardrops(&ir.teardrops).map_err(|e| format!("board IR '{}': {e}", path.display()))?;
+    validate_pours(&ir.pours).map_err(|e| format!("board IR '{}': {e}", path.display()))?;
     validate_net_classes(&ir.net_classes)
         .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
     validate_diff_pairs(&ir.constraints.diff_pairs)

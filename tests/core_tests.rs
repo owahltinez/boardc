@@ -304,6 +304,7 @@ fn json_and_toml_spec_roundtrip_and_board_ir_io() {
             priority: 1,
             clearance_nm: Some(mm(0.25)),
             min_width_nm: mm(0.2),
+            min_neck_nm: None,
             thermal_relief: true,
             thermal_gap_nm: mm(0.25),
             thermal_spoke_nm: mm(0.3),

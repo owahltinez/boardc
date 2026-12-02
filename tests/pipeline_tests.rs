@@ -3632,17 +3632,14 @@ fn repair_fixes_fresh_build_plane_pour_split() {
     let cfg0 = boxed_cfg(0, false);
     let rep0 = compile_board(board.clone(), &cfg0).unwrap();
     assert!(
-        !rep0.ok,
-        "expected fresh build without repair to split VDDCORE pour: zones={:?}",
-        rep0.zones
-    );
-    assert!(
         !rep0.zones.chokes.is_empty()
             || rep0
                 .drc
                 .violations
                 .iter()
-                .any(|v| v.kind == ViolationKind::OpenNet && v.net_a == "VDDCORE")
+                .any(|v| v.kind == ViolationKind::OpenNet && v.net_a == "VDDCORE"),
+        "expected fresh build without repair to choke or split VDDCORE pour: zones={:?}",
+        rep0.zones
     );
 
     let cfg3 = boxed_cfg(3, false);
@@ -4132,7 +4129,12 @@ fn repair_fixes_narrow_neck_choke() {
     cfg0.route.resume = true;
     cfg0.route.max_passes = 0;
     let rep0 = compile_board(board.clone(), &cfg0).unwrap();
-    assert!(!rep0.ok);
+    assert!(
+        rep0.ok,
+        "advisory NarrowNeck alone must not fail build.ok: {:?}",
+        rep0.drc
+    );
+    assert!(rep0.drc.passed);
     assert_eq!(rep0.zones.pours[0].island_count, 1);
     assert_eq!(rep0.zones.chokes.len(), 1);
     assert_eq!(
@@ -4744,7 +4746,11 @@ fn timeout_1s_clean_pour_and_scoped_reroute_do_not_false_positive_stopped_early(
     let mut scope_board = BoardIr::from_spec(&scope_spec).unwrap();
     push_tracks(
         &mut scope_board,
-        &[("SIG_B", "F.Cu", (5.0, 0.05), (13.0, 0.05), true)],
+        &[
+            ("SIG_B", "F.Cu", (5.0, 0.05), (13.0, 0.05), true),
+            ("SIG_N1", "F.Cu", (14.0, 14.5), (14.0, 11.5), true),
+            ("SIG_N2", "F.Cu", (13.3, 17.0), (13.3, 9.0), true),
+        ],
     );
     let mut scope_cfg = boxed_cfg(4, true);
     scope_cfg.route.timeout_secs = Some(1);
@@ -5091,4 +5097,506 @@ max_nm = 18500000
         "expected bounded multi-sweep passes without duplicate retries, got {}",
         rep.route.repair_passes_run
     );
+}
+
+#[test]
+fn advisory_narrow_neck_passes_build_ok_while_hard_split_pour_fails() {
+    let tmp = fresh_tmp_dir("issue75_neck");
+    let spec_path = tmp.join("neck.toml");
+    let cache_dir = tmp.join("cache");
+    let out_dir = tmp.join("out");
+
+    let base_toml = |neck_line: &str| {
+        format!(
+            r#"name = "neck"
+size_nm = [30000000, 12000000]
+
+[[layers]]
+name = "F.Cu"
+kind = "signal"
+side = "top"
+
+[[layers]]
+name = "In1.Cu"
+kind = "plane"
+
+[[layers]]
+name = "B.Cu"
+kind = "signal"
+side = "bottom"
+
+[footprints.THT]
+kind = "custom"
+[[footprints.THT.pads]]
+name = "1"
+kind = "tht"
+shape = {{ shape = "circle", diameter = 800000 }}
+drill_nm = 400000
+pos = {{ x = 0, y = 0 }}
+layers = ["*.Cu"]
+
+[[placements]]
+refdes = "J1"
+footprint = "THT"
+pos = {{ x = 4000000, y = 6000000 }}
+locked = true
+pin_nets = {{ "1" = "VDD" }}
+
+[[placements]]
+refdes = "J2"
+footprint = "THT"
+pos = {{ x = 26000000, y = 6000000 }}
+locked = true
+pin_nets = {{ "1" = "VDD" }}
+
+[[keepouts]]
+kind = "copper"
+layers = ["In1.Cu"]
+poly = [
+  {{ x = 14000000, y = 0 }},
+  {{ x = 16000000, y = 0 }},
+  {{ x = 16000000, y = 5860000 }},
+  {{ x = 14000000, y = 5860000 }},
+]
+
+[[keepouts]]
+kind = "copper"
+layers = ["In1.Cu"]
+poly = [
+  {{ x = 14000000, y = 6140000 }},
+  {{ x = 16000000, y = 6140000 }},
+  {{ x = 16000000, y = 12000000 }},
+  {{ x = 14000000, y = 12000000 }},
+]
+
+[[pours]]
+name = "VDD_P"
+net = "VDD"
+layer = "In1.Cu"
+outline = [
+  {{ x = 500000, y = 500000 }},
+  {{ x = 29500000, y = 500000 }},
+  {{ x = 29500000, y = 11500000 }},
+  {{ x = 500000, y = 11500000 }},
+]
+priority = 0
+min_width_nm = 200000
+{neck_line}thermal_relief = false
+remove_islands = true
+
+[rules]
+track_width_nm = 200000
+clearance_nm = 200000
+via_dia_nm = 450000
+via_drill_nm = 200000
+min_annular_ring_nm = 100000
+edge_clearance_nm = 300000
+"#
+        )
+    };
+
+    let run_build = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_boardc"))
+            .args([
+                "build",
+                spec_path.to_str().unwrap(),
+                "--out-dir",
+                out_dir.to_str().unwrap(),
+                "--cache-dir",
+                cache_dir.to_str().unwrap(),
+                "--ignore",
+                "VDD,GND",
+                "--json",
+            ])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+
+    fs::write(&spec_path, base_toml("")).unwrap();
+    let cli_out = run_build(&["--fail-on-preflight"]);
+    assert!(
+        cli_out.status.success(),
+        "cli failed: {}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&cli_out.stdout).unwrap();
+    assert_eq!(json["drc"]["passed"], true);
+    assert_eq!(json["preflight"]["ok"], true);
+    assert_eq!(json["ok"], true);
+    let chokes = json["zones"]["chokes"].as_array().unwrap();
+    assert_eq!(chokes.len(), 1);
+    assert_eq!(chokes[0]["kind"], "narrow_neck");
+
+    for neck_line in ["min_neck_nm = 250000\n", "min_neck_nm = 0\n"] {
+        fs::write(&spec_path, base_toml(neck_line)).unwrap();
+        let out_sup = run_build(&[]);
+        assert!(out_sup.status.success());
+        let j: serde_json::Value = serde_json::from_slice(&out_sup.stdout).unwrap();
+        assert_eq!(j["ok"], true);
+        assert_eq!(j["preflight"]["ok"], true);
+        assert!(j["zones"]["chokes"].as_array().unwrap().is_empty());
+    }
+
+    // Hard SplitPour alone fails both build.ok and preflight.ok even when DRC passes cleanly.
+    let mut split_mut = pour_split_barbell_board("hard_split_pour", false);
+    push_tracks(
+        &mut split_mut,
+        &[
+            ("SIG_A", "F.Cu", (15.0, 5.0), (15.0, 14.6), false),
+            ("SIG_A", "B.Cu", (15.0, 14.6), (15.0, 22.0), false),
+            ("VDDCORE", "F.Cu", (7.0, 14.6), (7.0, 18.0), true),
+            ("VDDCORE", "F.Cu", (7.0, 18.0), (23.0, 18.0), true),
+            ("VDDCORE", "F.Cu", (23.0, 18.0), (23.0, 14.6), true),
+        ],
+    );
+    push_vias(&mut split_mut, &[("SIG_A", (15.0, 14.6), false)]);
+    let mut cfg0 = boxed_cfg(0, false);
+    cfg0.route.resume = true;
+    cfg0.route.max_passes = 0;
+    let split_rep = compile_board(split_mut, &cfg0).unwrap();
+    assert!(split_rep.drc.passed, "{:?}", split_rep.drc);
+    assert!(!split_rep.preflight.ok);
+    assert!(!split_rep.ok);
+    assert!(
+        split_rep
+            .zones
+            .chokes
+            .iter()
+            .any(|c| c.kind == boardc::zones::ChokeKind::SplitPour)
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn reroute_nets_on_edited_spec_preserves_non_target_nets_and_chained_reroutes() {
+    let tmp = fresh_tmp_dir("issue74_reroute");
+    let spec_path = tmp.join("reroute.toml");
+    let out_dir = tmp.join("b");
+    let cache_dir = tmp.join("cache");
+    let board_json = out_dir.join("reroute.board.json");
+
+    let make_toml = |n1_y: i64, n2_y: i64, extra: &str| {
+        format!(
+            r#"name = "reroute"
+size_nm = [25000000, 20000000]
+
+[[layers]]
+name = "F.Cu"
+kind = "signal"
+side = "top"
+
+[[layers]]
+name = "B.Cu"
+kind = "signal"
+side = "bottom"
+
+[footprints.PAD1]
+kind = "custom"
+[[footprints.PAD1.pads]]
+name = "1"
+kind = "smd"
+shape = {{ shape = "circle", diameter = 600000 }}
+pos = {{ x = 0, y = 0 }}
+layers = ["F.Cu"]
+
+[[placements]]
+refdes = "A1"
+footprint = "PAD1"
+pos = {{ x = 5000000, y = {n1_y} }}
+locked = true
+pin_nets = {{ "1" = "N1" }}
+
+[[placements]]
+refdes = "A2"
+footprint = "PAD1"
+pos = {{ x = 15000000, y = {n1_y} }}
+locked = true
+pin_nets = {{ "1" = "N1" }}
+
+[[placements]]
+refdes = "B1"
+footprint = "PAD1"
+pos = {{ x = 5000000, y = {n2_y} }}
+locked = true
+pin_nets = {{ "1" = "N2" }}
+
+[[placements]]
+refdes = "B2"
+footprint = "PAD1"
+pos = {{ x = 15000000, y = {n2_y} }}
+locked = true
+pin_nets = {{ "1" = "N2" }}
+
+[rules]
+track_width_nm = 200000
+clearance_nm = 200000
+edge_clearance_nm = 300000
+{extra}"#
+        )
+    };
+    let run_cli = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_boardc"))
+            .args([
+                "build",
+                spec_path.to_str().unwrap(),
+                "--out-dir",
+                out_dir.to_str().unwrap(),
+                "--cache-dir",
+                cache_dir.to_str().unwrap(),
+                "--json",
+            ])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+
+    // 1. Fresh build without prior routes and unrouted non-target N2 fails clearly.
+    let spec1: BoardSpec = toml::from_str(&make_toml(7_000_000, 13_000_000, "")).unwrap();
+    let board1 = BoardIr::from_spec(&spec1).unwrap();
+    let mut missing_cfg = BuildOptions {
+        out_dir: Some(tmp.join("empty_out")),
+        cache_dir: tmp.join("empty_cache"),
+        use_cache: false,
+        emit_outputs: false,
+        ..Default::default()
+    };
+    missing_cfg.route.reroute_nets = Some(HashSet::from(["N1".into()]));
+    let err = compile_board(board1, &missing_cfg).unwrap_err();
+    assert!(err.contains("--reroute-nets"), "unexpected err: {err}");
+    assert!(err.contains("N2"), "expected missing N2 in err: {err}");
+
+    // 2. Fresh build with single routable net targeted by --reroute-nets succeeds.
+    let mut single_spec = spec1;
+    single_spec
+        .placements
+        .retain(|p| p.refdes == "A1" || p.refdes == "A2");
+    assert!(compile_board(BoardIr::from_spec(&single_spec).unwrap(), &missing_cfg).is_ok());
+
+    // 3. Initial build to `out_dir`, then edit N1 y=7000000 -> y=7100000 and `--reroute-nets N1`.
+    fs::write(&spec_path, make_toml(7_000_000, 13_000_000, "")).unwrap();
+    let run1 = run_cli(&[]);
+    assert!(
+        run1.status.success(),
+        "run1 failed: {}",
+        String::from_utf8_lossy(&run1.stderr)
+    );
+    let b1 = boardc::ir::load_board_json(&board_json).unwrap();
+    let n2_tracks_1: Vec<_> = b1
+        .tracks
+        .iter()
+        .filter(|t| t.net == "N2")
+        .cloned()
+        .collect();
+    assert!(!n2_tracks_1.is_empty());
+
+    // 3a. Chained `--reroute-nets` on unedited spec with warm cache prefers `out_dir/.board.json`.
+    let mut dogleg_board = b1.clone();
+    dogleg_board.tracks.retain(|t| t.net != "N1");
+    push_tracks(
+        &mut dogleg_board,
+        &[
+            ("N1", "F.Cu", (5.0, 7.0), (10.0, 8.0), false),
+            ("N1", "F.Cu", (10.0, 8.0), (15.0, 7.0), false),
+        ],
+    );
+    boardc::ir::save_board_json(&dogleg_board, &board_json).unwrap();
+    let run_unchanged = run_cli(&["--reroute-nets", "N2"]);
+    assert!(
+        run_unchanged.status.success(),
+        "run_unchanged failed: {}",
+        String::from_utf8_lossy(&run_unchanged.stderr)
+    );
+    let b_unchanged = boardc::ir::load_board_json(&board_json).unwrap();
+    let n1_dogleg: Vec<_> = b_unchanged
+        .tracks
+        .iter()
+        .filter(|t| t.net == "N1")
+        .cloned()
+        .collect();
+    assert_eq!(
+        n1_dogleg.len(),
+        2,
+        "stale route_seed reverted N1: {n1_dogleg:?}"
+    );
+
+    fs::write(&spec_path, make_toml(7_100_000, 13_000_000, "")).unwrap();
+    let run2 = run_cli(&["--reroute-nets", "N1"]);
+    assert!(
+        run2.status.success(),
+        "run2 failed: {}",
+        String::from_utf8_lossy(&run2.stderr)
+    );
+    let j2: serde_json::Value = serde_json::from_slice(&run2.stdout).unwrap();
+    assert_eq!(j2["ok"], true, "run2 json: {j2}");
+    assert_eq!(j2["drc"]["passed"], true);
+    let b2 = boardc::ir::load_board_json(&board_json).unwrap();
+    let n2_tracks_2: Vec<_> = b2
+        .tracks
+        .iter()
+        .filter(|t| t.net == "N2")
+        .cloned()
+        .collect();
+    assert_eq!(n2_tracks_2, n2_tracks_1);
+    let n1_tracks_2: Vec<_> = b2
+        .tracks
+        .iter()
+        .filter(|t| t.net == "N1")
+        .cloned()
+        .collect();
+    assert!(
+        n1_tracks_2
+            .iter()
+            .any(|t| t.a.y == 7_100_000 || t.b.y == 7_100_000),
+        "expected N1 routed to y=7100000: {n1_tracks_2:?}"
+    );
+
+    // 4. Chained `--reroute-nets N2` after editing N2 preserves updated N1 and routes N2.
+    fs::write(&spec_path, make_toml(7_100_000, 13_100_000, "")).unwrap();
+    let run3 = run_cli(&["--reroute-nets", "N2"]);
+    assert!(
+        run3.status.success(),
+        "run3 failed: {}",
+        String::from_utf8_lossy(&run3.stderr)
+    );
+    let j3: serde_json::Value = serde_json::from_slice(&run3.stdout).unwrap();
+    assert_eq!(j3["ok"], true, "run3 json: {j3}");
+    assert_eq!(j3["drc"]["passed"], true);
+    let b3 = boardc::ir::load_board_json(&board_json).unwrap();
+    let n1_tracks_3: Vec<_> = b3
+        .tracks
+        .iter()
+        .filter(|t| t.net == "N1")
+        .cloned()
+        .collect();
+    assert_eq!(n1_tracks_3, n1_tracks_2);
+    assert!(
+        b3.tracks
+            .iter()
+            .any(|t| t.net == "N2" && (t.a.y == 13_100_000 || t.b.y == 13_100_000)),
+        "expected N2 routed to y=13100000: {:?}",
+        b3.tracks
+    );
+
+    // 5. Adding unrouted non-target net N3 errors clearly instead of emitting OpenNet.
+    let n3_pads = r#"
+[[placements]]
+refdes = "C1"
+footprint = "PAD1"
+pos = { x = 5000000, y = 16000000 }
+locked = true
+pin_nets = { "1" = "N3" }
+
+[[placements]]
+refdes = "C2"
+footprint = "PAD1"
+pos = { x = 15000000, y = 16000000 }
+locked = true
+pin_nets = { "1" = "N3" }
+"#;
+    fs::write(&spec_path, make_toml(7_100_000, 13_100_000, n3_pads)).unwrap();
+    let run_missing_n3 = run_cli(&["--reroute-nets", "N1"]);
+    assert!(!run_missing_n3.status.success());
+    let n3_err = String::from_utf8_lossy(&run_missing_n3.stderr);
+    assert!(
+        n3_err.contains("--reroute-nets") && n3_err.contains("N3"),
+        "{n3_err}"
+    );
+
+    // 6. Manual unlocked track on N3 still preserves N2 from out_dir, plus locked track + power via.
+    let manual_and_locked = r#"
+[[placements]]
+refdes = "C1"
+footprint = "PAD1"
+pos = { x = 5000000, y = 16000000 }
+locked = true
+pin_nets = { "1" = "N3" }
+
+[[placements]]
+refdes = "C2"
+footprint = "PAD1"
+pos = { x = 15000000, y = 16000000 }
+locked = true
+pin_nets = { "1" = "N3" }
+
+[[placements]]
+refdes = "G1"
+footprint = "PAD1"
+pos = { x = 20000000, y = 10000000 }
+locked = true
+pin_nets = { "1" = "GND" }
+
+[[pours]]
+name = "GND_P"
+net = "GND"
+layer = "B.Cu"
+outline = [
+  { x = 1000000, y = 1000000 },
+  { x = 24000000, y = 1000000 },
+  { x = 24000000, y = 19000000 },
+  { x = 1000000, y = 19000000 },
+]
+priority = 0
+min_width_nm = 200000
+thermal_relief = false
+remove_islands = false
+
+[[tracks]]
+net = "N3"
+layer = "F.Cu"
+a = { x = 5000000, y = 16000000 }
+b = { x = 15000000, y = 16000000 }
+width = 200000
+locked = false
+
+[[tracks]]
+net = "N4"
+layer = "F.Cu"
+a = { x = 5000000, y = 4000000 }
+b = { x = 15000000, y = 4000000 }
+width = 200000
+locked = true
+"#;
+    fs::write(
+        &spec_path,
+        make_toml(7_200_000, 13_100_000, manual_and_locked),
+    )
+    .unwrap();
+    let run_manual = run_cli(&["--reroute-nets", "N1"]);
+    assert!(
+        run_manual.status.success(),
+        "run_manual failed: {}",
+        String::from_utf8_lossy(&run_manual.stderr)
+    );
+    let b_manual = boardc::ir::load_board_json(&board_json).unwrap();
+    assert!(b_manual.tracks.iter().any(|t| t.net == "N2"), "N2 lost");
+    assert!(
+        b_manual.tracks.iter().any(|t| t.net == "N3" && !t.locked),
+        "manual unlocked N3 track lost"
+    );
+    assert!(
+        b_manual.tracks.iter().any(|t| t.net == "N4" && t.locked),
+        "locked N4 track lost"
+    );
+    assert!(
+        b_manual.vias.iter().any(|v| v.net == "GND" && v.locked),
+        "PowerVia on GND missing"
+    );
+
+    // 7. Newly `--ignore`d net N2 is not resurrected from prior out_dir board.json.
+    let run_ignored = run_cli(&["--reroute-nets", "N1", "--ignore", "N2"]);
+    assert!(
+        run_ignored.status.success(),
+        "run_ignored failed: {}",
+        String::from_utf8_lossy(&run_ignored.stderr)
+    );
+    let b_ignored = boardc::ir::load_board_json(&board_json).unwrap();
+    assert!(
+        !b_ignored.tracks.iter().any(|t| t.net == "N2"),
+        "ignored N2 was resurrected: {:?}",
+        b_ignored.tracks
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
 }

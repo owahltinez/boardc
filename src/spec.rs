@@ -21,7 +21,8 @@ use crate::spec_validate::{
     validate_graphics, validate_height_nm, validate_impedance_board_refs, validate_impedance_rules,
     validate_keepouts, validate_models, validate_net_classes, validate_nets,
     validate_optional_rule_clearances, validate_pads, validate_pin_types_for_footprint,
-    validate_stackup, validate_teardrops, validate_via_spans, validate_via_stitching,
+    validate_pours, validate_stackup, validate_teardrops, validate_via_spans,
+    validate_via_stitching,
 };
 
 fn default_one() -> usize {
@@ -654,6 +655,7 @@ impl BoardIr {
             &nets,
         )?;
         validate_teardrops(&spec.teardrops)?;
+        validate_pours(&spec.pours)?;
         validate_stackup(&spec.stackup, layers.len())?;
         spec.fab.validate()?;
         let mut rules = spec.rules.clone();

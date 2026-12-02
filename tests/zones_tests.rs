@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::process::Command;
 
 use boardc::geom::{point_in_polygon, point_to_polygon_edge_dist};
@@ -7,6 +7,7 @@ use boardc::ir::{
     PadDef, PadKind, PadShape, Placement, PourPoly, PourSpec, Pt, Side, Track, Via,
     load_board_json, mm,
 };
+use boardc::preflight::run_preflight;
 use boardc::zones::{BlockerKind, ChokeKind, ZoneReport, analyze_zone_chokes, fill_zones};
 
 fn point_in_pour_poly(p: Pt, poly: &PourPoly) -> bool {
@@ -115,6 +116,7 @@ fn priority_pour_overlap_and_edge_cutout_keepout_clearance() {
                 priority: 0,
                 clearance_nm: Some(mm(0.2)),
                 min_width_nm: mm(0.2),
+                min_neck_nm: None,
                 thermal_relief: false,
                 thermal_gap_nm: mm(0.25),
                 thermal_spoke_nm: mm(0.3),
@@ -128,6 +130,7 @@ fn priority_pour_overlap_and_edge_cutout_keepout_clearance() {
                 priority: 5,
                 clearance_nm: Some(mm(0.25)),
                 min_width_nm: mm(0.2),
+                min_neck_nm: None,
                 thermal_relief: false,
                 thermal_gap_nm: mm(0.25),
                 thermal_spoke_nm: mm(0.3),
@@ -246,6 +249,7 @@ fn antipad_subtraction_around_other_net_via_outer_and_inner_layers() {
                 priority: 0,
                 clearance_nm: Some(mm(0.15)),
                 min_width_nm: mm(0.2),
+                min_neck_nm: None,
                 thermal_relief: false,
                 thermal_gap_nm: mm(0.25),
                 thermal_spoke_nm: mm(0.3),
@@ -259,6 +263,7 @@ fn antipad_subtraction_around_other_net_via_outer_and_inner_layers() {
                 priority: 0,
                 clearance_nm: Some(mm(0.15)),
                 min_width_nm: mm(0.2),
+                min_neck_nm: None,
                 thermal_relief: false,
                 thermal_gap_nm: mm(0.25),
                 thermal_spoke_nm: mm(0.3),
@@ -365,6 +370,7 @@ fn dead_island_removal_prunes_unconnected_components() {
             priority: 0,
             clearance_nm: Some(mm(0.2)),
             min_width_nm: mm(0.2),
+            min_neck_nm: None,
             thermal_relief: false,
             thermal_gap_nm: mm(0.25),
             thermal_spoke_nm: mm(0.3),
@@ -435,6 +441,7 @@ fn thermal_relief_connection_has_four_spokes_and_moat() {
             priority: 0,
             clearance_nm: Some(mm(0.2)),
             min_width_nm: mm(0.2),
+            min_neck_nm: None,
             thermal_relief: true,
             thermal_gap_nm: mm(0.25),
             thermal_spoke_nm: mm(0.3),
@@ -548,6 +555,7 @@ fn via_wall_chokes_power_pour_into_split_and_narrow_neck_naming_blockers() {
             priority: 0,
             clearance_nm: Some(mm(0.2)),
             min_width_nm: mm(0.15),
+            min_neck_nm: None,
             thermal_relief: false,
             thermal_gap_nm: mm(0.25),
             thermal_spoke_nm: mm(0.3),
@@ -701,6 +709,7 @@ fn cli_zones_writes_filled_board_and_report_json() {
             priority: 0,
             clearance_nm: None,
             min_width_nm: mm(0.2),
+            min_neck_nm: None,
             thermal_relief: true,
             thermal_gap_nm: mm(0.25),
             thermal_spoke_nm: mm(0.3),
@@ -741,4 +750,449 @@ fn cli_zones_writes_filled_board_and_report_json() {
     assert_eq!(rep.pours[0].connected_terminals, 1);
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn higher_priority_antipad_does_not_spawn_lower_priority_island_or_split_pour() {
+    let mut footprints = BTreeMap::new();
+    footprints.insert("THT".into(), single_pad_fp(0.8, PadKind::Tht, vec!["*.Cu"]));
+
+    let spec = BoardSpec {
+        name: "issue_72_split_pour".into(),
+        outline: Vec::new(),
+        size_nm: Some([mm(20.0), mm(20.0)]),
+        cutouts: Vec::new(),
+        layers: vec![
+            LayerDef {
+                name: "F.Cu".into(),
+                kind: LayerKind::Signal,
+                side: Some(Side::Top),
+                thickness_nm: None,
+            },
+            LayerDef {
+                name: "In1.Cu".into(),
+                kind: LayerKind::Plane,
+                side: None,
+                thickness_nm: None,
+            },
+            LayerDef {
+                name: "B.Cu".into(),
+                kind: LayerKind::Signal,
+                side: Some(Side::Bottom),
+                thickness_nm: None,
+            },
+        ],
+        footprints,
+        placements: vec![
+            pad_place("J_CORE", "THT", 9.0, 9.0, "VDDCORE"),
+            pad_place("J_1V8", "THT", 3.0, 3.0, "VDD1V8"),
+        ],
+        keepouts: Vec::new(),
+        pours: vec![
+            PourSpec {
+                name: "VDDCORE_P".into(),
+                net: "VDDCORE".into(),
+                layer: "In1.Cu".into(),
+                outline: rect_pts(8.0, 8.0, 12.0, 12.0),
+                priority: 3,
+                clearance_nm: None,
+                min_width_nm: mm(0.2),
+                min_neck_nm: None,
+                thermal_relief: false,
+                thermal_gap_nm: mm(0.25),
+                thermal_spoke_nm: mm(0.3),
+                remove_islands: true,
+            },
+            PourSpec {
+                name: "VDD1V8_P".into(),
+                net: "VDD1V8".into(),
+                layer: "In1.Cu".into(),
+                outline: rect_pts(1.0, 1.0, 19.0, 19.0),
+                priority: 0,
+                clearance_nm: None,
+                min_width_nm: mm(0.2),
+                min_neck_nm: None,
+                thermal_relief: false,
+                thermal_gap_nm: mm(0.25),
+                thermal_spoke_nm: mm(0.3),
+                remove_islands: true,
+            },
+        ],
+        tracks: Vec::new(),
+        vias: vec![Via {
+            net: "VDD1V8".into(),
+            pos: Pt::new(mm(10.0), mm(10.0)),
+            diameter: mm(0.25),
+            drill: mm(0.15),
+            layers: ("F.Cu".into(), "B.Cu".into()),
+            locked: false,
+            tented: true,
+        }],
+        net_classes: Default::default(),
+        nets: Default::default(),
+        rules: DesignRules {
+            clearance_nm: mm(0.12),
+            hole_clearance_nm: Some(mm(0.12)),
+            ..Default::default()
+        },
+        constraints: Default::default(),
+        graphics: Vec::new(),
+        stackup: Default::default(),
+        ..Default::default()
+    };
+
+    let unfilled = BoardIr::from_spec(&spec).unwrap();
+    let pre_unfilled = run_preflight(&unfilled, &HashSet::new()).unwrap();
+    assert!(
+        pre_unfilled.ok,
+        "unfilled preflight failed: {pre_unfilled:?}"
+    );
+    assert!(pre_unfilled.zone_chokes.is_empty());
+
+    let mut filled = unfilled.clone();
+    let rep = fill_zones(&mut filled);
+    assert_eq!(rep.pours.len(), 2);
+    let vdd1v8_summary = rep
+        .pours
+        .iter()
+        .find(|p| p.name == "VDD1V8_P")
+        .expect("VDD1V8_P summary");
+    assert_eq!(vdd1v8_summary.island_count, 1);
+    assert_eq!(vdd1v8_summary.unconnected_terminals, 0);
+    assert!(rep.chokes.is_empty(), "unexpected chokes: {:?}", rep.chokes);
+    let vdd1v8_fp = filled
+        .filled_pours
+        .iter()
+        .find(|p| p.net == "VDD1V8")
+        .unwrap();
+    assert!(!point_in_filled_pour(
+        Pt::new(mm(10.0), mm(10.0)),
+        &vdd1v8_fp.polys
+    ));
+
+    let pre_filled = run_preflight(&filled, &HashSet::new()).unwrap();
+    assert!(pre_filled.ok, "filled preflight failed: {pre_filled:?}");
+    assert!(pre_filled.zone_chokes.is_empty());
+
+    // Same-net overlapping pours also avoid spawning islands inside higher-priority antipads.
+    let mut same_net_spec = spec;
+    same_net_spec.pours[0].net = "VDD1V8".into();
+    same_net_spec.placements[0]
+        .pin_nets
+        .insert("1".into(), "VDD1V8".into());
+    same_net_spec.vias[0].net = "SIG_OTHER".into();
+    let mut same_ir = BoardIr::from_spec(&same_net_spec).unwrap();
+    let same_rep = fill_zones(&mut same_ir);
+    assert!(same_rep.chokes.is_empty(), "{:?}", same_rep.chokes);
+    assert_eq!(same_rep.pours[0].island_count, 1);
+    assert_eq!(same_rep.pours[1].island_count, 1);
+    assert_eq!(same_rep.pours[0].unconnected_terminals, 0);
+    assert_eq!(same_rep.pours[1].unconnected_terminals, 0);
+}
+
+#[test]
+fn higher_priority_antipad_bay_and_keyhole_guard_ring_handled_cleanly() {
+    let mut footprints = BTreeMap::new();
+    footprints.insert("THT".into(), single_pad_fp(0.8, PadKind::Tht, vec!["*.Cu"]));
+
+    // 1. Boundary-breaching antipad bay (SIG via near edge + VDD1V8 via inside VDDCORE_P).
+    let bay_spec = BoardSpec {
+        name: "antipad_bay".into(),
+        outline: Vec::new(),
+        size_nm: Some([mm(20.0), mm(20.0)]),
+        cutouts: Vec::new(),
+        layers: vec![
+            LayerDef {
+                name: "F.Cu".into(),
+                kind: LayerKind::Signal,
+                side: Some(Side::Top),
+                thickness_nm: None,
+            },
+            LayerDef {
+                name: "In1.Cu".into(),
+                kind: LayerKind::Plane,
+                side: None,
+                thickness_nm: None,
+            },
+            LayerDef {
+                name: "B.Cu".into(),
+                kind: LayerKind::Signal,
+                side: Some(Side::Bottom),
+                thickness_nm: None,
+            },
+        ],
+        footprints: footprints.clone(),
+        placements: vec![
+            pad_place("J_CORE", "THT", 11.0, 10.0, "VDDCORE"),
+            pad_place("J_1V8", "THT", 3.0, 3.0, "VDD1V8"),
+        ],
+        keepouts: Vec::new(),
+        pours: vec![
+            PourSpec {
+                name: "VDDCORE_P".into(),
+                net: "VDDCORE".into(),
+                layer: "In1.Cu".into(),
+                outline: rect_pts(8.0, 8.0, 12.0, 12.0),
+                priority: 3,
+                clearance_nm: None,
+                min_width_nm: mm(0.2),
+                min_neck_nm: None,
+                thermal_relief: false,
+                thermal_gap_nm: mm(0.25),
+                thermal_spoke_nm: mm(0.3),
+                remove_islands: true,
+            },
+            PourSpec {
+                name: "VDD1V8_P".into(),
+                net: "VDD1V8".into(),
+                layer: "In1.Cu".into(),
+                outline: rect_pts(1.0, 1.0, 19.0, 19.0),
+                priority: 0,
+                clearance_nm: None,
+                min_width_nm: mm(0.2),
+                min_neck_nm: None,
+                thermal_relief: false,
+                thermal_gap_nm: mm(0.25),
+                thermal_spoke_nm: mm(0.3),
+                remove_islands: true,
+            },
+        ],
+        tracks: Vec::new(),
+        vias: vec![
+            Via {
+                net: "SIG".into(),
+                pos: Pt::new(mm(8.15), mm(10.0)),
+                diameter: mm(0.25),
+                drill: mm(0.15),
+                layers: ("F.Cu".into(), "B.Cu".into()),
+                locked: false,
+                tented: true,
+            },
+            Via {
+                net: "VDD1V8".into(),
+                pos: Pt::new(mm(8.60), mm(10.0)),
+                diameter: mm(0.25),
+                drill: mm(0.15),
+                layers: ("F.Cu".into(), "B.Cu".into()),
+                locked: false,
+                tented: true,
+            },
+        ],
+        net_classes: Default::default(),
+        nets: Default::default(),
+        rules: DesignRules {
+            clearance_nm: mm(0.12),
+            hole_clearance_nm: Some(mm(0.12)),
+            ..Default::default()
+        },
+        constraints: Default::default(),
+        graphics: Vec::new(),
+        stackup: Default::default(),
+        ..Default::default()
+    };
+    let mut bay_ir = BoardIr::from_spec(&bay_spec).unwrap();
+    let bay_rep = fill_zones(&mut bay_ir);
+    let bay_1v8 = bay_rep.pours.iter().find(|p| p.name == "VDD1V8_P").unwrap();
+    assert_eq!(bay_1v8.island_count, 1);
+    assert_eq!(bay_1v8.unconnected_terminals, 0);
+    assert!(bay_rep.chokes.is_empty(), "{:?}", bay_rep.chokes);
+    let bay_fp = bay_ir
+        .filled_pours
+        .iter()
+        .find(|p| p.net == "VDD1V8")
+        .unwrap();
+    assert!(!point_in_filled_pour(
+        Pt::new(mm(8.60), mm(10.0)),
+        &bay_fp.polys
+    ));
+
+    // 2. Keyhole guard ring enclosing inner window [10..20, 10..20] allows nested priority-0 pour.
+    let keyhole_outline = vec![
+        Pt::new(mm(5.0), mm(5.0)),
+        Pt::new(mm(15.0), mm(5.0)),
+        Pt::new(mm(15.0), mm(10.0)),
+        Pt::new(mm(10.0), mm(10.0)),
+        Pt::new(mm(10.0), mm(20.0)),
+        Pt::new(mm(20.0), mm(20.0)),
+        Pt::new(mm(20.0), mm(10.0)),
+        Pt::new(mm(15.0), mm(10.0)),
+        Pt::new(mm(15.0), mm(5.0)),
+        Pt::new(mm(25.0), mm(5.0)),
+        Pt::new(mm(25.0), mm(25.0)),
+        Pt::new(mm(5.0), mm(25.0)),
+    ];
+    let ring_spec = BoardSpec {
+        name: "keyhole_ring".into(),
+        outline: Vec::new(),
+        size_nm: Some([mm(30.0), mm(30.0)]),
+        cutouts: Vec::new(),
+        layers: vec![LayerDef {
+            name: "F.Cu".into(),
+            kind: LayerKind::Signal,
+            side: Some(Side::Top),
+            thickness_nm: None,
+        }],
+        footprints,
+        placements: vec![
+            pad_place("J_RING", "THT", 7.0, 7.0, "GND"),
+            pad_place("J_IN", "THT", 15.0, 15.0, "SIG_IN"),
+        ],
+        keepouts: Vec::new(),
+        pours: vec![
+            PourSpec {
+                name: "GND_RING".into(),
+                net: "GND".into(),
+                layer: "F.Cu".into(),
+                outline: keyhole_outline,
+                priority: 3,
+                clearance_nm: None,
+                min_width_nm: mm(0.2),
+                min_neck_nm: None,
+                thermal_relief: false,
+                thermal_gap_nm: mm(0.25),
+                thermal_spoke_nm: mm(0.3),
+                remove_islands: true,
+            },
+            PourSpec {
+                name: "SIG_IN_P".into(),
+                net: "SIG_IN".into(),
+                layer: "F.Cu".into(),
+                outline: rect_pts(11.0, 11.0, 19.0, 19.0),
+                priority: 0,
+                clearance_nm: None,
+                min_width_nm: mm(0.2),
+                min_neck_nm: None,
+                thermal_relief: false,
+                thermal_gap_nm: mm(0.25),
+                thermal_spoke_nm: mm(0.3),
+                remove_islands: true,
+            },
+        ],
+        tracks: Vec::new(),
+        vias: Vec::new(),
+        net_classes: Default::default(),
+        nets: Default::default(),
+        rules: DesignRules {
+            clearance_nm: mm(0.2),
+            ..Default::default()
+        },
+        constraints: Default::default(),
+        graphics: Vec::new(),
+        stackup: Default::default(),
+        ..Default::default()
+    };
+    let mut ring_ir = BoardIr::from_spec(&ring_spec).unwrap();
+    let ring_rep = fill_zones(&mut ring_ir);
+    let inner_sum = ring_rep
+        .pours
+        .iter()
+        .find(|p| p.name == "SIG_IN_P")
+        .unwrap();
+    assert_eq!(inner_sum.island_count, 1);
+    assert!(inner_sum.total_area_nm2 > 0.0);
+    assert_eq!(inner_sum.connected_terminals, 1);
+    assert_eq!(inner_sum.unconnected_terminals, 0);
+    assert!(ring_rep.chokes.is_empty(), "{:?}", ring_rep.chokes);
+}
+
+#[test]
+fn pour_min_neck_nm_overrides_disables_and_rejects_negative() {
+    let mut footprints = BTreeMap::new();
+    footprints.insert("THT".into(), single_pad_fp(0.8, PadKind::Tht, vec!["*.Cu"]));
+
+    let mut spec = BoardSpec {
+        name: "min_neck_override".into(),
+        outline: Vec::new(),
+        size_nm: Some([mm(30.0), mm(10.0)]),
+        cutouts: Vec::new(),
+        layers: vec![
+            LayerDef {
+                name: "F.Cu".into(),
+                kind: LayerKind::Signal,
+                side: Some(Side::Top),
+                thickness_nm: None,
+            },
+            LayerDef {
+                name: "In1.Cu".into(),
+                kind: LayerKind::Plane,
+                side: None,
+                thickness_nm: None,
+            },
+            LayerDef {
+                name: "B.Cu".into(),
+                kind: LayerKind::Signal,
+                side: Some(Side::Bottom),
+                thickness_nm: None,
+            },
+        ],
+        footprints,
+        placements: vec![
+            pad_place("U_LEFT", "THT", 4.0, 5.0, "VDD"),
+            pad_place("U_RIGHT", "THT", 26.0, 5.0, "VDD"),
+        ],
+        keepouts: vec![
+            Keepout {
+                kind: KeepoutKind::Copper,
+                layers: vec!["In1.Cu".into()],
+                poly: rect_pts(14.0, 0.0, 16.0, 4.86),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::Copper,
+                layers: vec!["In1.Cu".into()],
+                poly: rect_pts(14.0, 5.14, 16.0, 10.0),
+                max_height_nm: None,
+            },
+        ],
+        pours: vec![PourSpec {
+            name: "VDD_P".into(),
+            net: "VDD".into(),
+            layer: "In1.Cu".into(),
+            outline: rect_pts(0.0, 0.0, 30.0, 10.0),
+            priority: 0,
+            clearance_nm: Some(mm(0.2)),
+            min_width_nm: mm(0.2),
+            min_neck_nm: None,
+            thermal_relief: false,
+            thermal_gap_nm: mm(0.25),
+            thermal_spoke_nm: mm(0.3),
+            remove_islands: true,
+        }],
+        tracks: Vec::new(),
+        vias: Vec::new(),
+        net_classes: Default::default(),
+        nets: Default::default(),
+        rules: DesignRules {
+            track_width_nm: mm(0.2),
+            clearance_nm: mm(0.2),
+            ..Default::default()
+        },
+        constraints: Default::default(),
+        graphics: Vec::new(),
+        stackup: Default::default(),
+        ..Default::default()
+    };
+
+    let mut ir_def = BoardIr::from_spec(&spec).unwrap();
+    let rep_def = fill_zones(&mut ir_def);
+    assert_eq!(rep_def.chokes.len(), 1);
+    assert_eq!(rep_def.chokes[0].kind, ChokeKind::NarrowNeck);
+    assert_eq!(rep_def.chokes[0].required_width_nm, mm(0.4));
+
+    spec.pours[0].min_neck_nm = Some(250_000);
+    let mut ir_lower = BoardIr::from_spec(&spec).unwrap();
+    let rep_lower = fill_zones(&mut ir_lower);
+    assert!(rep_lower.chokes.is_empty(), "{:?}", rep_lower.chokes);
+    assert!(analyze_zone_chokes(&ir_lower).is_empty());
+
+    spec.pours[0].min_neck_nm = Some(0);
+    let mut ir_off = BoardIr::from_spec(&spec).unwrap();
+    let rep_off = fill_zones(&mut ir_off);
+    assert!(rep_off.chokes.is_empty(), "{:?}", rep_off.chokes);
+    assert!(analyze_zone_chokes(&ir_off).is_empty());
+
+    spec.pours[0].min_neck_nm = Some(-1);
+    assert!(BoardIr::from_spec(&spec).is_err());
+    ir_off.pours[0].min_neck_nm = Some(-10);
+    assert!(boardc::spec::validate_board_ir_pins(&ir_off, std::path::Path::new("x")).is_err());
 }

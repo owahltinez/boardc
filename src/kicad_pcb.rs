@@ -447,6 +447,7 @@ fn parse_board_zone(
             priority,
             clearance_nm,
             min_width_nm,
+            min_neck_nm: None,
             thermal_relief,
             thermal_gap_nm,
             thermal_spoke_nm,

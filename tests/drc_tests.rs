@@ -478,6 +478,7 @@ fn connectivity_through_filled_pour_and_via_and_open_net() {
             priority: 0,
             clearance_nm: None,
             min_width_nm: mm(0.2),
+            min_neck_nm: None,
             thermal_relief: true,
             thermal_gap_nm: mm(0.25),
             thermal_spoke_nm: mm(0.3),

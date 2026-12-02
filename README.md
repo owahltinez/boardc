@@ -104,6 +104,7 @@ pin_nets = { "1" = "VCC", "2" = "GND" }
 name = "GND_BOT"
 net = "GND"
 layer = "B.Cu"
+# min_neck_nm = 250000 # optional advisory narrow-neck threshold (0 disables; default 2x pour min_width_nm / net track width)
 outline = [
   { x = 0, y = 0 },
   { x = 30000000, y = 0 },

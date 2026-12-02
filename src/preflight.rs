@@ -18,7 +18,7 @@ use crate::erc::{ErcViolation, check_board_erc};
 use crate::geom::SpatialGrid;
 use crate::ir::{BoardIr, LayerKind, Pt, nm_to_um};
 use crate::route::{point_from_viahop as pt_from_viahop, to_viahop_board};
-use crate::zones::{ZoneChoke, analyze_zone_chokes, fill_zones};
+use crate::zones::{ChokeKind, ZoneChoke, analyze_zone_chokes, fill_zones};
 
 /// Dense BGA cluster summary emitted by `run_preflight`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -240,7 +240,7 @@ pub fn run_preflight(
 
     let ok = !vreport.stopped_early
         && layout_violations.is_empty()
-        && zone_chokes.is_empty()
+        && !zone_chokes.iter().any(|c| c.kind == ChokeKind::SplitPour)
         && sealed_pads.is_empty()
         && blocked_nets.is_empty()
         && fixed_violations.is_empty()

@@ -2,8 +2,8 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 use clipper2_rust::{
-    ClipType, EndType, FillRule, JoinType, Path64, Paths64, difference_64, inflate_paths_64,
-    intersect_64,
+    ClipType, EndType, FillRule, JoinType, Path64, Paths64, Point64, PointInPolygonResult, area,
+    difference_64, inflate_paths_64, intersect_64, point_in_polygon as clipper_point_in_polygon,
 };
 use serde::{Deserialize, Serialize};
 
@@ -114,7 +114,18 @@ fn build_spoke_rects(term: &Terminal, spec: &PourSpec) -> Vec<Path64> {
     ]
 }
 
-fn build_raw_pour(
+fn point_in_paths64(pt: Pt, paths: &Paths64) -> bool {
+    let p = Point64::new(pt.x, pt.y);
+    let mut winding = 0i32;
+    for path in paths {
+        if clipper_point_in_polygon(p, path) != PointInPolygonResult::IsOutside {
+            winding += if area(path) >= 0.0 { 1 } else { -1 };
+        }
+    }
+    winding > 0
+}
+
+fn build_pre_antipad_pour(
     spec: &PourSpec,
     board_region: &Paths64,
     higher_priority_on_layer: &[(&Paths64, &str, Nm)],
@@ -148,7 +159,7 @@ fn build_raw_pour(
         }
     }
     for obs in &scene.obstacles {
-        if obs.cleared_bbox.intersects(outline_bbox) {
+        if obs.kind == BlockerKind::Keepout && obs.cleared_bbox.intersects(outline_bbox) {
             clips.push(obs.cleared_poly.clone());
         }
     }
@@ -156,6 +167,27 @@ fn build_raw_pour(
         clipped
     } else {
         difference_64(&clipped, &clips, FillRule::NonZero)
+    }
+}
+
+fn subtract_non_keepout_obstacles(
+    pre_antipad: &Paths64,
+    scene: &LayerScene,
+    outline_bbox: BBoxNm,
+) -> Paths64 {
+    if pre_antipad.is_empty() {
+        return Paths64::new();
+    }
+    let clips: Paths64 = scene
+        .obstacles
+        .iter()
+        .filter(|obs| obs.kind != BlockerKind::Keepout && obs.cleared_bbox.intersects(outline_bbox))
+        .map(|obs| obs.cleared_poly.clone())
+        .collect();
+    if clips.is_empty() {
+        pre_antipad.clone()
+    } else {
+        difference_64(pre_antipad, &clips, FillRule::NonZero)
     }
 }
 
@@ -356,7 +388,7 @@ pub fn fill_zones(board: &mut BoardIr) -> ZoneReport {
                             .unwrap_or_else(|| board_ref.net_clearance(&spec.net));
                         let outline_bbox = BBoxNm::from_pts(&spec.outline);
                         let min_neck_width =
-                            (spec.min_width_nm * 2).max(board_ref.net_track_width(&spec.net) * 2);
+                            zone_chokes::effective_min_neck_width(board_ref, &spec.net, Some(spec));
                         let scene_margin = 500_000.max(min_neck_width + 150_000);
                         let scene_bbox =
                             (spec.outline.len() >= 3).then(|| outline_bbox.expand(scene_margin));
@@ -369,8 +401,15 @@ pub fn fill_zones(board: &mut BoardIr) -> ZoneReport {
                         );
                         let higher_refs: Vec<(&Paths64, &str, Nm)> =
                             higher.iter().map(|(p, n, c)| (p, n.as_str(), *c)).collect();
+                        let pre_antipad = build_pre_antipad_pour(
+                            spec,
+                            region_ref,
+                            &higher_refs,
+                            &scene,
+                            pour_clr,
+                        );
                         let p_raw =
-                            build_raw_pour(spec, region_ref, &higher_refs, &scene, pour_clr);
+                            subtract_non_keepout_obstacles(&pre_antipad, &scene, outline_bbox);
                         let all_polys =
                             apply_thermal_or_solid_polys(&p_raw, spec, &scene, outline_bbox);
 
@@ -407,7 +446,11 @@ pub fn fill_zones(board: &mut BoardIr) -> ZoneReport {
                         for (ti, term) in scene.terminals.iter().enumerate() {
                             if term_connected[ti] {
                                 connected_terminals += 1;
-                            } else if point_in_polygon(term.center, &outline_ccw) {
+                            } else if point_in_polygon(term.center, &outline_ccw)
+                                && !higher
+                                    .iter()
+                                    .any(|(claimed, _, _)| point_in_paths64(term.center, claimed))
+                            {
                                 unconnected_terminals += 1;
                             }
                         }
@@ -415,11 +458,28 @@ pub fn fill_zones(board: &mut BoardIr) -> ZoneReport {
                         let total_area_nm2: f64 = kept_polys.iter().map(pour_poly_area).sum();
                         let island_count = kept_polys.len();
 
-                        let mut layer_paths = Paths64::new();
-                        for p in &kept_polys {
-                            layer_paths.extend(pour_poly_to_paths64(p));
+                        if !kept_polys.is_empty() {
+                            let pre_polys = paths_to_pour_polys(&pre_antipad);
+                            let claimed: Paths64 = if pre_polys.len() <= 1 {
+                                pre_polys.iter().flat_map(pour_poly_to_paths64).collect()
+                            } else {
+                                let kept_paths: Paths64 =
+                                    kept_polys.iter().flat_map(pour_poly_to_paths64).collect();
+                                pre_polys
+                                    .iter()
+                                    .filter_map(|pp| {
+                                        let paths = pour_poly_to_paths64(pp);
+                                        (!intersect_64(&paths, &kept_paths, FillRule::NonZero)
+                                            .is_empty())
+                                        .then_some(paths)
+                                    })
+                                    .flatten()
+                                    .collect()
+                            };
+                            if !claimed.is_empty() {
+                                higher.push((claimed, spec.net.clone(), pour_clr));
+                            }
                         }
-                        higher.push((layer_paths, spec.net.clone(), pour_clr));
 
                         let filled = FilledPour {
                             net: spec.net.clone(),
@@ -429,7 +489,6 @@ pub fn fill_zones(board: &mut BoardIr) -> ZoneReport {
                         };
                         add_cutout_obstacles(board_ref, &mut scene.obstacles);
                         let chokes = zone_chokes::analyze_single_pour_chokes(
-                            board_ref,
                             &filled,
                             Some(spec),
                             &zone_chokes::PourChokeInput {
@@ -437,7 +496,7 @@ pub fn fill_zones(board: &mut BoardIr) -> ZoneReport {
                                 scene: &scene,
                                 indexed_islands: &kept_indexed,
                                 precomputed_island_terms: Some(&island_terms),
-                                min_neck_override: None,
+                                min_neck_width,
                             },
                         );
                         let summary = ZonePourSummary {
@@ -497,7 +556,7 @@ pub fn fill_zones(board: &mut BoardIr) -> ZoneReport {
 
 /// Detects split pours and narrow copper necks below threshold, naming blocking obstacles.
 pub fn analyze_zone_chokes(board: &BoardIr) -> Vec<ZoneChoke> {
-    zone_chokes::analyze_zone_chokes_with_min_neck(board, None)
+    zone_chokes::analyze_zone_chokes(board)
 }
 
 #[cfg(test)]

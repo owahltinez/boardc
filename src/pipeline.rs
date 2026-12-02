@@ -15,7 +15,8 @@ use crate::ir::{
     AutoRefdes, BgaShadowRule, BoardIr, CapProximityRule, Constraints, DesignRules, DiffPairRule,
     FilledPour, FootprintDef, Graphic, Keepout, LayerDef, LayerKind, MatchGroupRule, MaxLengthRule,
     MaxViasRule, MinViasRule, NetClass, NetDef, Nm, PadKind, Placement, PourSpec, Pt, Stackup,
-    Teardrop, TeardropConfig, Track, Via, ViaStitchSpec, fnv1a_128, safe_slug, save_board_json,
+    Teardrop, TeardropConfig, Track, Via, ViaStitchSpec, fnv1a_128, load_board_json, safe_slug,
+    save_board_json,
 };
 use crate::pipeline_repair::route_with_repair_and_zones;
 use crate::place::{
@@ -26,14 +27,14 @@ use crate::preflight::{
     PreflightBlockedNet, PreflightFixedViolation, PreflightSealedPad, PreflightSummary,
     run_preflight,
 };
-use crate::route::{RouteOptions, RouteSummary};
+use crate::route::{RouteOptions, RouteSummary, expand_diff_pair_only_nets};
 use crate::shapes::transform_pad_local_pt;
 use crate::stitch::{ViaStitchReport, stitch_vias};
 use crate::svg::write_board_svgs;
 use crate::teardrops::{TeardropReport, generate_teardrops};
-use crate::zones::{ZoneChoke, ZoneReport, fill_zones};
+use crate::zones::{ChokeKind, ZoneChoke, ZoneReport, fill_zones};
 
-const CACHE_SCHEMA: &str = "v21";
+const CACHE_SCHEMA: &str = "v22";
 static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Pipeline stage identifier in execution order.
@@ -324,6 +325,68 @@ struct RouteCache {
 struct RouteSeed {
     tracks: Vec<Track>,
     vias: Vec<Via>,
+}
+
+fn normalize_route_seed(
+    seed: RouteSeed,
+    board: &BoardIr,
+    ignored: &HashSet<String>,
+    targets: &HashSet<String>,
+    input_unlocked_nets: &HashSet<String>,
+) -> Option<RouteSeed> {
+    let valid_nets: HashSet<String> = board.all_net_names().into_iter().collect();
+    let valid_layers: HashSet<String> = board.copper_layer_names().into_iter().collect();
+    let keep_net = |net: &str| {
+        !net.is_empty()
+            && valid_nets.contains(net)
+            && !board.is_net_ignored(net, ignored)
+            && !board.net_in_filter(net, targets)
+            && !input_unlocked_nets.contains(net)
+    };
+    let tracks: Vec<Track> = seed
+        .tracks
+        .into_iter()
+        .filter(|t| !t.locked && keep_net(&t.net) && valid_layers.contains(&t.layer))
+        .collect();
+    let vias: Vec<Via> = seed
+        .vias
+        .into_iter()
+        .filter(|v| {
+            !v.locked
+                && keep_net(&v.net)
+                && (v.layers.0 == "*.Cu" || valid_layers.contains(&v.layers.0))
+                && (v.layers.1 == "*.Cu" || valid_layers.contains(&v.layers.1))
+        })
+        .collect();
+    (!tracks.is_empty() || !vias.is_empty()).then_some(RouteSeed { tracks, vias })
+}
+
+fn unrouted_non_target_nets(
+    board: &BoardIr,
+    ignored: &HashSet<String>,
+    targets: &HashSet<String>,
+    seed: Option<&RouteSeed>,
+) -> Vec<String> {
+    let mut routed: HashSet<&str> = HashSet::new();
+    routed.extend(board.pours.iter().map(|p| p.net.as_str()));
+    routed.extend(board.filled_pours.iter().map(|p| p.net.as_str()));
+    routed.extend(board.tracks.iter().map(|t| t.net.as_str()));
+    routed.extend(board.vias.iter().map(|v| v.net.as_str()));
+    if let Some(s) = seed {
+        routed.extend(s.tracks.iter().map(|t| t.net.as_str()));
+        routed.extend(s.vias.iter().map(|v| v.net.as_str()));
+    }
+    let mut missing: Vec<String> = crate::drc_cluster::routable_board_nets(board)
+        .into_iter()
+        .filter(|&net| {
+            !board.is_net_ignored(net, ignored)
+                && !board.net_in_filter(net, targets)
+                && !routed.contains(net)
+        })
+        .map(str::to_string)
+        .collect();
+    missing.sort();
+    missing
 }
 
 #[derive(Serialize)]
@@ -645,18 +708,69 @@ pub fn compile_board(mut board: BoardIr, cfg: &BuildOptions) -> Result<BuildRepo
     let seed_path = cfg
         .cache_dir
         .join(format!("route_seed_{base_route_key}.json"));
-    let has_unlocked =
-        board.tracks.iter().any(|t| !t.locked) || board.vias.iter().any(|v| !v.locked);
-    let loaded_seed = if eff_route_cfg.reroute_nets.is_some() && cfg.use_cache && !has_unlocked {
-        let fallback_0 = || {
-            (cfg.repair_passes > 0)
-                .then(|| route_key_for(&base_route_cfg, 0, None).ok())
-                .flatten()
-                .and_then(|k0| {
-                    load_cached::<RouteSeed>(&cfg.cache_dir.join(format!("route_seed_{k0}.json")))
-                })
-        };
-        load_cached::<RouteSeed>(&seed_path).or_else(fallback_0)
+    let expanded_targets = expand_diff_pair_only_nets(&board, eff_route_cfg.reroute_nets.clone());
+    let loaded_seed = if let Some(ref target_set) = expanded_targets {
+        let input_unlocked_nets: HashSet<String> = board
+            .tracks
+            .iter()
+            .filter(|t| !t.locked && !t.net.is_empty())
+            .map(|t| t.net.clone())
+            .chain(
+                board
+                    .vias
+                    .iter()
+                    .filter(|v| !v.locked && !v.net.is_empty())
+                    .map(|v| v.net.clone()),
+            )
+            .collect();
+        let from_out_board = cfg
+            .out_dir
+            .as_ref()
+            .map(|d| d.join(format!("{}.board.json", safe_slug(&board.name))))
+            .filter(|p| p.exists())
+            .and_then(|p| load_board_json(&p).ok())
+            .map(|prev| RouteSeed {
+                tracks: prev.tracks,
+                vias: prev.vias,
+            });
+        let raw_seed = from_out_board.or_else(|| {
+            if !cfg.use_cache {
+                return None;
+            }
+            let fallback_0 = || {
+                (cfg.repair_passes > 0)
+                    .then(|| route_key_for(&base_route_cfg, 0, None).ok())
+                    .flatten()
+                    .and_then(|k0| {
+                        load_cached::<RouteSeed>(
+                            &cfg.cache_dir.join(format!("route_seed_{k0}.json")),
+                        )
+                    })
+            };
+            load_cached::<RouteSeed>(&seed_path).or_else(fallback_0)
+        });
+        let normalized = raw_seed.and_then(|seed| {
+            normalize_route_seed(
+                seed,
+                &board,
+                &eff_route_cfg.ignored_nets,
+                target_set,
+                &input_unlocked_nets,
+            )
+        });
+        let missing = unrouted_non_target_nets(
+            &board,
+            &eff_route_cfg.ignored_nets,
+            target_set,
+            normalized.as_ref(),
+        );
+        if !missing.is_empty() {
+            return Err(format!(
+                "--reroute-nets requires an already-routed board or a prior build in --out-dir (no prior routes for non-target net(s): {})",
+                missing.join(", ")
+            ));
+        }
+        normalized
     } else {
         None
     };
@@ -670,8 +784,8 @@ pub fn compile_board(mut board: BoardIr, cfg: &BuildOptions) -> Result<BuildRepo
         &mut stages,
         || {
             if let Some(seed) = loaded_seed {
-                board.tracks = seed.tracks;
-                board.vias = seed.vias;
+                board.tracks.extend(seed.tracks);
+                board.vias.extend(seed.vias);
             }
             if !board.pours.is_empty() && cfg.repair_passes > 0 {
                 board.filled_pours.clear();
@@ -813,7 +927,10 @@ pub fn compile_board(mut board: BoardIr, cfg: &BuildOptions) -> Result<BuildRepo
         && pv_report.ok
         && erc_ok
         && route_summary.unconnected_pairs == 0
-        && zone_report.chokes.is_empty()
+        && !zone_report
+            .chokes
+            .iter()
+            .any(|c| c.kind == ChokeKind::SplitPour)
         && drc_report.passed;
 
     Ok(BuildReport {

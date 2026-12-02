@@ -925,6 +925,8 @@ pub struct PourSpec {
     pub clearance_nm: Option<Nm>,
     #[serde(default = "default_pour_min_width")]
     pub min_width_nm: Nm,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_neck_nm: Option<Nm>,
     #[serde(default = "default_true")]
     pub thermal_relief: bool,
     #[serde(default = "default_thermal_gap")]
@@ -945,6 +947,7 @@ impl Default for PourSpec {
             priority: 0,
             clearance_nm: None,
             min_width_nm: default_pour_min_width(),
+            min_neck_nm: None,
             thermal_relief: true,
             thermal_gap_nm: default_thermal_gap(),
             thermal_spoke_nm: default_thermal_spoke(),

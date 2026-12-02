@@ -181,6 +181,7 @@ fn build_2layer_top_bottom_board() -> BoardIr {
             priority: 0,
             clearance_nm: None,
             min_width_nm: mm(0.2),
+            min_neck_nm: None,
             thermal_relief: true,
             thermal_gap_nm: mm(0.25),
             thermal_spoke_nm: mm(0.3),
