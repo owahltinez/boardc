@@ -1,26 +1,21 @@
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::f64::consts::TAU;
+use std::fs::File;
 use std::io::BufReader;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use clipper2_rust::{ClipType, FillRule, Path64, Paths64, difference_64, union_64};
 use gerber_types::{
     Aperture, ApertureMacro, Command as GCmd, Coordinates, DCode, ExtendedCode, FunctionCode,
-    GCode, MacroBoolean, MacroContent, MacroDecimal, Operation, Polarity, Unit,
+    GCode, MacroBoolean, MacroContent, MacroDecimal, Operation, OutlinePrimitive, Polarity, Unit,
 };
 
-use crate::fab_drills::collect_drill_sections;
-use crate::fab_gerber::copper_gerber_filename;
-use crate::fab_job::verify_gbrjob;
-use crate::geom::{ensure_ccw, pts_to_path64};
-use crate::ir::{BBoxNm, BoardIr, Nm, Pt, mm, safe_slug};
+use crate::geom::{ensure_ccw, pts_to_path64, sin_cos_deg};
+use crate::ir::{BBoxNm, Nm, Pt};
 use crate::poly_index::IndexedPour;
 use crate::shapes::{capsule_poly, circle_poly, oval_poly, rect_poly};
-use crate::verify::{ConnectivityCheck, DrillCheck, GerberFileCheck};
-use crate::verify_excellon::{
-    GerberIsland, check_gerber_connectivity, match_drill_lists, match_slot_lists,
-    parse_excellon_file,
-};
+use crate::verify::GerberFileCheck;
+use crate::verify_excellon::GerberIsland;
 use crate::zone_scene::{boolean_op_to_pour_polys, paths_to_pour_polys};
 
 fn unit_scale_to_nm(unit: Option<Unit>) -> f64 {
@@ -44,34 +39,85 @@ fn mm_to_nm_scaled(v: f64, scale_nm: f64) -> Nm {
     (v * scale_nm).round() as Nm
 }
 
-fn aperture_half_extent(
+fn outline_local_pts(out: &OutlinePrimitive, scale_nm: f64) -> Vec<Pt> {
+    if matches!(out.exposure, MacroBoolean::Value(false)) {
+        return Vec::new();
+    }
+    let angle = match out.angle {
+        MacroDecimal::Value(a) if a.is_finite() => a,
+        MacroDecimal::Value(_) => return Vec::new(),
+        _ => 0.0,
+    };
+    let (s, c) = sin_cos_deg(angle);
+    let mut pts = Vec::with_capacity(out.points.len());
+    for (mx, my) in &out.points {
+        let (MacroDecimal::Value(x), MacroDecimal::Value(y)) = (mx, my) else {
+            return Vec::new();
+        };
+        if !x.is_finite() || !y.is_finite() {
+            return Vec::new();
+        }
+        pts.push(Pt::new(
+            mm_to_nm_scaled(x * c - y * s, scale_nm),
+            mm_to_nm_scaled(x * s + y * c, scale_nm),
+        ));
+    }
+    pts
+}
+
+fn aperture_local_bbox(
     ap: &Aperture,
     macros: &HashMap<String, ApertureMacro>,
     scale_nm: f64,
-) -> Nm {
+) -> Option<BBoxNm> {
     match ap {
-        Aperture::Circle(c) => mm_to_nm_scaled(c.diameter * 0.5, scale_nm),
-        Aperture::Rectangle(r) | Aperture::Obround(r) => {
-            mm_to_nm_scaled(r.x.max(r.y) * 0.5, scale_nm)
-        }
-        Aperture::Polygon(p) => mm_to_nm_scaled(p.diameter * 0.5, scale_nm),
-        Aperture::Macro(name, _) => {
-            let Some(am) = macros.get(name) else {
-                return 0;
-            };
-            let mut max_r: Nm = 0;
-            for item in &am.content {
-                if let MacroContent::Outline(out) = item {
-                    for (mx, my) in &out.points {
-                        if let (MacroDecimal::Value(x), MacroDecimal::Value(y)) = (mx, my) {
-                            max_r = max_r
-                                .max(mm_to_nm_scaled(*x, scale_nm).abs())
-                                .max(mm_to_nm_scaled(*y, scale_nm).abs());
-                        }
-                    }
-                }
+        Aperture::Circle(c) => {
+            if !c.diameter.is_finite() {
+                return None;
             }
-            max_r
+            let r = mm_to_nm_scaled(c.diameter * 0.5, scale_nm).max(0);
+            Some(BBoxNm::new(-r, -r, r, r))
+        }
+        Aperture::Rectangle(r) | Aperture::Obround(r) => {
+            if !r.x.is_finite() || !r.y.is_finite() {
+                return None;
+            }
+            let rx = mm_to_nm_scaled(r.x * 0.5, scale_nm).max(0);
+            let ry = mm_to_nm_scaled(r.y * 0.5, scale_nm).max(0);
+            Some(BBoxNm::new(-rx, -ry, rx, ry))
+        }
+        Aperture::Polygon(p) => {
+            let rot_deg = p.rotation.unwrap_or(0.0);
+            if !p.diameter.is_finite() || !rot_deg.is_finite() {
+                return None;
+            }
+            let n = (p.vertices as usize).clamp(3, 64);
+            let r = (p.diameter * 0.5).max(0.0);
+            let rot = rot_deg.to_radians();
+            (0..n)
+                .map(|k| {
+                    let theta = rot + TAU * (k as f64) / (n as f64);
+                    let (s, c) = theta.sin_cos();
+                    let pt = Pt::new(
+                        mm_to_nm_scaled(r * c, scale_nm),
+                        mm_to_nm_scaled(r * s, scale_nm),
+                    );
+                    BBoxNm::from_pt(pt, 0)
+                })
+                .reduce(BBoxNm::union)
+        }
+        Aperture::Macro(name, _) => {
+            let am = macros.get(name)?;
+            am.content
+                .iter()
+                .filter_map(|item| match item {
+                    MacroContent::Outline(out) => {
+                        let pts = outline_local_pts(out, scale_nm);
+                        (!pts.is_empty()).then(|| BBoxNm::from_pts(&pts))
+                    }
+                    _ => None,
+                })
+                .reduce(BBoxNm::union)
         }
     }
 }
@@ -104,26 +150,19 @@ fn flash_to_path64(
         Aperture::Polygon(p) => circle_poly(
             pt,
             mm_to_nm_scaled(p.diameter * 0.5, scale_nm).max(1),
-            (p.vertices as usize).max(3),
+            (p.vertices as usize).clamp(3, 64),
         ),
         Aperture::Macro(name, _) => {
             let am = macros.get(name)?;
-            let mut verts = Vec::new();
-            for item in &am.content {
-                if let MacroContent::Outline(out) = item {
-                    if matches!(out.exposure, MacroBoolean::Value(false)) {
-                        continue;
-                    }
-                    for (mx, my) in &out.points {
-                        if let (MacroDecimal::Value(x), MacroDecimal::Value(y)) = (mx, my) {
-                            verts.push(Pt::new(
-                                pt.x + mm_to_nm_scaled(*x, scale_nm),
-                                pt.y + mm_to_nm_scaled(*y, scale_nm),
-                            ));
-                        }
-                    }
-                    break;
+            let mut verts = am.content.iter().find_map(|item| match item {
+                MacroContent::Outline(out) => {
+                    let pts = outline_local_pts(out, scale_nm);
+                    (!pts.is_empty()).then_some(pts)
                 }
+                _ => None,
+            })?;
+            for p in &mut verts {
+                *p = Pt::new(pt.x.saturating_add(p.x), pt.y.saturating_add(p.y));
             }
             if verts.len() > 1 && verts.first() == verts.last() {
                 verts.pop();
@@ -161,8 +200,13 @@ fn stroke_to_path64(
     Some(pts_to_path64(&verts))
 }
 
-fn update_bbox(bbox: &mut Option<BBoxNm>, pt: Pt, margin: Nm) {
-    let b = BBoxNm::from_pt(pt, margin);
+fn update_bbox(bbox: &mut Option<BBoxNm>, pt: Pt, ext: BBoxNm) {
+    let b = BBoxNm::new(
+        pt.x.saturating_add(ext.min_x),
+        pt.y.saturating_add(ext.min_y),
+        pt.x.saturating_add(ext.max_x),
+        pt.y.saturating_add(ext.max_y),
+    );
     *bbox = Some(match *bbox {
         Some(prev) => prev.union(b),
         None => b,
@@ -205,24 +249,27 @@ fn flush_region_poly(
     region_pts: &mut Vec<Pt>,
     collect_copper: bool,
     polarity: Polarity,
+    bbox: &mut Option<BBoxNm>,
     dark_batch: &mut Paths64,
     clear_batch: &mut Paths64,
 ) {
-    if collect_copper && region_pts.len() >= 3 {
-        let mut poly = std::mem::take(region_pts);
-        if poly.first() == poly.last() {
-            poly.pop();
-        }
-        if poly.len() >= 3 {
-            ensure_ccw(&mut poly);
-            push_polarity(pts_to_path64(&poly), polarity, dark_batch, clear_batch);
-        }
-    } else {
-        region_pts.clear();
+    let mut poly = std::mem::take(region_pts);
+    if poly.first() == poly.last() {
+        poly.pop();
+    }
+    if poly.len() < 3 {
+        return;
+    }
+    if polarity == Polarity::Dark {
+        update_bbox(bbox, Pt::new(0, 0), BBoxNm::from_pts(&poly));
+    }
+    if collect_copper {
+        ensure_ccw(&mut poly);
+        push_polarity(pts_to_path64(&poly), polarity, dark_batch, clear_batch);
     }
 }
 
-fn parse_gerber_file(
+pub(crate) fn parse_gerber_file(
     path: &Path,
     layer_name: Option<&str>,
     collect_copper: bool,
@@ -276,6 +323,13 @@ fn parse_gerber_file(
     let mut apertures = doc.apertures.clone();
     let mut cur_pt = Pt::new(0, 0);
     let mut cur_ap: Option<i32> = None;
+    let mut cur_ext: Option<BBoxNm> = None;
+    let resolve_ext = |code: Option<i32>,
+                       apertures: &HashMap<i32, Aperture>,
+                       macros: &HashMap<String, ApertureMacro>| {
+        code.and_then(|c| apertures.get(&c))
+            .and_then(|ap| aperture_local_bbox(ap, macros, scale_nm))
+    };
     let mut polarity = Polarity::Dark;
     let mut in_region = false;
     let mut region_pts: Vec<Pt> = Vec::new();
@@ -289,9 +343,13 @@ fn parse_gerber_file(
         match cmd {
             GCmd::ExtendedCode(ExtendedCode::ApertureMacro(am)) => {
                 macros.insert(am.name.clone(), am.clone());
+                cur_ext = resolve_ext(cur_ap, &apertures, &macros);
             }
             GCmd::ExtendedCode(ExtendedCode::ApertureDefinition(def)) => {
                 apertures.insert(def.code, def.aperture.clone());
+                if cur_ap == Some(def.code) {
+                    cur_ext = resolve_ext(cur_ap, &apertures, &macros);
+                }
             }
             GCmd::ExtendedCode(ExtendedCode::LoadPolarity(pol)) => {
                 if *pol != polarity {
@@ -317,6 +375,7 @@ fn parse_gerber_file(
                         &mut region_pts,
                         collect_copper,
                         polarity,
+                        &mut bbox,
                         &mut dark_batch,
                         &mut clear_batch,
                     );
@@ -325,6 +384,7 @@ fn parse_gerber_file(
             }
             GCmd::FunctionCode(FunctionCode::DCode(DCode::SelectAperture(code))) => {
                 cur_ap = Some(*code);
+                cur_ext = resolve_ext(cur_ap, &apertures, &macros);
             }
             GCmd::FunctionCode(FunctionCode::DCode(DCode::Operation(op))) => match op {
                 Operation::Move(coords_opt) => {
@@ -336,12 +396,12 @@ fn parse_gerber_file(
                             &mut region_pts,
                             collect_copper,
                             polarity,
+                            &mut bbox,
                             &mut dark_batch,
                             &mut clear_batch,
                         );
                         region_pts.push(cur_pt);
                     }
-                    update_bbox(&mut bbox, cur_pt, 0);
                 }
                 Operation::Interpolate(coords_opt, _) => {
                     let prev = cur_pt;
@@ -349,17 +409,19 @@ fn parse_gerber_file(
                         cur_pt = coord_to_pt(c, cur_pt, scale_nm);
                     }
                     if in_region {
+                        if region_pts.is_empty() {
+                            region_pts.push(prev);
+                        }
                         if region_pts.last() != Some(&cur_pt) {
                             region_pts.push(cur_pt);
                         }
-                        update_bbox(&mut bbox, cur_pt, 0);
                     } else {
-                        let margin = cur_ap
-                            .and_then(|c| apertures.get(&c))
-                            .map(|ap| aperture_half_extent(ap, &macros, scale_nm))
-                            .unwrap_or(0);
-                        update_bbox(&mut bbox, prev, margin);
-                        update_bbox(&mut bbox, cur_pt, margin);
+                        if polarity == Polarity::Dark
+                            && let Some(ext) = cur_ext
+                        {
+                            update_bbox(&mut bbox, prev, ext);
+                            update_bbox(&mut bbox, cur_pt, ext);
+                        }
                         if collect_copper
                             && let Some(ap) = cur_ap.and_then(|c| apertures.get(&c))
                             && let Some(p) = stroke_to_path64(ap, prev, cur_pt, &macros, scale_nm)
@@ -372,11 +434,11 @@ fn parse_gerber_file(
                     if let Some(c) = coords_opt {
                         cur_pt = coord_to_pt(c, cur_pt, scale_nm);
                     }
-                    let margin = cur_ap
-                        .and_then(|c| apertures.get(&c))
-                        .map(|ap| aperture_half_extent(ap, &macros, scale_nm))
-                        .unwrap_or(0);
-                    update_bbox(&mut bbox, cur_pt, margin);
+                    if polarity == Polarity::Dark
+                        && let Some(ext) = cur_ext
+                    {
+                        update_bbox(&mut bbox, cur_pt, ext);
+                    }
                     if collect_copper
                         && let Some(ap) = cur_ap.and_then(|c| apertures.get(&c))
                         && let Some(p) = flash_to_path64(ap, cur_pt, &macros, scale_nm)
@@ -442,183 +504,120 @@ fn parse_gerber_file(
     )
 }
 
-fn copper_file_map(board: &BoardIr) -> Vec<(String, String)> {
-    let layers = board.copper_layer_names();
-    layers
-        .iter()
-        .enumerate()
-        .map(|(idx, name)| (name.clone(), copper_gerber_filename(name, idx, &layers)))
-        .collect()
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gerber_types::{Circle, CirclePrimitive, OutlinePrimitive, Polygon, Rectangular};
 
-pub(crate) fn verify_fab_outputs_impl(
-    board: &BoardIr,
-    fab_dir: &Path,
-) -> Result<(Vec<GerberFileCheck>, DrillCheck, ConnectivityCheck), String> {
-    if board.outline.len() < 3 {
-        return Err("board outline must have at least 3 vertices".into());
-    }
-    if !fab_dir.is_dir() {
-        return Err(format!(
-            "fab directory '{}' does not exist",
-            fab_dir.display()
-        ));
-    }
-    let outline_bbox = BBoxNm::from_pts(&board.outline);
-    let cu_layers = board.copper_layer_names();
-    let cu_map = copper_file_map(board);
-    let cu_by_fname: HashMap<String, String> = cu_map
-        .iter()
-        .map(|(layer, fname)| (fname.clone(), layer.clone()))
-        .collect();
-    let slug = safe_slug(&board.name);
-
-    for (_, fname) in &cu_map {
-        let p = fab_dir.join(fname);
-        if !p.exists() {
-            return Err(format!("missing copper Gerber '{}'", p.display()));
-        }
-    }
-    for req_file in [
-        "Edge_Cuts.gm1",
-        "F_Mask.gts",
-        "B_Mask.gbs",
-        "F_Paste.gtp",
-        "B_Paste.gbp",
-        "F_Silkscreen.gto",
-        "B_Silkscreen.gbo",
-    ] {
-        let p = fab_dir.join(req_file);
-        if !p.exists() {
-            return Err(format!("missing required fab Gerber '{}'", p.display()));
-        }
-    }
-    for req_csv in [format!("{slug}_bom.csv"), format!("{slug}_cpl.csv")] {
-        let p = fab_dir.join(&req_csv);
-        if !p.exists() {
-            return Err(format!("missing required assembly CSV '{}'", p.display()));
-        }
-    }
-    verify_gbrjob(
-        board,
-        &cu_layers,
-        fab_dir,
-        &fab_dir.join(format!("{slug}-job.gbrjob")),
-    )?;
-
-    let mut gerber_paths: Vec<PathBuf> = Vec::new();
-    for entry in fs::read_dir(fab_dir)
-        .map_err(|e| format!("failed to read fab dir '{}': {e}", fab_dir.display()))?
-    {
-        let path = entry.map_err(|e| e.to_string())?.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let is_gerber = matches!(
-            ext,
-            "gtl" | "gbl" | "gts" | "gbs" | "gtp" | "gbp" | "gto" | "gbo" | "gm1" | "gbr"
-        ) || (ext.starts_with('g')
-            && ext.len() >= 2
-            && ext[1..].chars().all(|c| c.is_ascii_digit()));
-        if is_gerber {
-            gerber_paths.push(path);
-        }
-    }
-    gerber_paths.sort();
-
-    let parsed_results: Vec<(GerberFileCheck, Vec<GerberIsland>)> = std::thread::scope(|s| {
-        let handles: Vec<_> = gerber_paths
-            .iter()
-            .map(|path| {
-                let cu_by_fname_ref = &cu_by_fname;
-                s.spawn(move || {
-                    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                    let cu_layer = cu_by_fname_ref.get(fname).map(String::as_str);
-                    // Edge_Cuts must match outline tightly; copper allows edge-mounted connectors (1mm); silk/mask allow overhang.
-                    let tol = if fname == "Edge_Cuts.gm1" {
-                        mm(0.1)
-                    } else if cu_layer.is_some() {
-                        mm(1.0)
-                    } else {
-                        mm(3.0)
-                    };
-                    parse_gerber_file(path, cu_layer, cu_layer.is_some(), outline_bbox, tol)
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("gerber verify worker panicked"))
-            .collect()
-    });
-    let mut checks = Vec::with_capacity(parsed_results.len());
-    let mut islands = Vec::new();
-    for (chk, mut layer_islands) in parsed_results {
-        checks.push(chk);
-        islands.append(&mut layer_islands);
-    }
-
-    let drill_sections = collect_drill_sections(board, &cu_layers);
-    let mut pth_expected = 0usize;
-    let mut pth_parsed = 0usize;
-    let mut pth_matched = 0usize;
-    let mut pth_mismatches = 0usize;
-    let mut npth_expected = 0usize;
-    let mut npth_parsed = 0usize;
-    let mut npth_matched = 0usize;
-    let mut npth_mismatches = 0usize;
-    let mut pth_groups = Vec::new();
-
-    for sec in &drill_sections {
-        let parsed = parse_excellon_file(&fab_dir.join(&sec.filename))?;
-        let exp_holes = sec.flat_holes();
-        let exp_slots = sec.flat_slots();
-        let (h_matched, h_mismatches) = match_drill_lists(&exp_holes, &parsed.holes, 2_000);
-        let (s_matched, s_mismatches) = match_slot_lists(&exp_slots, &parsed.slots, 2_000);
-        let exp_total = exp_holes.len() + exp_slots.len();
-        let parsed_total = parsed.holes.len() + parsed.slots.len();
-        let matched = h_matched + s_matched;
-        let mismatches = h_mismatches + s_mismatches;
-        if sec.plated {
-            pth_expected += exp_total;
-            pth_parsed += parsed_total;
-            pth_matched += matched;
-            pth_mismatches += mismatches;
-            let span_layers = match &sec.span {
-                None => cu_layers.clone(),
-                Some((l0, l1)) => {
-                    let i0 = cu_layers.iter().position(|l| l == l0);
-                    let i1 = cu_layers.iter().position(|l| l == l1);
-                    match (i0, i1) {
-                        (Some(a), Some(b)) => cu_layers[a.min(b)..=a.max(b)].to_vec(),
-                        _ => vec![l0.clone(), l1.clone()],
-                    }
-                }
-            };
-            pth_groups.push((span_layers, parsed));
-        } else {
-            npth_expected += exp_total;
-            npth_parsed += parsed_total;
-            npth_matched += matched;
-            npth_mismatches += mismatches;
+    fn outline(exposure: bool, angle: f64, pts: &[(f64, f64)]) -> OutlinePrimitive {
+        OutlinePrimitive {
+            exposure: MacroBoolean::Value(exposure),
+            points: pts
+                .iter()
+                .map(|&(x, y)| (MacroDecimal::Value(x), MacroDecimal::Value(y)))
+                .collect(),
+            angle: MacroDecimal::Value(angle),
         }
     }
 
-    let drill_check = DrillCheck {
-        passed: pth_mismatches == 0 && npth_mismatches == 0,
-        pth_expected,
-        pth_parsed,
-        pth_matched,
-        npth_expected,
-        npth_parsed,
-        npth_matched,
-        mismatches: pth_mismatches + npth_mismatches,
-    };
+    #[test]
+    fn aperture_local_bbox_covers_all_variants_and_all_clear_macro() {
+        let s = 1_000_000.0;
+        let none_map = HashMap::new();
+        assert_eq!(
+            aperture_local_bbox(&Aperture::Circle(Circle::new(2.5)), &none_map, s),
+            Some(BBoxNm::new(-1_250_000, -1_250_000, 1_250_000, 1_250_000))
+        );
+        assert_eq!(
+            aperture_local_bbox(&Aperture::Circle(Circle::new(f64::NAN)), &none_map, s),
+            None
+        );
+        assert_eq!(
+            aperture_local_bbox(
+                &Aperture::Rectangle(Rectangular::new(1.0, 4.0)),
+                &none_map,
+                s
+            ),
+            Some(BBoxNm::new(-500_000, -2_000_000, 500_000, 2_000_000))
+        );
+        assert_eq!(
+            aperture_local_bbox(&Aperture::Obround(Rectangular::new(3.0, 1.2)), &none_map, s),
+            Some(BBoxNm::new(-1_500_000, -600_000, 1_500_000, 600_000))
+        );
+        let d = (std::f64::consts::FRAC_1_SQRT_2 * s).round() as Nm;
+        assert_eq!(
+            aperture_local_bbox(
+                &Aperture::Polygon(Polygon::new(2.0, 4).with_rotation(45.0)),
+                &none_map,
+                s
+            ),
+            Some(BBoxNm::new(-d, -d, d, d))
+        );
 
-    let connectivity = check_gerber_connectivity(board, &islands, &pth_groups);
+        let mut macros = HashMap::new();
+        let am = ApertureMacro::new("M_ROT")
+            .add_content(outline(
+                false,
+                0.0,
+                &[(-10.0, -10.0), (10.0, 10.0), (-10.0, -10.0)],
+            ))
+            .add_content(outline(
+                true,
+                90.0,
+                &[
+                    (-0.5, -2.0),
+                    (0.5, -2.0),
+                    (0.5, 0.2),
+                    (-0.5, 0.2),
+                    (-0.5, -2.0),
+                ],
+            ))
+            .add_content(CirclePrimitive::new(MacroDecimal::Value(0.2)));
+        macros.insert("M_ROT".into(), am);
+        assert_eq!(
+            aperture_local_bbox(&Aperture::Macro("M_ROT".into(), None), &macros, s),
+            Some(BBoxNm::new(-200_000, -500_000, 2_000_000, 500_000))
+        );
+        macros.insert(
+            "M_CLEAR".into(),
+            ApertureMacro::new("M_CLEAR").add_content(outline(
+                false,
+                0.0,
+                &[(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, -1.0)],
+            )),
+        );
+        assert_eq!(
+            aperture_local_bbox(&Aperture::Macro("M_CLEAR".into(), None), &macros, s),
+            None
+        );
+    }
 
-    Ok((checks, drill_check, connectivity))
+    #[test]
+    fn parse_gerber_file_ignores_d02_move_and_clear_polarity_for_bbox() {
+        let dir = std::env::temp_dir().join(format!("boardc_vg_unit_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gbr = dir.join("polarity_move.gbr");
+        let content = concat!(
+            "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,1.0*%\n%LPD*%\nD10*\n",
+            "X2000000Y2000000D03*\nX50000000Y50000000D02*\n%LPC*%\n",
+            "X50000000Y50000000D03*\nG36*\nX40000000Y40000000D02*\n",
+            "X60000000Y40000000D01*\nX60000000Y60000000D01*\nX40000000Y40000000D01*\nG37*\n",
+            "%LPD*%\nG36*\nX3000000Y3000000D02*\n",
+            "X4000000Y3000000D01*\nX4000000Y4000000D01*\nX3000000Y3000000D01*\nG37*\nM02*\n",
+        );
+        std::fs::write(&gbr, content).unwrap();
+        let outline = BBoxNm::new(0, 0, 10_000_000, 10_000_000);
+        let (chk, islands) = parse_gerber_file(&gbr, Some("F.Cu"), false, outline, 0);
+        assert!(
+            chk.within_bounds,
+            "unexpected bounds error: {:?}",
+            chk.error
+        );
+        assert!(islands.is_empty());
+        assert_eq!(
+            chk.bbox_nm,
+            Some(BBoxNm::new(1_500_000, 1_500_000, 4_000_000, 4_000_000))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

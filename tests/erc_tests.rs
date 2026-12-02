@@ -1684,3 +1684,101 @@ fn erc_imports_libparts_pin_types_with_overrides_and_extra_pad_safety() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn issue66_ganged_same_component_drivers_pass_while_distinct_components_conflict() {
+    // 1. Ganged power_out and ganged out pins on U1 (and on an unnamed placement) pass ERC cleanly.
+    let ganged_toml = r#"
+name = "issue66_ganged"
+size_nm = [30000000, 20000000]
+
+[footprints.REG3]
+kind = "sot23"
+pin_count = 5
+
+[footprints.LOAD]
+kind = "sot23"
+pin_count = 3
+
+[[placements]]
+refdes = "U1"
+footprint = "REG3"
+pos = { x = 8000000, y = 10000000 }
+pin_nets = { "1" = "V3V3", "2" = "V3V3", "3" = "SIG", "4" = "SIG", "5" = "GND" }
+pin_types = { "1" = "power_out", "2" = "power_out", "3" = "out", "4" = "out", "5" = "power_in" }
+
+[[placements]]
+refdes = "U2"
+footprint = "LOAD"
+pos = { x = 20000000, y = 10000000 }
+pin_nets = { "1" = "V3V3", "2" = "SIG", "3" = "GND" }
+pin_types = { "1" = "power_in", "2" = "in", "3" = "power_out" }
+"#;
+    let ganged_ir = BoardIr::from_spec(&toml::from_str(ganged_toml).unwrap()).unwrap();
+    let rep = check_board_erc(&ganged_ir);
+    assert!(
+        rep.passed && rep.error_count == 0,
+        "ganged pins on same component must pass ERC: {:?}",
+        rep.violations
+    );
+
+    let mut single_unnamed = ganged_ir.clone();
+    single_unnamed.placements[0].refdes.clear();
+    let single_unnamed_rep = check_board_erc(&single_unnamed);
+    assert!(
+        single_unnamed_rep.passed && single_unnamed_rep.error_count == 0,
+        "ganged power_out/out pins on a single unnamed placement must pass: {:?}",
+        single_unnamed_rep.violations
+    );
+
+    // 2. Two distinct components driving the same net with power_out or out still trigger conflicts.
+    let mut distinct_ir = ganged_ir.clone();
+    distinct_ir.placements[1]
+        .pin_types
+        .insert("1".into(), PinType::PowerOut);
+    distinct_ir.placements[1]
+        .pin_types
+        .insert("2".into(), PinType::Out);
+    let distinct_rep = check_board_erc(&distinct_ir);
+    assert_eq!(distinct_rep.error_count, 2);
+    assert!(distinct_rep.violations.iter().any(|v| {
+        v.kind == ErcViolationKind::PowerOutputConflict
+            && v.net == "V3V3"
+            && v.pins == vec!["U1.1", "U1.2", "U2.1"]
+    }));
+    assert!(distinct_rep.violations.iter().any(|v| {
+        v.kind == ErcViolationKind::OutputConflict
+            && v.net == "SIG"
+            && v.pins == vec!["U1.3", "U1.4", "U2.2"]
+    }));
+
+    // 3. Two distinct unnamed placements (empty refdes) must NOT be treated as the same component.
+    let mut unnamed_ir = distinct_ir.clone();
+    unnamed_ir.placements[0].refdes.clear();
+    unnamed_ir.placements[1].refdes.clear();
+    let unnamed_rep = check_board_erc(&unnamed_ir);
+    assert_eq!(unnamed_rep.error_count, 2);
+    assert!(unnamed_rep.violations.iter().any(|v| {
+        v.kind == ErcViolationKind::PowerOutputConflict
+            && v.net == "V3V3"
+            && v.pins == vec!["<unnamed>.1", "<unnamed>.1", "<unnamed>.2"]
+    }));
+    assert!(unnamed_rep.violations.iter().any(|v| {
+        v.kind == ErcViolationKind::OutputConflict
+            && v.net == "SIG"
+            && v.pins == vec!["<unnamed>.2", "<unnamed>.3", "<unnamed>.4"]
+    }));
+
+    // 4. Cross-type driver conflicts on the same component (power_out vs out) still fail.
+    let mut cross_ir = ganged_ir;
+    cross_ir.placements[0]
+        .pin_types
+        .insert("2".into(), PinType::Out);
+    let cross_rep = check_board_erc(&cross_ir);
+    assert_eq!(cross_rep.error_count, 1);
+    assert!(cross_rep.violations.iter().any(|v| {
+        v.kind == ErcViolationKind::OutputConflict
+            && v.net == "V3V3"
+            && v.pins == vec!["U1.1", "U1.2"]
+    }));
+}

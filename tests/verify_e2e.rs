@@ -6,8 +6,8 @@ use std::process::Command;
 use boardc::drc::{ViolationKind, check_board_drc};
 use boardc::fab::{FabOptions, export_fab};
 use boardc::ir::{
-    BoardIr, BoardSpec, DesignRules, FootprintSpec, LayerDef, LayerKind, Placement, PourSpec, Pt,
-    Side, Track, mm, save_board_json,
+    BBoxNm, BoardIr, BoardSpec, DesignRules, FootprintSpec, LayerDef, LayerKind, PadDef, PadKind,
+    PadShape, Placement, PourSpec, Pt, Side, Track, mm, save_board_json,
 };
 use boardc::kicad_io::import_kicad_pcb;
 use boardc::pipeline::{BuildOptions, compile_board};
@@ -551,6 +551,222 @@ fn regression_verify_excellon_catches_plated_drill_short_beyond_2nm() {
         !fab_rep2.connectivity.shorts.is_empty(),
         "Excellon + Gerber connectivity verifier must catch via shorting into pour: {:?}",
         fab_rep2.connectivity
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn issue64_gbrjob_optional_dielectric_props_and_detailed_mismatch() {
+    let tmp = fresh_tmp_dir("issue64_gbrjob");
+    let fab_dir = tmp.join("fab");
+    let board = build_2layer_top_bottom_board();
+    let manifest = export_fab(&board, &fab_dir, &FabOptions::default()).unwrap();
+    let orig_text = fs::read_to_string(&manifest.gbrjob).unwrap();
+    let orig_doc: serde_json::Value = serde_json::from_str(&orig_text).unwrap();
+
+    // 1. emit_gbrjob still emits DielectricConstant and LossTangent.
+    assert!(orig_text.contains("\"DielectricConstant\""));
+    assert!(orig_text.contains("\"LossTangent\""));
+
+    let rewrite_diel = |base: &serde_json::Value,
+                        edit: &mut dyn FnMut(&mut serde_json::Map<String, serde_json::Value>)|
+     -> serde_json::Value {
+        let mut doc = base.clone();
+        for entry in doc["MaterialStackup"].as_array_mut().unwrap() {
+            if entry["Type"] == "Dielectric" {
+                edit(entry.as_object_mut().unwrap());
+            }
+        }
+        fs::write(
+            &manifest.gbrjob,
+            serde_json::to_string_pretty(&doc).unwrap(),
+        )
+        .unwrap();
+        doc
+    };
+
+    // 2. Omitting optional DielectricConstant and LossTangent (Ucamco convention) passes verify.
+    let omitted = rewrite_diel(&orig_doc, &mut |obj| {
+        obj.remove("DielectricConstant");
+        obj.remove("LossTangent");
+    });
+    let rep = verify_fab_outputs(&board, &fab_dir).unwrap();
+    assert!(
+        rep.passed,
+        "omitted optional dielectric keys must pass: {:?}",
+        rep.errors
+    );
+
+    // 3. Disagreeing DielectricConstant reports index, field, expected, and actual values.
+    rewrite_diel(&orig_doc, &mut |obj| {
+        obj.insert("DielectricConstant".into(), serde_json::json!(6.25));
+    });
+    let err_er = verify_fab_outputs(&board, &fab_dir).unwrap_err();
+    assert!(
+        err_er.contains("dielectric[0].DielectricConstant")
+            && err_er.contains("expected 4.5")
+            && err_er.contains("6.25"),
+        "unexpected er mismatch error: {err_er}"
+    );
+
+    // 4. Present non-number (null / string) LossTangent fails with detailed type error.
+    rewrite_diel(&omitted, &mut |obj| {
+        obj.insert("LossTangent".into(), serde_json::Value::Null);
+    });
+    let err_lt = verify_fab_outputs(&board, &fab_dir).unwrap_err();
+    assert!(
+        err_lt.contains("dielectric[0].LossTangent") && err_lt.contains("invalid type"),
+        "unexpected loss tangent type error: {err_lt}"
+    );
+
+    // 5. Missing required Thickness fails with detailed field error.
+    rewrite_diel(&omitted, &mut |obj| {
+        obj.remove("Thickness");
+    });
+    let err_thick = verify_fab_outputs(&board, &fab_dir).unwrap_err();
+    assert!(
+        err_thick.contains("dielectric[0].Thickness") && err_thick.contains("missing"),
+        "unexpected missing thickness error: {err_thick}"
+    );
+
+    // 6. Wrong dielectric count fails with expected vs actual counts.
+    let mut bad_count = omitted;
+    bad_count["MaterialStackup"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|e| e["Type"] != "Dielectric");
+    fs::write(&manifest.gbrjob, serde_json::to_string(&bad_count).unwrap()).unwrap();
+    let err_cnt = verify_fab_outputs(&board, &fab_dir).unwrap_err();
+    assert!(
+        err_cnt.contains("count mismatch") && err_cnt.contains("expected 1, got 0"),
+        "unexpected count mismatch error: {err_cnt}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn issue78_exact_asymmetric_poly_and_rect_gerber_bbox() {
+    let tmp = fresh_tmp_dir("issue78_bbox");
+    let make_board = |name: &str, verts: Vec<Pt>| {
+        let pad = PadDef {
+            name: "1".into(),
+            kind: PadKind::Smd,
+            shape: PadShape::Poly { verts },
+            pos: Pt::new(0, 0),
+            rot_deg: 0.0,
+            drill_nm: None,
+            drill_size_nm: None,
+            layers: vec!["F.Cu".into(), "F.Mask".into()],
+            mask_margin_nm: None,
+            paste_margin_nm: None,
+        };
+        let spec = BoardSpec {
+            name: name.into(),
+            size_nm: Some([mm(10.0), mm(10.0)]),
+            layers: vec![
+                layer("F.Cu", LayerKind::Signal, Some(Side::Top)),
+                layer("B.Cu", LayerKind::Signal, Some(Side::Bottom)),
+            ],
+            footprints: BTreeMap::from([(
+                "ASYM".into(),
+                FootprintSpec::Custom {
+                    pads: vec![pad],
+                    courtyard: vec![],
+                    graphics: vec![],
+                    keepouts: vec![],
+                    models: vec![],
+                    pin_types: BTreeMap::new(),
+                    pin_names: BTreeMap::new(),
+                    height_nm: None,
+                },
+            )]),
+            placements: vec![Placement {
+                refdes: "U1".into(),
+                footprint: "ASYM".into(),
+                pos: Pt::new(5_000_000, 9_000_000),
+                locked: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        BoardIr::from_spec(&spec).unwrap()
+    };
+
+    // 1. Asymmetric rectangular PadShape::Poly (emits Aperture::Rectangle) near top edge.
+    let fab_rect = tmp.join("fab_rect");
+    let rect_board = make_board(
+        "issue78_rect",
+        vec![
+            Pt::new(-500_000, -2_000_000),
+            Pt::new(500_000, -2_000_000),
+            Pt::new(500_000, 200_000),
+            Pt::new(-500_000, 200_000),
+        ],
+    );
+    export_fab(&rect_board, &fab_rect, &FabOptions::default()).unwrap();
+    let rep_rect = verify_fab_outputs(&rect_board, &fab_rect).unwrap();
+    assert!(
+        rep_rect.passed,
+        "expected exact rect bbox within bounds: {:?}",
+        rep_rect.errors
+    );
+    let f_cu_rect = rep_rect
+        .gerber_files
+        .iter()
+        .find(|g| g.file.file_name().and_then(|s| s.to_str()) == Some("F_Cu.gtl"))
+        .expect("missing F_Cu.gtl check");
+    assert!(f_cu_rect.within_bounds);
+    assert_eq!(
+        f_cu_rect.bbox_nm,
+        Some(BBoxNm::new(4_500_000, 7_000_000, 5_500_000, 9_200_000))
+    );
+    let f_mask_rect = rep_rect
+        .gerber_files
+        .iter()
+        .find(|g| g.file.file_name().and_then(|s| s.to_str()) == Some("F_Mask.gts"))
+        .expect("missing F_Mask.gts check");
+    assert_eq!(
+        f_mask_rect.bbox_nm,
+        Some(BBoxNm::new(4_450_000, 6_950_000, 5_550_000, 9_250_000))
+    );
+
+    // 2. Non-rectangular 5-vertex L-shaped PadShape::Poly near top edge exercises %AM outline macro on F_Cu.gtl.
+    let fab_poly = tmp.join("fab_poly");
+    let poly_board = make_board(
+        "issue78_poly",
+        vec![
+            Pt::new(-600_000, -2_000_000),
+            Pt::new(600_000, -2_000_000),
+            Pt::new(600_000, -500_000),
+            Pt::new(100_000, -500_000),
+            Pt::new(100_000, 300_000),
+            Pt::new(-600_000, 300_000),
+        ],
+    );
+    export_fab(&poly_board, &fab_poly, &FabOptions::default()).unwrap();
+    assert!(
+        fs::read_to_string(fab_poly.join("F_Cu.gtl"))
+            .unwrap()
+            .contains("%AM"),
+        "non-rectangular PadShape::Poly must emit %AM outline macro in F_Cu.gtl"
+    );
+    let rep_poly = verify_fab_outputs(&poly_board, &fab_poly).unwrap();
+    assert!(
+        rep_poly.passed,
+        "expected exact %AM poly bbox within bounds: {:?}",
+        rep_poly.errors
+    );
+    let f_cu_poly = rep_poly
+        .gerber_files
+        .iter()
+        .find(|g| g.file.file_name().and_then(|s| s.to_str()) == Some("F_Cu.gtl"))
+        .expect("missing F_Cu.gtl check");
+    assert!(f_cu_poly.within_bounds);
+    assert_eq!(
+        f_cu_poly.bbox_nm,
+        Some(BBoxNm::new(4_400_000, 7_000_000, 5_600_000, 9_300_000))
     );
 
     let _ = fs::remove_dir_all(&tmp);

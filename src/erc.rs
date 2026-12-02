@@ -45,9 +45,15 @@ pub struct ErcReport {
 }
 
 struct LogicalPin {
+    pl_idx: usize,
     label: String,
     pin_type: Option<PinType>,
     pos_nm: Pt,
+}
+
+fn has_multiple_components(pins: &[&LogicalPin]) -> bool {
+    pins.first()
+        .is_some_and(|first| pins.iter().any(|p| p.pl_idx != first.pl_idx))
 }
 
 fn push_group<'a>(
@@ -143,7 +149,7 @@ pub fn check_board_erc(board: &BoardIr) -> ErcReport {
         .filter(|s| !s.trim().is_empty())
         .collect();
 
-    for pl in &board.placements {
+    for (pl_idx, pl) in board.placements.iter().enumerate() {
         let Some(fp) = board.footprints.get(&pl.footprint) else {
             continue;
         };
@@ -188,6 +194,7 @@ pub fn check_board_erc(board: &BoardIr) -> ErcReport {
                     let pos_nm = transform_pad_local_pt(Pt::new(0, 0), pad, pl);
                     let label = format!("{refdes}.{pin_name}");
                     net_pins.entry(net_name).or_default().push(LogicalPin {
+                        pl_idx,
                         label,
                         pin_type,
                         pos_nm,
@@ -295,7 +302,7 @@ pub fn check_board_erc(board: &BoardIr) -> ErcReport {
             }
         }
 
-        if power_outs.len() >= 2 {
+        if has_multiple_components(&power_outs) {
             push_group(
                 &mut violations,
                 ErcViolationKind::PowerOutputConflict,
@@ -337,7 +344,7 @@ pub fn check_board_erc(board: &BoardIr) -> ErcReport {
             );
         } else {
             // Push-pull out conflicts with open_collector/open_emitter; open_collector conflicts with open_emitter (crowbar short).
-            let has_out_conflict = outs.len() >= 2
+            let has_out_conflict = has_multiple_components(&outs)
                 || (!outs.is_empty() && (!open_collectors.is_empty() || !open_emitters.is_empty()))
                 || (!open_collectors.is_empty() && !open_emitters.is_empty());
             if has_out_conflict {

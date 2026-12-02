@@ -167,6 +167,29 @@ pub(crate) fn emit_gbrjob(
         .map_err(|e| format!("failed to write Gerber job '{}': {e}", out_path.display()))
 }
 
+fn check_diel_field(
+    entry: &serde_json::Value,
+    idx: usize,
+    field: &str,
+    expected: f64,
+    required: bool,
+    job_path: &Path,
+) -> Result<(), String> {
+    let reason = match entry.get(field) {
+        None if !required => return Ok(()),
+        None => format!("missing (expected {expected})"),
+        Some(val) => match val.as_f64() {
+            Some(actual) if (actual - expected).abs() <= 1e-4 => return Ok(()),
+            Some(actual) => format!("mismatch (expected {expected}, got {actual})"),
+            None => format!("invalid type (expected {expected}, got {val})"),
+        },
+    };
+    Err(format!(
+        "Gerber job '{}' MaterialStackup dielectric[{idx}].{field} {reason}",
+        job_path.display()
+    ))
+}
+
 pub(crate) fn verify_gbrjob(
     board: &BoardIr,
     cu_layers: &[String],
@@ -265,23 +288,18 @@ pub(crate) fn verify_gbrjob(
         .iter()
         .filter(|e| e["Type"] == "Dielectric")
         .collect();
-    if diel_entries.len() != exp_diel.len()
-        || diel_entries.iter().enumerate().any(|(i, e)| {
-            !e["Thickness"]
-                .as_f64()
-                .is_some_and(|g| (g - nm_to_mm(exp_diel[i])).abs() <= 1e-4)
-                || !e["DielectricConstant"]
-                    .as_f64()
-                    .is_some_and(|g| (g - exp_er[i]).abs() <= 1e-4)
-                || !e["LossTangent"]
-                    .as_f64()
-                    .is_some_and(|g| (g - exp_tan_d[i]).abs() <= 1e-4)
-        })
-    {
+    if diel_entries.len() != exp_diel.len() {
         return Err(format!(
-            "Gerber job '{}' MaterialStackup dielectric mismatch",
-            job_path.display()
+            "Gerber job '{}' MaterialStackup dielectric count mismatch (expected {}, got {})",
+            job_path.display(),
+            exp_diel.len(),
+            diel_entries.len()
         ));
+    }
+    for (i, e) in diel_entries.iter().enumerate() {
+        check_diel_field(e, i, "Thickness", nm_to_mm(exp_diel[i]), true, job_path)?;
+        check_diel_field(e, i, "DielectricConstant", exp_er[i], false, job_path)?;
+        check_diel_field(e, i, "LossTangent", exp_tan_d[i], false, job_path)?;
     }
     Ok(())
 }
