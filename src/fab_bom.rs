@@ -6,7 +6,7 @@ use std::path::Path;
 use crate::fab::FabOptions;
 use crate::ir::{
     AssemblyPreset, BBoxNm, BoardIr, BomColumnSpec, BomField, CplColumnSpec, CplField, FabConfig,
-    Nm, PadKind, Placement, Side, nm_to_mm,
+    FootprintDef, Nm, PadKind, PadShape, Placement, Side, nm_to_mm,
 };
 use crate::shapes::fp_pads_local_bbox;
 
@@ -163,6 +163,9 @@ pub(crate) fn resolve_fab_config(board: &BoardIr, cfg: &FabOptions) -> FabConfig
         cpl_columns,
         bom_include_dnp: cfg.bom_include_dnp.unwrap_or(board.fab.bom_include_dnp),
         cpl_include_dnp: cfg.cpl_include_dnp.unwrap_or(board.fab.cpl_include_dnp),
+        cpl_preset_offsets: cfg
+            .cpl_preset_offsets
+            .unwrap_or(board.fab.cpl_preset_offsets),
     }
 }
 
@@ -326,22 +329,48 @@ pub(crate) fn emit_bom_csv_with(
     fs::write(path, out).map_err(|e| format!("failed to write BOM '{}': {e}", path.display()))
 }
 
-pub(crate) fn placement_cpl_rotation_deg(pl: &Placement) -> f64 {
+fn is_boardc_sot23_3(fp: &FootprintDef) -> bool {
+    if fp.pads.len() != 3 {
+        return false;
+    }
+    let expected_shape = PadShape::RoundRect {
+        width: 800_000,
+        height: 1_000_000,
+        corner_radius: 75_000,
+    };
+    let mut seen = 0u8;
+    for pad in &fp.pads {
+        if pad.kind != PadKind::Smd || pad.rot_deg != 0.0 || pad.shape != expected_shape {
+            return false;
+        }
+        seen |= match (pad.name.as_str(), pad.pos.x, pad.pos.y) {
+            ("1", -950_000, -1_100_000) => 0b001,
+            ("2", 950_000, -1_100_000) => 0b010,
+            ("3", 0, 1_100_000) => 0b100,
+            _ => return false,
+        };
+    }
+    seen == 0b111
+}
+
+pub(crate) fn placement_cpl_rotation_deg(pl: &Placement, preset_offset_deg: f64) -> f64 {
     let base_rot = match pl.side {
         Side::Top => pl.rot_deg,
         Side::Bottom => (180.0 - pl.rot_deg).rem_euclid(360.0),
     };
-    (base_rot + pl.cpl_rotation_offset_deg).rem_euclid(360.0)
+    (base_rot + preset_offset_deg + pl.cpl_rotation_offset_deg).rem_euclid(360.0)
 }
 
-fn render_cpl_csv_with(board: &BoardIr, cols: &[CplColumnSpec], include_dnp: bool) -> String {
+fn render_cpl_csv_with(board: &BoardIr, fab: &FabConfig) -> Result<String, String> {
+    let cols = &fab.cpl_columns;
     let mut active: Vec<&Placement> = board
         .placements
         .iter()
-        .filter(|p| !p.exclude_from_pos && (include_dnp || !p.dnp))
+        .filter(|p| !p.exclude_from_pos && (fab.cpl_include_dnp || !p.dnp))
         .collect();
     active.sort_by(|a, b| a.refdes.cmp(&b.refdes));
 
+    let apply_jlcpcb_offsets = fab.cpl_preset_offsets && fab.cpl_preset == AssemblyPreset::Jlcpcb;
     let needs_size = cols.iter().any(|c| {
         matches!(
             c.field,
@@ -354,7 +383,23 @@ fn render_cpl_csv_with(board: &BoardIr, cols: &[CplColumnSpec], include_dnp: boo
     write_csv_header(&mut out, cols.iter().map(|c| c.header.trim()));
 
     for pl in active {
-        let rot = placement_cpl_rotation_deg(pl);
+        if !pl.rot_deg.is_finite() || !pl.cpl_rotation_offset_deg.is_finite() {
+            return Err(format!(
+                "placement '{}' has non-finite rotation or CPL offset",
+                pl.refdes
+            ));
+        }
+        let preset_offset = if apply_jlcpcb_offsets
+            && board
+                .footprints
+                .get(&pl.footprint)
+                .is_some_and(is_boardc_sot23_3)
+        {
+            270.0
+        } else {
+            0.0
+        };
+        let rot = placement_cpl_rotation_deg(pl, preset_offset);
         let (w_nm, h_nm) = if needs_size {
             *size_cache
                 .entry(pl.footprint.as_str())
@@ -422,15 +467,14 @@ fn render_cpl_csv_with(board: &BoardIr, cols: &[CplColumnSpec], include_dnp: boo
         }
         out.push('\n');
     }
-    out
+    Ok(out)
 }
 
 pub(crate) fn emit_cpl_csv_with(
     board: &BoardIr,
     path: &Path,
-    cols: &[CplColumnSpec],
-    include_dnp: bool,
+    fab: &FabConfig,
 ) -> Result<(), String> {
-    let out = render_cpl_csv_with(board, cols, include_dnp);
+    let out = render_cpl_csv_with(board, fab)?;
     fs::write(path, out).map_err(|e| format!("failed to write CPL '{}': {e}", path.display()))
 }

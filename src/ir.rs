@@ -455,6 +455,8 @@ pub struct FabConfig {
     pub bom_include_dnp: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cpl_include_dnp: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cpl_preset_offsets: bool,
 }
 
 impl Default for FabConfig {
@@ -468,6 +470,7 @@ impl Default for FabConfig {
             cpl_columns: Vec::new(),
             bom_include_dnp: false,
             cpl_include_dnp: false,
+            cpl_preset_offsets: false,
         }
     }
 }

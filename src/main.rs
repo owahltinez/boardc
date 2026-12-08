@@ -384,6 +384,12 @@ enum Command {
         /// CPL CSV column preset (jlcpcb, pcbway, macrofab, ipc).
         #[arg(long, value_enum)]
         cpl_format: Option<AssemblyPresetArg>,
+        /// Apply known footprint rotation offsets for the active CPL preset (e.g. JLCPCB SOT-23-3).
+        #[arg(long, conflicts_with = "no_cpl_preset_offsets")]
+        cpl_preset_offsets: bool,
+        /// Disable preset-specific CPL footprint rotation offsets even if enabled in [fab].
+        #[arg(long)]
+        no_cpl_preset_offsets: bool,
         #[arg(long)]
         json: bool,
     },
@@ -1039,6 +1045,8 @@ fn run(cli: Cli) -> Result<(), String> {
             ipc2581,
             bom_format,
             cpl_format,
+            cpl_preset_offsets,
+            no_cpl_preset_offsets,
             json,
         } => {
             let ir = load_board_input(&input)?;
@@ -1046,6 +1054,13 @@ fn run(cli: Cli) -> Result<(), String> {
                 Some(AutoRefdes::Off)
             } else {
                 auto_refdes.map(Into::into)
+            };
+            let resolved_cpl_preset_offsets = if cpl_preset_offsets {
+                Some(true)
+            } else if no_cpl_preset_offsets {
+                Some(false)
+            } else {
+                None
             };
             let manifest = export_fab(
                 &ir,
@@ -1061,6 +1076,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     ipc2581,
                     bom_preset: bom_format.map(Into::into),
                     cpl_preset: cpl_format.map(Into::into),
+                    cpl_preset_offsets: resolved_cpl_preset_offsets,
                     auto_refdes: resolved_auto_refdes,
                     refdes_stroke_nm,
                     ..Default::default()

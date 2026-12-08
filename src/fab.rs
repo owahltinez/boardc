@@ -49,6 +49,8 @@ pub struct FabOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpl_include_dnp: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpl_preset_offsets: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_refdes: Option<AutoRefdes>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refdes_stroke_nm: Option<Nm>,
@@ -71,6 +73,7 @@ impl Default for FabOptions {
             cpl_columns: None,
             bom_include_dnp: None,
             cpl_include_dnp: None,
+            cpl_preset_offsets: None,
             auto_refdes: None,
             refdes_stroke_nm: None,
         }
@@ -245,7 +248,7 @@ pub fn export_fab(
             drill_files.push(path);
         }
         emit_bom_csv_with(board, &bom_csv, &fab.bom_columns, fab.bom_include_dnp)?;
-        emit_cpl_csv_with(board, &cpl_csv, &fab.cpl_columns, fab.cpl_include_dnp)?;
+        emit_cpl_csv_with(board, &cpl_csv, &fab)?;
         emit_gbrjob(board, &cu_layers, &gbrjob)?;
 
         if cfg.drill_map {

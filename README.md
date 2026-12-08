@@ -54,7 +54,7 @@ boardc teardrops <INPUT> [-o <OUT_BOARD_JSON>] [--length-ratio <F>] [--width-rat
 boardc erc <INPUT> [--json]
 boardc drc <INPUT> [--json]
 boardc impedance <INPUT> [--layer <LAYER>] [--ref-layer <L1,L2>] [--net <NET>|--class <CLASS>|--diff-pair <NAME>] [--width-nm <NM>|--width-mm <MM>] [--gap-nm <NM>|--gap-mm <MM>] [--target-ohm <OHM>] [--diff] [--json]
-boardc fab <INPUT> -o <FAB_DIR> [--no-clip-silk] [--no-auto-refdes] [--auto-refdes rotate|upright|off] [--refdes-stroke-nm <NM>] [--bom-format jlcpcb|pcbway|macrofab|ipc] [--cpl-format jlcpcb|pcbway|macrofab|ipc] [--zip] [--ipc356] [--ipc2581] [--step] [--json]
+boardc fab <INPUT> -o <FAB_DIR> [--no-clip-silk] [--no-auto-refdes] [--auto-refdes rotate|upright|off] [--refdes-stroke-nm <NM>] [--bom-format jlcpcb|pcbway|macrofab|ipc] [--cpl-format jlcpcb|pcbway|macrofab|ipc] [--cpl-preset-offsets|--no-cpl-preset-offsets] [--zip] [--ipc356] [--ipc2581] [--step] [--json]
 boardc panel <INPUT> [-o <OUT_BOARD_JSON>] [--rows 2] [--cols 2] [--mode vscore|tabs] [--spacing-mm <MM>] [--rail-mm 5.0] [--rail-sides top-bottom|left-right|all|none] [--tab-width-mm 4.0] [--tabs-per-edge 2] [--mouse-bite-drill-mm 0.5] [--mouse-bite-pitch-mm 0.8] [--tooling-hole-mm 2.0] [--no-tooling-holes] [--no-fiducials] [--json]
 boardc step <INPUT> -o <OUT_STEP> [--no-drills] [--vias] [--include-dnp] [--default-height-mm <MM>] [--json]
 boardc svg <INPUT> -o <OUT_SVG_OR_DIR> [--view top|bottom|assembly-top|assembly-bottom|drill-map|schematic] [--layer <LAYER>] [--no-hotspots]
