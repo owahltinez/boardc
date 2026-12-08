@@ -2718,6 +2718,7 @@ fn diff_pair_current_voltage_and_npth_tuning_match_drc() {
                 max_skew_nm: Some(um(500.0)),
                 target_zdiff_ohm: None,
                 zdiff_tolerance_pct: None,
+                layers: Vec::new(),
                 ref_layers: Vec::new(),
                 check_ref_plane: false,
             }],

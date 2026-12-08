@@ -11,6 +11,8 @@ mod drc_impedance;
 mod drc_layout;
 mod drc_mask;
 mod drc_mask_bridge;
+mod drc_plane_split;
+mod drc_plane_split_hops;
 mod drc_rules;
 mod drc_scene;
 mod drc_silk;

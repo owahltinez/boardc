@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use boardc::drc::{Severity, check_board_drc};
 use boardc::erc::check_board_erc;
 use boardc::fab::{AssemblyPreset, FabOptions, export_fab};
-use boardc::impedance::{ImpedanceResult, resolve_layer_geometry};
+use boardc::impedance::{ImpedanceResult, effective_rule_refs, resolve_layer_geometry};
 use boardc::ir::{
     AutoRefdes, BoardIr, BoardSpec, Constraints, FootprintSpec, LayerDef, LayerKind, MaxLengthRule,
     Nm, Placement, PourSpec, Pt, Side, ViaStitchMode, ViaStitchSpec, load_spec_file, mm, nm_to_mm,
@@ -1611,7 +1611,7 @@ fn run_impedance_cmd(args: ImpedanceArgs) -> Result<(), String> {
         }
     }
 
-    let (def_w, def_g, dp_target, dp_refs) = if let Some(ref dp_name) = args.diff_pair {
+    let (def_w, def_g, dp_target, dp_refs, dp_layers) = if let Some(ref dp_name) = args.diff_pair {
         let rule = ir
             .constraints
             .diff_pairs
@@ -1623,6 +1623,7 @@ fn run_impedance_cmd(args: ImpedanceArgs) -> Result<(), String> {
             ir.diff_pair_gap_nm(rule),
             rule.target_zdiff_ohm,
             rule.ref_layers.clone(),
+            rule.layers.clone(),
         )
     } else if let Some(ref net_name) = args.net {
         let dp_match = ir
@@ -1650,7 +1651,7 @@ fn run_impedance_cmd(args: ImpedanceArgs) -> Result<(), String> {
         } else {
             (ir.net_track_width(net_name), ir.net_clearance(net_name))
         };
-        (w, g, None, Vec::new())
+        (w, g, None, Vec::new(), Vec::new())
     } else if let Some(ref cls_name) = args.class {
         let nc = ir
             .net_classes
@@ -1665,6 +1666,7 @@ fn run_impedance_cmd(args: ImpedanceArgs) -> Result<(), String> {
             nc.diff_pair_gap_nm.unwrap_or(nc.clearance_nm),
             None,
             Vec::new(),
+            Vec::new(),
         )
     } else {
         (
@@ -1672,16 +1674,18 @@ fn run_impedance_cmd(args: ImpedanceArgs) -> Result<(), String> {
             ir.rules.clearance_nm,
             None,
             Vec::new(),
+            Vec::new(),
         )
     };
 
     let eff_w = explicit_w.unwrap_or(def_w);
     let eff_g = explicit_g.unwrap_or(def_g);
     let eff_target = args.target_ohm.or(dp_target);
-    let eff_refs = if args.ref_layer.is_empty() {
-        dp_refs
-    } else {
+    let cli_refs_given = !args.ref_layer.is_empty();
+    let eff_refs = if cli_refs_given {
         args.ref_layer
+    } else {
+        dp_refs
     };
 
     let cu_names = ir.copper_layer_names();
@@ -1690,11 +1694,23 @@ fn run_impedance_cmd(args: ImpedanceArgs) -> Result<(), String> {
             return Err(format!("unknown reference layer '{rl}'"));
         }
     }
+    let unscoped_multi_layer = !cli_refs_given && dp_layers.is_empty();
     let target_layers: Vec<String> = if let Some(l) = args.layer {
         if !cu_names.contains(&l) {
             return Err(format!("unknown copper layer '{l}'"));
         }
         vec![l]
+    } else if !dp_layers.is_empty() {
+        let mut deduped = Vec::with_capacity(dp_layers.len());
+        for l in dp_layers {
+            if !deduped.contains(&l) && (eff_refs.is_empty() || eff_refs.iter().any(|r| r != &l)) {
+                deduped.push(l);
+            }
+        }
+        if deduped.is_empty() {
+            return Err("no signal layers remain after excluding --ref-layer".into());
+        }
+        deduped
     } else {
         let non_plane: Vec<String> = ir
             .effective_layers()
@@ -1718,7 +1734,8 @@ fn run_impedance_cmd(args: ImpedanceArgs) -> Result<(), String> {
 
     let mut results: Vec<ImpedanceResult> = Vec::with_capacity(target_layers.len());
     for l in &target_layers {
-        let geom = resolve_layer_geometry(&ir, l, &eff_refs, true)?;
+        let layer_refs = effective_rule_refs(&ir, l, unscoped_multi_layer, &eff_refs);
+        let geom = resolve_layer_geometry(&ir, l, &layer_refs, true)?;
         let mut res = if is_diff {
             geom.eval_diff(eff_w, eff_g)?
         } else {

@@ -592,6 +592,7 @@ pub(crate) fn validate_diff_pairs(rules: &[DiffPairRule]) -> Result<(), String> 
                 "diff_pair '{name}' zdiff_tolerance_pct must be finite and in [0, 100)"
             ));
         }
+        validate_trimmed_list(&format!("diff_pair '{name}' layers"), &r.layers)?;
         validate_trimmed_list(&format!("diff_pair '{name}' ref_layers"), &r.ref_layers)?;
     }
     Ok(())
@@ -653,6 +654,36 @@ pub(crate) fn validate_impedance_rules(rules: &[ImpedanceRule]) -> Result<(), St
     Ok(())
 }
 
+fn validate_layer_and_ref_lists(
+    owner: &str,
+    copper_layers: &[String],
+    layers: &[String],
+    ref_layers: &[String],
+) -> Result<(), String> {
+    for l in layers {
+        if !copper_layers.contains(l) {
+            return Err(format!("{owner} references unknown copper layer '{l}'"));
+        }
+    }
+    for rl in ref_layers {
+        if !copper_layers.contains(rl) {
+            return Err(format!(
+                "{owner} ref_layers references unknown copper layer '{rl}'"
+            ));
+        }
+    }
+    if !ref_layers.is_empty() {
+        for l in layers {
+            if !ref_layers.iter().any(|rl| rl != l) {
+                return Err(format!(
+                    "{owner} layer '{l}' has no valid reference layer in ref_layers distinct from itself"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_impedance_board_refs(
     copper_layers: &[String],
     net_classes: &BTreeMap<String, NetClass>,
@@ -660,22 +691,12 @@ pub(crate) fn validate_impedance_board_refs(
     diff_pairs: &[DiffPairRule],
 ) -> Result<(), String> {
     for r in impedance {
-        for l in &r.layers {
-            if !copper_layers.contains(l) {
-                return Err(format!(
-                    "impedance rule '{}' references unknown copper layer '{l}'",
-                    r.name
-                ));
-            }
-        }
-        for rl in &r.ref_layers {
-            if !copper_layers.contains(rl) {
-                return Err(format!(
-                    "impedance rule '{}' ref_layers references unknown copper layer '{rl}'",
-                    r.name
-                ));
-            }
-        }
+        validate_layer_and_ref_lists(
+            &format!("impedance rule '{}'", r.name),
+            copper_layers,
+            &r.layers,
+            &r.ref_layers,
+        )?;
         if let Some(ref nc) = r.net_class
             && nc != "Default"
             && !net_classes.contains_key(nc)
@@ -685,26 +706,14 @@ pub(crate) fn validate_impedance_board_refs(
                 r.name
             ));
         }
-        if !r.layers.is_empty() && !r.ref_layers.is_empty() {
-            for l in &r.layers {
-                if !r.ref_layers.iter().any(|rl| rl != l) {
-                    return Err(format!(
-                        "impedance rule '{}' layer '{l}' has no valid reference layer in ref_layers distinct from itself",
-                        r.name
-                    ));
-                }
-            }
-        }
     }
     for r in diff_pairs {
-        for rl in &r.ref_layers {
-            if !copper_layers.contains(rl) {
-                return Err(format!(
-                    "diff_pair '{}' ref_layers references unknown copper layer '{rl}'",
-                    r.name
-                ));
-            }
-        }
+        validate_layer_and_ref_lists(
+            &format!("diff_pair '{}'", r.name),
+            copper_layers,
+            &r.layers,
+            &r.ref_layers,
+        )?;
     }
     Ok(())
 }

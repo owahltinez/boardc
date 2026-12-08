@@ -6,8 +6,8 @@ use std::process::Command;
 use boardc::drc::{ViolationKind, check_board_drc};
 use boardc::fab::{FabOptions, export_fab};
 use boardc::impedance::{
-    ImpedanceResult, RefPlaneSource, TransmissionTopology, resolve_layer_geometry,
-    solve_differential, solve_single_ended, solve_width_for_target,
+    ImpedanceResult, RefPlaneSource, TransmissionTopology, effective_rule_refs,
+    resolve_layer_geometry, solve_differential, solve_single_ended, solve_width_for_target,
 };
 use boardc::ir::{
     BoardIr, BoardSpec, DEFAULT_DIELECTRIC_ER, DEFAULT_DIELECTRIC_LOSS_TANGENT, DiffPairRule,
@@ -1517,4 +1517,1383 @@ side = "bottom"
     ))
     .unwrap();
     assert!(BoardIr::from_spec(&bad_scalar_td).is_err());
+}
+
+fn six_layer_imp_spec(name: &str) -> BoardSpec {
+    BoardSpec {
+        name: name.into(),
+        size_nm: Some([mm(40.0), mm(30.0)]),
+        layers: vec![
+            layer("F.Cu", LayerKind::Signal, Some(Side::Top), Some(35_000)),
+            layer("In1.Cu", LayerKind::Plane, None, Some(17_500)),
+            layer("In2.Cu", LayerKind::Signal, None, Some(17_500)),
+            layer("In3.Cu", LayerKind::Plane, None, Some(17_500)),
+            layer("In4.Cu", LayerKind::Signal, None, Some(17_500)),
+            layer("B.Cu", LayerKind::Signal, Some(Side::Bottom), Some(35_000)),
+        ],
+        stackup: Stackup {
+            thickness_nm: 1_600_000,
+            dielectric_nm: vec![150_000, 150_000, 500_000, 150_000, 150_000],
+            dielectric_er: vec![4.5],
+            dielectric_loss_tangent: vec![0.02],
+            ..Default::default()
+        },
+        pours: vec![PourSpec {
+            name: "GND_IN1".into(),
+            net: "GND".into(),
+            layer: "In1.Cu".into(),
+            outline: rect_outline(mm(1.0), mm(1.0), mm(39.0), mm(29.0)),
+            remove_islands: false,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn drc_ref_plane_via_bridged_stripline_hop_and_antipad_via_split() {
+    // 1. In2.Cu (over In3.Cu VDD_1V8_IO) -> via -> F.Cu (over In1.Cu GND) across In3.Cu split -> via -> In2.Cu (over In3.Cu VDDCORE).
+    let mut hop_spec = six_layer_imp_spec("via_hop");
+    hop_spec.pours.extend([
+        PourSpec {
+            name: "VDD18_L".into(),
+            net: "VDD_1V8_IO".into(),
+            layer: "In3.Cu".into(),
+            outline: rect_outline(mm(1.0), mm(1.0), mm(14.8), mm(29.0)),
+            remove_islands: false,
+            ..Default::default()
+        },
+        PourSpec {
+            name: "VDDCORE_R".into(),
+            net: "VDDCORE".into(),
+            layer: "In3.Cu".into(),
+            outline: rect_outline(mm(15.2), mm(1.0), mm(39.0), mm(29.0)),
+            remove_islands: false,
+            ..Default::default()
+        },
+    ]);
+    hop_spec.tracks = vec![
+        Track {
+            net: "SIG".into(),
+            layer: "In2.Cu".into(),
+            a: Pt::new(mm(4.0), mm(15.0)),
+            b: Pt::new(mm(12.0), mm(15.0)),
+            width: um(150.0),
+            locked: true,
+        },
+        Track {
+            net: "SIG".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(12.0), mm(15.0)),
+            b: Pt::new(mm(18.0), mm(15.0)),
+            width: um(200.0),
+            locked: true,
+        },
+        Track {
+            net: "SIG".into(),
+            layer: "In2.Cu".into(),
+            a: Pt::new(mm(18.0), mm(15.0)),
+            b: Pt::new(mm(28.0), mm(15.0)),
+            width: um(150.0),
+            locked: true,
+        },
+    ];
+    hop_spec.vias = vec![
+        Via {
+            net: "SIG".into(),
+            pos: Pt::new(mm(12.0), mm(15.0)),
+            diameter: um(450.0),
+            drill: um(200.0),
+            layers: ("F.Cu".into(), "B.Cu".into()),
+            locked: true,
+            tented: true,
+        },
+        Via {
+            net: "SIG".into(),
+            pos: Pt::new(mm(18.0), mm(15.0)),
+            diameter: um(450.0),
+            drill: um(200.0),
+            layers: ("F.Cu".into(), "B.Cu".into()),
+            locked: true,
+            tented: true,
+        },
+    ];
+    hop_spec.constraints.impedance.push(ImpedanceRule {
+        name: "SL50".into(),
+        nets: vec!["SIG".into()],
+        net_class: None,
+        target_ohm: 50.0,
+        tolerance_pct: 20.0,
+        layers: vec!["In2.Cu".into()],
+        ref_layers: vec!["In1.Cu".into(), "In3.Cu".into()],
+        check_ref_plane: true,
+    });
+
+    for scoped in [true, false] {
+        let mut s = hop_spec.clone();
+        if !scoped {
+            s.constraints.impedance[0].layers.clear();
+        }
+        let mut ir = BoardIr::from_spec(&s).unwrap();
+        fill_zones(&mut ir);
+        let splits: Vec<_> = check_board_drc(&ir)
+            .violations
+            .into_iter()
+            .filter(|v| v.kind == ViolationKind::PlaneSplitCrossing)
+            .collect();
+        assert_eq!(
+            splits.len(),
+            1,
+            "scoped={scoped}: expected 1 via-bridged split, got {splits:?}"
+        );
+        assert_eq!(splits[0].item_b.as_deref(), Some("plane:In3.Cu"));
+        assert!(splits[0].message.contains("VDD_1V8_IO"));
+        assert!(splits[0].message.contains("VDDCORE"));
+    }
+
+    // 2. Same-net via sitting directly over In3.Cu split masks endpoint pours via antipad, yet switch is still caught.
+    let mut via_on_split = hop_spec.clone();
+    via_on_split.tracks = vec![
+        Track {
+            net: "SIG".into(),
+            layer: "In2.Cu".into(),
+            a: Pt::new(mm(4.0), mm(15.0)),
+            b: Pt::new(mm(15.0), mm(15.0)),
+            width: um(150.0),
+            locked: true,
+        },
+        Track {
+            net: "SIG".into(),
+            layer: "In2.Cu".into(),
+            a: Pt::new(mm(15.0), mm(15.0)),
+            b: Pt::new(mm(28.0), mm(15.0)),
+            width: um(150.0),
+            locked: true,
+        },
+    ];
+    via_on_split.vias = vec![Via {
+        net: "SIG".into(),
+        pos: Pt::new(mm(15.0), mm(15.0)),
+        diameter: um(600.0),
+        drill: um(300.0),
+        layers: ("F.Cu".into(), "B.Cu".into()),
+        locked: true,
+        tented: true,
+    }];
+    let mut ir_antipad = BoardIr::from_spec(&via_on_split).unwrap();
+    fill_zones(&mut ir_antipad);
+    let antipad_splits: Vec<_> = check_board_drc(&ir_antipad)
+        .violations
+        .into_iter()
+        .filter(|v| v.kind == ViolationKind::PlaneSplitCrossing)
+        .collect();
+    assert_eq!(
+        antipad_splits.len(),
+        1,
+        "expected 1 antipad-masked split: {antipad_splits:?}"
+    );
+    assert_eq!(antipad_splits[0].item_b.as_deref(), Some("plane:In3.Cu"));
+    assert!(antipad_splits[0].message.contains("VDD_1V8_IO"));
+    assert!(antipad_splits[0].message.contains("VDDCORE"));
+
+    // 3. Normal 6-layer route F.Cu -> via -> In2.Cu (solid In1=GND, solid In3=VDDCORE) -> via -> F.Cu => 0 splits.
+    let mut clean_spec = hop_spec.clone();
+    clean_spec.pours = vec![
+        PourSpec {
+            name: "GND_IN1".into(),
+            net: "GND".into(),
+            layer: "In1.Cu".into(),
+            outline: rect_outline(mm(1.0), mm(1.0), mm(39.0), mm(29.0)),
+            remove_islands: false,
+            ..Default::default()
+        },
+        PourSpec {
+            name: "VDDCORE_SOLID".into(),
+            net: "VDDCORE".into(),
+            layer: "In3.Cu".into(),
+            outline: rect_outline(mm(1.0), mm(1.0), mm(39.0), mm(29.0)),
+            remove_islands: false,
+            ..Default::default()
+        },
+    ];
+    clean_spec.tracks = vec![
+        Track {
+            net: "SIG".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(4.0), mm(15.0)),
+            b: Pt::new(mm(12.0), mm(15.0)),
+            width: um(200.0),
+            locked: true,
+        },
+        Track {
+            net: "SIG".into(),
+            layer: "In2.Cu".into(),
+            a: Pt::new(mm(12.0), mm(15.0)),
+            b: Pt::new(mm(18.0), mm(15.0)),
+            width: um(150.0),
+            locked: true,
+        },
+        Track {
+            net: "SIG".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(18.0), mm(15.0)),
+            b: Pt::new(mm(28.0), mm(15.0)),
+            width: um(200.0),
+            locked: true,
+        },
+    ];
+    clean_spec.constraints.impedance[0].layers.clear();
+    let mut ir_clean = BoardIr::from_spec(&clean_spec).unwrap();
+    fill_zones(&mut ir_clean);
+    let clean_splits: Vec<_> = check_board_drc(&ir_clean)
+        .violations
+        .into_iter()
+        .filter(|v| v.kind == ViolationKind::PlaneSplitCrossing)
+        .collect();
+    assert!(
+        clean_splits.is_empty(),
+        "unexpected splits: {clean_splits:?}"
+    );
+
+    // Disconnected open segments over two different pours must NOT trigger via-bridged hop violation.
+    let mut open_spec = hop_spec;
+    open_spec.tracks.remove(1);
+    open_spec.vias.clear();
+    let mut ir_open = BoardIr::from_spec(&open_spec).unwrap();
+    fill_zones(&mut ir_open);
+    assert!(
+        !check_board_drc(&ir_open)
+            .violations
+            .iter()
+            .any(|v| v.kind == ViolationKind::PlaneSplitCrossing)
+    );
+}
+
+#[test]
+fn drc_diff_pair_layer_scoping_and_adjacent_ref_resolution() {
+    let mut spec = six_layer_imp_spec("dp_scope");
+    spec.pours.push(PourSpec {
+        name: "PWR_IN3_L".into(),
+        net: "VDD_IO".into(),
+        layer: "In3.Cu".into(),
+        outline: rect_outline(mm(1.0), mm(1.0), mm(10.0), mm(29.0)),
+        remove_islands: false,
+        ..Default::default()
+    });
+    spec.pours.push(PourSpec {
+        name: "PWR_IN3_R".into(),
+        net: "VDDCORE".into(),
+        layer: "In3.Cu".into(),
+        outline: rect_outline(mm(10.3), mm(1.0), mm(39.0), mm(29.0)),
+        remove_islands: false,
+        ..Default::default()
+    });
+    let base_ir = BoardIr::from_spec(&spec).unwrap();
+    let gap = um(150.0);
+    let w_fcu = solve_width_for_target(&base_ir, "F.Cu", 100.0, Some(gap), &[], false).unwrap();
+    let w_in2_in3 = solve_width_for_target(
+        &base_ir,
+        "In2.Cu",
+        100.0,
+        Some(gap),
+        &["In3.Cu".into()],
+        false,
+    )
+    .unwrap();
+    let w_in2_both = solve_width_for_target(
+        &base_ir,
+        "In2.Cu",
+        100.0,
+        Some(gap),
+        &["In1.Cu".into(), "In3.Cu".into()],
+        false,
+    )
+    .unwrap();
+
+    // Helper builds F.Cu pad-escape stubs (crossing x=10.15 over In3.Cu split, solid In1.Cu GND) + In2.Cu trunk (x=14..28 over solid VDDCORE).
+    let make_tracks = |w_top: i64, w_inner: i64| -> (Vec<Track>, Vec<Via>) {
+        let cy_p = mm(15.0);
+        let cy_n = mm(15.0) + w_inner + gap;
+        let cy_top_n = mm(15.0) + w_top + gap;
+        (
+            vec![
+                Track {
+                    net: "DP_P".into(),
+                    layer: "F.Cu".into(),
+                    a: Pt::new(mm(4.0), cy_p),
+                    b: Pt::new(mm(14.0), cy_p),
+                    width: w_top,
+                    locked: true,
+                },
+                Track {
+                    net: "DP_N".into(),
+                    layer: "F.Cu".into(),
+                    a: Pt::new(mm(4.0), cy_top_n),
+                    b: Pt::new(mm(14.0), cy_top_n),
+                    width: w_top,
+                    locked: true,
+                },
+                Track {
+                    net: "DP_P".into(),
+                    layer: "In2.Cu".into(),
+                    a: Pt::new(mm(14.0), cy_p),
+                    b: Pt::new(mm(28.0), cy_p),
+                    width: w_inner,
+                    locked: true,
+                },
+                Track {
+                    net: "DP_N".into(),
+                    layer: "In2.Cu".into(),
+                    a: Pt::new(mm(14.0), cy_n),
+                    b: Pt::new(mm(28.0), cy_n),
+                    width: w_inner,
+                    locked: true,
+                },
+            ],
+            vec![
+                Via {
+                    net: "DP_P".into(),
+                    pos: Pt::new(mm(14.0), cy_p),
+                    diameter: um(450.0),
+                    drill: um(200.0),
+                    layers: ("F.Cu".into(), "B.Cu".into()),
+                    locked: true,
+                    tented: true,
+                },
+                Via {
+                    net: "DP_N".into(),
+                    pos: Pt::new(mm(14.0), cy_n),
+                    diameter: um(450.0),
+                    drill: um(200.0),
+                    layers: ("F.Cu".into(), "B.Cu".into()),
+                    locked: true,
+                    tented: true,
+                },
+            ],
+        )
+    };
+
+    // 4a. DiffPairRule with explicit layers = ["In2.Cu"] skips F.Cu escape stubs completely.
+    let mut scoped = spec.clone();
+    let (tracks, vias) = make_tracks(um(450.0), w_in2_both);
+    scoped.tracks = tracks;
+    scoped.vias = vias;
+    scoped.constraints.diff_pairs.push(DiffPairRule {
+        name: "DP".into(),
+        pos_net: "DP_P".into(),
+        neg_net: "DP_N".into(),
+        width_nm: Some(w_in2_both),
+        gap_nm: Some(gap),
+        target_zdiff_ohm: Some(100.0),
+        zdiff_tolerance_pct: Some(5.0),
+        layers: vec!["In2.Cu".into()],
+        ref_layers: vec!["In1.Cu".into(), "In3.Cu".into()],
+        check_ref_plane: true,
+        ..Default::default()
+    });
+    let mut ir_scoped = BoardIr::from_spec(&scoped).unwrap();
+    fill_zones(&mut ir_scoped);
+    let rep_scoped = check_board_drc(&ir_scoped);
+    let bad_scoped: Vec<_> = rep_scoped
+        .violations
+        .iter()
+        .filter(|v| {
+            matches!(
+                v.kind,
+                ViolationKind::ImpedanceMismatch | ViolationKind::PlaneSplitCrossing
+            )
+        })
+        .collect();
+    assert!(
+        bad_scoped.is_empty(),
+        "scoped layers=['In2.Cu'] should ignore F.Cu stubs: {bad_scoped:?}"
+    );
+
+    // Actual In2.Cu mismatch IS still caught when layers = ["In2.Cu"].
+    let mut bad_in2 = scoped;
+    bad_in2.tracks[2].width = um(60.0);
+    bad_in2.tracks[3].width = um(60.0);
+    let mut ir_bad_in2 = BoardIr::from_spec(&bad_in2).unwrap();
+    fill_zones(&mut ir_bad_in2);
+    let in2_errs: Vec<_> = check_board_drc(&ir_bad_in2)
+        .violations
+        .into_iter()
+        .filter(|v| v.kind == ViolationKind::ImpedanceMismatch)
+        .collect();
+    assert_eq!(in2_errs.len(), 1);
+    assert_eq!(in2_errs[0].layer, "In2.Cu");
+
+    // 5. Unscoped DiffPairRule (layers = []) with ref_layers = ["In3.Cu"]: F.Cu escapes ignore non-adjacent In3.Cu and resolve In1.Cu.
+    let mut unscoped = spec;
+    let (tracks_u, vias_u) = make_tracks(w_fcu, w_in2_in3);
+    unscoped.tracks = tracks_u;
+    unscoped.vias = vias_u;
+    unscoped.constraints.diff_pairs.push(DiffPairRule {
+        name: "DP_U".into(),
+        pos_net: "DP_P".into(),
+        neg_net: "DP_N".into(),
+        width_nm: Some(w_in2_in3),
+        gap_nm: Some(gap),
+        target_zdiff_ohm: Some(100.0),
+        zdiff_tolerance_pct: Some(5.0),
+        layers: vec![],
+        ref_layers: vec!["In3.Cu".into()],
+        check_ref_plane: true,
+        ..Default::default()
+    });
+    let mut ir_unscoped = BoardIr::from_spec(&unscoped).unwrap();
+    fill_zones(&mut ir_unscoped);
+    let rep_unscoped = check_board_drc(&ir_unscoped);
+    let bad_unscoped: Vec<_> = rep_unscoped
+        .violations
+        .iter()
+        .filter(|v| {
+            matches!(
+                v.kind,
+                ViolationKind::ImpedanceMismatch | ViolationKind::PlaneSplitCrossing
+            )
+        })
+        .collect();
+    assert!(
+        bad_unscoped.is_empty(),
+        "unscoped F.Cu escape should resolve adjacent In1.Cu instead of In3.Cu: {bad_unscoped:?}"
+    );
+
+    // Mismatch on In2.Cu against In3.Cu is still caught when layers = [].
+    let mut bad_unscoped = unscoped;
+    bad_unscoped.tracks[2].width = um(60.0);
+    bad_unscoped.tracks[3].width = um(60.0);
+    let mut ir_bad_u = BoardIr::from_spec(&bad_unscoped).unwrap();
+    fill_zones(&mut ir_bad_u);
+    let u_errs: Vec<_> = check_board_drc(&ir_bad_u)
+        .violations
+        .into_iter()
+        .filter(|v| v.kind == ViolationKind::ImpedanceMismatch)
+        .collect();
+    assert_eq!(u_errs.len(), 1);
+    assert_eq!(u_errs[0].layer, "In2.Cu");
+}
+
+#[test]
+fn diff_pair_layers_validation_serde_subcircuit_and_cli() {
+    let base = six_layer_imp_spec("dp_layers_val");
+
+    let mut bad_layer = base.clone();
+    bad_layer.constraints.diff_pairs.push(DiffPairRule {
+        name: "DP".into(),
+        pos_net: "P".into(),
+        neg_net: "N".into(),
+        layers: vec!["NoSuch.Cu".into()],
+        ..Default::default()
+    });
+    assert!(BoardIr::from_spec(&bad_layer).is_err());
+
+    let mut self_ref = base.clone();
+    self_ref.constraints.diff_pairs.push(DiffPairRule {
+        name: "DP".into(),
+        pos_net: "P".into(),
+        neg_net: "N".into(),
+        layers: vec!["In2.Cu".into()],
+        ref_layers: vec!["In2.Cu".into()],
+        ..Default::default()
+    });
+    assert!(BoardIr::from_spec(&self_ref).is_err());
+
+    let mut untrimmed = base.clone();
+    untrimmed.constraints.diff_pairs.push(DiffPairRule {
+        name: "DP".into(),
+        pos_net: "P".into(),
+        neg_net: "N".into(),
+        layers: vec![" In2.Cu ".into()],
+        ..Default::default()
+    });
+    assert!(BoardIr::from_spec(&untrimmed).is_err());
+
+    // TOML/JSON roundtrip and subcircuit expansion preserve DiffPairRule.layers.
+    let mut rt_spec = base.clone();
+    rt_spec.constraints.diff_pairs.push(DiffPairRule {
+        name: "DP_SL".into(),
+        pos_net: "DP_P".into(),
+        neg_net: "DP_N".into(),
+        width_nm: Some(um(150.0)),
+        gap_nm: Some(um(150.0)),
+        target_zdiff_ohm: Some(100.0),
+        layers: vec!["In2.Cu".into()],
+        ref_layers: vec!["In1.Cu".into(), "In3.Cu".into()],
+        check_ref_plane: true,
+        ..Default::default()
+    });
+    let toml_text = boardc::ir::render_spec_toml(&rt_spec).unwrap();
+    let from_toml: BoardSpec = toml::from_str(&toml_text).unwrap();
+    assert_eq!(from_toml.constraints.diff_pairs[0].layers, vec!["In2.Cu"]);
+    let json_text = serde_json::to_string(&rt_spec).unwrap();
+    let from_json: BoardSpec = serde_json::from_str(&json_text).unwrap();
+    assert_eq!(from_json.constraints.diff_pairs[0].layers, vec!["In2.Cu"]);
+
+    let mut sub_spec = base;
+    sub_spec.subcircuits.insert(
+        "LINK".into(),
+        SubcircuitSpec {
+            ports: vec!["P".into(), "N".into()],
+            constraints: boardc::ir::Constraints {
+                diff_pairs: vec![DiffPairRule {
+                    name: "PAIR".into(),
+                    pos_net: "P".into(),
+                    neg_net: "N".into(),
+                    layers: vec!["In2.Cu".into()],
+                    ref_layers: vec!["In1.Cu".into(), "In3.Cu".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    sub_spec.instances.push(SubcircuitInstance {
+        subcircuit: "LINK".into(),
+        prefix: "CH0".into(),
+        ports: BTreeMap::from([
+            ("P".into(), "LANE0_P".into()),
+            ("N".into(), "LANE0_N".into()),
+        ]),
+        ..Default::default()
+    });
+    let sub_ir = BoardIr::from_spec(&sub_spec).unwrap();
+    assert_eq!(sub_ir.constraints.diff_pairs[0].layers, vec!["In2.Cu"]);
+
+    // CLI `boardc impedance --diff-pair` defaults target_layers to rule.layers when --layer is omitted.
+    let dir = temp_dir("cli_dp_layers");
+    let spec_path = dir.join("board.json");
+    fs::write(&spec_path, serde_json::to_string_pretty(&rt_spec).unwrap()).unwrap();
+    let bin = env!("CARGO_BIN_EXE_boardc");
+    let out = Command::new(bin)
+        .args([
+            "impedance",
+            spec_path.to_str().unwrap(),
+            "--diff-pair",
+            "DP_SL",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let res: Vec<ImpedanceResult> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(res.len(), 1);
+    assert_eq!(res[0].layer, "In2.Cu");
+    assert_eq!(res[0].ref_layers, vec!["In1.Cu", "In3.Cu"]);
+}
+
+#[test]
+fn roast_dual_stripline_unscoped_refs_and_split_detection() {
+    let mut spec = BoardSpec {
+        name: "dual_sl".into(),
+        size_nm: Some([mm(40.0), mm(30.0)]),
+        layers: vec![
+            layer("F.Cu", LayerKind::Signal, Some(Side::Top), Some(35_000)),
+            layer("In1.Cu", LayerKind::Plane, None, Some(17_500)),
+            layer("In2.Cu", LayerKind::Signal, None, Some(17_500)),
+            layer("In3.Cu", LayerKind::Signal, None, Some(17_500)),
+            layer("In4.Cu", LayerKind::Plane, None, Some(17_500)),
+            layer("B.Cu", LayerKind::Signal, Some(Side::Bottom), Some(35_000)),
+        ],
+        stackup: Stackup {
+            thickness_nm: 1_600_000,
+            dielectric_nm: vec![150_000, 150_000, 150_000, 150_000, 150_000],
+            dielectric_er: vec![4.5],
+            dielectric_loss_tangent: vec![0.02],
+            ..Default::default()
+        },
+        pours: vec![
+            PourSpec {
+                name: "GND_IN1".into(),
+                net: "GND".into(),
+                layer: "In1.Cu".into(),
+                outline: rect_outline(mm(1.0), mm(1.0), mm(39.0), mm(29.0)),
+                remove_islands: false,
+                ..Default::default()
+            },
+            PourSpec {
+                name: "PWR_IN4".into(),
+                net: "3V3".into(),
+                layer: "In4.Cu".into(),
+                outline: rect_outline(mm(1.0), mm(1.0), mm(39.0), mm(29.0)),
+                remove_islands: false,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let refs_raw = vec!["In1.Cu".into(), "In4.Cu".into()];
+    spec.constraints.impedance.push(ImpedanceRule {
+        name: "SL50".into(),
+        nets: vec!["SIG".into()],
+        net_class: None,
+        target_ohm: 50.0,
+        tolerance_pct: 5.0,
+        layers: vec![],
+        ref_layers: refs_raw.clone(),
+        check_ref_plane: true,
+    });
+
+    let base_ir = BoardIr::from_spec(&spec).unwrap();
+    let eff = effective_rule_refs(&base_ir, "In2.Cu", true, &refs_raw);
+    assert_eq!(eff, vec!["In1.Cu", "In4.Cu"]);
+    let geom = resolve_layer_geometry(&base_ir, "In2.Cu", &eff, false).unwrap();
+    assert_eq!(geom.topology, TransmissionTopology::OffsetStripline);
+    assert_eq!(geom.ref_layers, vec!["In1.Cu", "In4.Cu"]);
+
+    let w_dual = solve_width_for_target(&base_ir, "In2.Cu", 50.0, None, &eff, false).unwrap();
+    let w_single =
+        solve_width_for_target(&base_ir, "In2.Cu", 50.0, None, &["In1.Cu".into()], false).unwrap();
+    assert!((w_dual - w_single).abs() > 10_000);
+
+    spec.tracks.push(Track {
+        net: "SIG".into(),
+        layer: "In2.Cu".into(),
+        a: Pt::new(mm(5.0), mm(15.0)),
+        b: Pt::new(mm(25.0), mm(15.0)),
+        width: w_dual,
+        locked: true,
+    });
+    let mut ir_ok = BoardIr::from_spec(&spec).unwrap();
+    fill_zones(&mut ir_ok);
+    let errs_ok: Vec<_> = check_board_drc(&ir_ok)
+        .violations
+        .into_iter()
+        .filter(|v| {
+            matches!(
+                v.kind,
+                ViolationKind::ImpedanceMismatch | ViolationKind::PlaneSplitCrossing
+            )
+        })
+        .collect();
+    assert!(errs_ok.is_empty(), "expected 0 errors: {errs_ok:?}");
+
+    let mut wrong_w = spec.clone();
+    wrong_w.tracks[0].width = w_single;
+    let mut ir_wrong = BoardIr::from_spec(&wrong_w).unwrap();
+    fill_zones(&mut ir_wrong);
+    assert!(
+        check_board_drc(&ir_wrong)
+            .violations
+            .iter()
+            .any(|v| v.kind == ViolationKind::ImpedanceMismatch)
+    );
+
+    let mut split_in4 = spec;
+    split_in4.pours[1].outline = rect_outline(mm(1.0), mm(1.0), mm(14.8), mm(29.0));
+    split_in4.pours.push(PourSpec {
+        name: "PWR_IN4_R".into(),
+        net: "5V".into(),
+        layer: "In4.Cu".into(),
+        outline: rect_outline(mm(15.2), mm(1.0), mm(39.0), mm(29.0)),
+        remove_islands: false,
+        ..Default::default()
+    });
+    let mut ir_split = BoardIr::from_spec(&split_in4).unwrap();
+    fill_zones(&mut ir_split);
+    let splits: Vec<_> = check_board_drc(&ir_split)
+        .violations
+        .into_iter()
+        .filter(|v| v.kind == ViolationKind::PlaneSplitCrossing)
+        .collect();
+    assert_eq!(splits.len(), 1, "expected In4.Cu split: {splits:?}");
+    assert_eq!(splits[0].item_b.as_deref(), Some("plane:In4.Cu"));
+}
+
+#[test]
+fn roast_overlapping_layers_and_ref_layers_no_self_reference() {
+    let mut spec = BoardSpec {
+        name: "overlap_refs".into(),
+        size_nm: Some([mm(40.0), mm(30.0)]),
+        layers: vec![
+            layer("F.Cu", LayerKind::Signal, Some(Side::Top), Some(35_000)),
+            layer("B.Cu", LayerKind::Signal, Some(Side::Bottom), Some(35_000)),
+        ],
+        stackup: Stackup {
+            thickness_nm: 1_600_000,
+            dielectric_nm: vec![1_530_000],
+            dielectric_er: vec![4.5],
+            dielectric_loss_tangent: vec![0.02],
+            ..Default::default()
+        },
+        pours: vec![
+            PourSpec {
+                name: "GND_BOT_L".into(),
+                net: "GND".into(),
+                layer: "B.Cu".into(),
+                outline: rect_outline(mm(1.0), mm(1.0), mm(19.0), mm(29.0)),
+                remove_islands: false,
+                ..Default::default()
+            },
+            PourSpec {
+                name: "GND_TOP_R".into(),
+                net: "GND".into(),
+                layer: "F.Cu".into(),
+                outline: rect_outline(mm(21.0), mm(1.0), mm(39.0), mm(29.0)),
+                remove_islands: false,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let tmp_ir = BoardIr::from_spec(&spec).unwrap();
+    let w_se =
+        solve_width_for_target(&tmp_ir, "F.Cu", 50.0, None, &["B.Cu".into()], false).unwrap();
+    let gap = um(200.0);
+    let w_dp =
+        solve_width_for_target(&tmp_ir, "F.Cu", 100.0, Some(gap), &["B.Cu".into()], false).unwrap();
+
+    spec.tracks = vec![
+        Track {
+            net: "SIG".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(2.0), mm(8.0)),
+            b: Pt::new(mm(18.0), mm(8.0)),
+            width: w_se,
+            locked: true,
+        },
+        Track {
+            net: "SIG".into(),
+            layer: "B.Cu".into(),
+            a: Pt::new(mm(22.0), mm(8.0)),
+            b: Pt::new(mm(38.0), mm(8.0)),
+            width: w_se,
+            locked: true,
+        },
+        Track {
+            net: "DP_P".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(2.0), mm(18.0)),
+            b: Pt::new(mm(18.0), mm(18.0)),
+            width: w_dp,
+            locked: true,
+        },
+        Track {
+            net: "DP_N".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(2.0), mm(18.0) + w_dp + gap),
+            b: Pt::new(mm(18.0), mm(18.0) + w_dp + gap),
+            width: w_dp,
+            locked: true,
+        },
+        Track {
+            net: "DP_P".into(),
+            layer: "B.Cu".into(),
+            a: Pt::new(mm(22.0), mm(18.0)),
+            b: Pt::new(mm(38.0), mm(18.0)),
+            width: w_dp,
+            locked: true,
+        },
+        Track {
+            net: "DP_N".into(),
+            layer: "B.Cu".into(),
+            a: Pt::new(mm(22.0), mm(18.0) + w_dp + gap),
+            b: Pt::new(mm(38.0), mm(18.0) + w_dp + gap),
+            width: w_dp,
+            locked: true,
+        },
+    ];
+    let both = vec!["F.Cu".into(), "B.Cu".into()];
+    spec.constraints.impedance.push(ImpedanceRule {
+        name: "SE_LAP".into(),
+        nets: vec!["SIG".into()],
+        net_class: None,
+        target_ohm: 50.0,
+        tolerance_pct: 5.0,
+        layers: both.clone(),
+        ref_layers: both.clone(),
+        check_ref_plane: true,
+    });
+    spec.constraints.diff_pairs.push(DiffPairRule {
+        name: "DP_LAP".into(),
+        pos_net: "DP_P".into(),
+        neg_net: "DP_N".into(),
+        width_nm: Some(w_dp),
+        gap_nm: Some(gap),
+        target_zdiff_ohm: Some(100.0),
+        zdiff_tolerance_pct: Some(5.0),
+        layers: both.clone(),
+        ref_layers: both,
+        check_ref_plane: true,
+        ..Default::default()
+    });
+    let mut ir = BoardIr::from_spec(&spec).unwrap();
+    fill_zones(&mut ir);
+    let bad: Vec<_> = check_board_drc(&ir)
+        .violations
+        .into_iter()
+        .filter(|v| {
+            matches!(
+                v.kind,
+                ViolationKind::ImpedanceMismatch | ViolationKind::PlaneSplitCrossing
+            )
+        })
+        .collect();
+    assert!(bad.is_empty(), "unexpected self-ref DRC errors: {bad:?}");
+}
+
+#[test]
+fn roast_stacked_hdi_microvia_and_pofv_via_in_pad_plane_hops() {
+    let mut hdi = six_layer_imp_spec("hdi_hop");
+    hdi.pours.extend([
+        PourSpec {
+            name: "VDD18_L".into(),
+            net: "VDD_1V8_IO".into(),
+            layer: "In3.Cu".into(),
+            outline: rect_outline(mm(1.0), mm(1.0), mm(14.8), mm(29.0)),
+            remove_islands: false,
+            ..Default::default()
+        },
+        PourSpec {
+            name: "VDDCORE_R".into(),
+            net: "VDDCORE".into(),
+            layer: "In3.Cu".into(),
+            outline: rect_outline(mm(15.2), mm(1.0), mm(39.0), mm(29.0)),
+            remove_islands: false,
+            ..Default::default()
+        },
+    ]);
+    hdi.constraints.impedance.push(ImpedanceRule {
+        name: "SL50".into(),
+        nets: vec!["SIG".into()],
+        net_class: None,
+        target_ohm: 50.0,
+        tolerance_pct: 20.0,
+        layers: vec!["In2.Cu".into()],
+        ref_layers: vec!["In1.Cu".into(), "In3.Cu".into()],
+        check_ref_plane: true,
+    });
+    hdi.tracks = vec![
+        Track {
+            net: "SIG".into(),
+            layer: "In2.Cu".into(),
+            a: Pt::new(mm(4.0), mm(15.0)),
+            b: Pt::new(mm(12.0), mm(15.0)),
+            width: um(150.0),
+            locked: true,
+        },
+        Track {
+            net: "SIG".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(12.0), mm(15.0)),
+            b: Pt::new(mm(18.0), mm(15.0)),
+            width: um(200.0),
+            locked: true,
+        },
+        Track {
+            net: "SIG".into(),
+            layer: "In2.Cu".into(),
+            a: Pt::new(mm(18.0), mm(15.0)),
+            b: Pt::new(mm(28.0), mm(15.0)),
+            width: um(150.0),
+            locked: true,
+        },
+    ];
+    hdi.vias = vec![
+        Via {
+            net: "SIG".into(),
+            pos: Pt::new(mm(12.0), mm(15.0)),
+            diameter: um(250.0),
+            drill: um(100.0),
+            layers: ("In2.Cu".into(), "In1.Cu".into()),
+            locked: true,
+            tented: true,
+        },
+        Via {
+            net: "SIG".into(),
+            pos: Pt::new(mm(12.0), mm(15.0)),
+            diameter: um(250.0),
+            drill: um(100.0),
+            layers: ("In1.Cu".into(), "F.Cu".into()),
+            locked: true,
+            tented: true,
+        },
+        Via {
+            net: "SIG".into(),
+            pos: Pt::new(mm(18.0), mm(15.0)),
+            diameter: um(250.0),
+            drill: um(100.0),
+            layers: ("F.Cu".into(), "In1.Cu".into()),
+            locked: true,
+            tented: true,
+        },
+        Via {
+            net: "SIG".into(),
+            pos: Pt::new(mm(18.0), mm(15.0)),
+            diameter: um(250.0),
+            drill: um(100.0),
+            layers: ("In1.Cu".into(), "In2.Cu".into()),
+            locked: true,
+            tented: true,
+        },
+    ];
+    let mut ir_hdi = BoardIr::from_spec(&hdi).unwrap();
+    fill_zones(&mut ir_hdi);
+    let hdi_splits: Vec<_> = check_board_drc(&ir_hdi)
+        .violations
+        .into_iter()
+        .filter(|v| v.kind == ViolationKind::PlaneSplitCrossing)
+        .collect();
+    assert_eq!(hdi_splits.len(), 1, "stacked microvia hop: {hdi_splits:?}");
+    assert_eq!(hdi_splits[0].item_b.as_deref(), Some("plane:In3.Cu"));
+
+    let mut pofv = hdi;
+    pofv.stackup.pofv = true;
+    pofv.footprints.insert(
+        "SMD_PAD".into(),
+        FootprintSpec::Custom {
+            pads: vec![PadDef {
+                name: "1".into(),
+                kind: PadKind::Smd,
+                shape: PadShape::Rect {
+                    width: mm(1.2),
+                    height: mm(0.8),
+                },
+                pos: Pt::new(0, 0),
+                rot_deg: 0.0,
+                drill_nm: None,
+                drill_size_nm: None,
+                layers: vec!["F.Cu".into()],
+                mask_margin_nm: None,
+                paste_margin_nm: None,
+            }],
+            courtyard: vec![],
+            graphics: vec![],
+            keepouts: vec![],
+            models: vec![],
+            pin_types: BTreeMap::new(),
+            pin_names: BTreeMap::new(),
+            height_nm: None,
+        },
+    );
+    pofv.placements.push(Placement {
+        refdes: "U1".into(),
+        footprint: "SMD_PAD".into(),
+        pos: Pt::new(mm(12.0), mm(15.0)),
+        pin_nets: BTreeMap::from([("1".into(), "SIG".into())]),
+        ..Default::default()
+    });
+    // F.Cu bridge exits pad edge at x=12.5mm (> 200um away from x=12.0mm via edge) -> only pad bridges them.
+    pofv.tracks[1].a = Pt::new(mm(12.5), mm(15.0));
+    pofv.vias = vec![
+        Via {
+            net: "SIG".into(),
+            pos: Pt::new(mm(12.0), mm(15.0)),
+            diameter: um(300.0),
+            drill: um(150.0),
+            layers: ("F.Cu".into(), "In2.Cu".into()),
+            locked: true,
+            tented: true,
+        },
+        Via {
+            net: "SIG".into(),
+            pos: Pt::new(mm(18.0), mm(15.0)),
+            diameter: um(300.0),
+            drill: um(150.0),
+            layers: ("F.Cu".into(), "In2.Cu".into()),
+            locked: true,
+            tented: true,
+        },
+    ];
+    let mut ir_pofv = BoardIr::from_spec(&pofv).unwrap();
+    fill_zones(&mut ir_pofv);
+    let pofv_splits: Vec<_> = check_board_drc(&ir_pofv)
+        .violations
+        .into_iter()
+        .filter(|v| v.kind == ViolationKind::PlaneSplitCrossing)
+        .collect();
+    assert_eq!(pofv_splits.len(), 1, "POFV via-in-pad hop: {pofv_splits:?}");
+    assert_eq!(pofv_splits[0].item_b.as_deref(), Some("plane:In3.Cu"));
+}
+
+#[test]
+fn roast_direct_split_plus_via_hop_and_same_layer_t_junction() {
+    // 1. Direct split A -> B on T0 followed by via-bridged hop to C on T2.
+    let mut abc = six_layer_imp_spec("abc_hop");
+    abc.pours.extend([
+        PourSpec {
+            name: "NET_A".into(),
+            net: "A".into(),
+            layer: "In3.Cu".into(),
+            outline: rect_outline(mm(1.0), mm(1.0), mm(9.8), mm(29.0)),
+            remove_islands: false,
+            ..Default::default()
+        },
+        PourSpec {
+            name: "NET_B".into(),
+            net: "B".into(),
+            layer: "In3.Cu".into(),
+            outline: rect_outline(mm(10.2), mm(1.0), mm(19.8), mm(29.0)),
+            remove_islands: false,
+            ..Default::default()
+        },
+        PourSpec {
+            name: "NET_C".into(),
+            net: "C".into(),
+            layer: "In3.Cu".into(),
+            outline: rect_outline(mm(20.2), mm(1.0), mm(39.0), mm(29.0)),
+            remove_islands: false,
+            ..Default::default()
+        },
+    ]);
+    abc.constraints.impedance.push(ImpedanceRule {
+        name: "SL50".into(),
+        nets: vec!["SIG".into()],
+        net_class: None,
+        target_ohm: 50.0,
+        tolerance_pct: 20.0,
+        layers: vec!["In2.Cu".into()],
+        ref_layers: vec!["In1.Cu".into(), "In3.Cu".into()],
+        check_ref_plane: true,
+    });
+    abc.tracks = vec![
+        Track {
+            net: "SIG".into(),
+            layer: "In2.Cu".into(),
+            a: Pt::new(mm(4.0), mm(15.0)),
+            b: Pt::new(mm(16.0), mm(15.0)),
+            width: um(150.0),
+            locked: true,
+        },
+        Track {
+            net: "SIG".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(16.0), mm(15.0)),
+            b: Pt::new(mm(24.0), mm(15.0)),
+            width: um(200.0),
+            locked: true,
+        },
+        Track {
+            net: "SIG".into(),
+            layer: "In2.Cu".into(),
+            a: Pt::new(mm(24.0), mm(15.0)),
+            b: Pt::new(mm(34.0), mm(15.0)),
+            width: um(150.0),
+            locked: true,
+        },
+    ];
+    abc.vias = vec![
+        Via {
+            net: "SIG".into(),
+            pos: Pt::new(mm(16.0), mm(15.0)),
+            diameter: um(450.0),
+            drill: um(200.0),
+            layers: ("F.Cu".into(), "B.Cu".into()),
+            locked: true,
+            tented: true,
+        },
+        Via {
+            net: "SIG".into(),
+            pos: Pt::new(mm(24.0), mm(15.0)),
+            diameter: um(450.0),
+            drill: um(200.0),
+            layers: ("F.Cu".into(), "B.Cu".into()),
+            locked: true,
+            tented: true,
+        },
+    ];
+    let mut ir_abc = BoardIr::from_spec(&abc).unwrap();
+    fill_zones(&mut ir_abc);
+    let abc_splits: Vec<_> = check_board_drc(&ir_abc)
+        .violations
+        .into_iter()
+        .filter(|v| v.kind == ViolationKind::PlaneSplitCrossing)
+        .collect();
+    assert_eq!(abc_splits.len(), 2, "A->B + B->C: {abc_splits:?}");
+    assert!(
+        abc_splits
+            .iter()
+            .any(|v| v.message.contains("between A and B"))
+    );
+    assert!(abc_splits.iter().any(|v| {
+        v.message
+            .contains("from B to C across layer transition/via")
+    }));
+
+    // 2. Direct split A -> B at x=8mm + distant via-bridged hop B -> A at x=28mm.
+    let mut aba = abc;
+    aba.pours.truncate(1);
+    aba.pours.extend([
+        PourSpec {
+            name: "NET_A_L".into(),
+            net: "A".into(),
+            layer: "In3.Cu".into(),
+            outline: rect_outline(mm(1.0), mm(1.0), mm(7.8), mm(29.0)),
+            remove_islands: false,
+            ..Default::default()
+        },
+        PourSpec {
+            name: "NET_B_M".into(),
+            net: "B".into(),
+            layer: "In3.Cu".into(),
+            outline: rect_outline(mm(8.2), mm(1.0), mm(24.8), mm(29.0)),
+            remove_islands: false,
+            ..Default::default()
+        },
+        PourSpec {
+            name: "NET_A_R".into(),
+            net: "A".into(),
+            layer: "In3.Cu".into(),
+            outline: rect_outline(mm(25.2), mm(1.0), mm(39.0), mm(29.0)),
+            remove_islands: false,
+            ..Default::default()
+        },
+    ]);
+    aba.tracks[1].b = Pt::new(mm(28.0), mm(15.0));
+    aba.tracks[2].a = Pt::new(mm(28.0), mm(15.0));
+    aba.vias[1].pos = Pt::new(mm(28.0), mm(15.0));
+    let mut ir_aba = BoardIr::from_spec(&aba).unwrap();
+    fill_zones(&mut ir_aba);
+    let aba_splits: Vec<_> = check_board_drc(&ir_aba)
+        .violations
+        .into_iter()
+        .filter(|v| v.kind == ViolationKind::PlaneSplitCrossing)
+        .collect();
+    assert_eq!(aba_splits.len(), 2, "A->B + distant B->A: {aba_splits:?}");
+    assert!(
+        aba_splits
+            .iter()
+            .any(|v| v.message.contains("between A and B"))
+    );
+    assert!(
+        aba_splits
+            .iter()
+            .any(|v| v.message.contains("across layer transition/via")
+                && v.pos_nm == Pt::new(mm(28.0), mm(15.0)))
+    );
+
+    // 3. Same-layer T-junction over an unexempt void (no vias, launch pad on T1) -> no via-hop duplicate.
+    let mut tj = four_layer_jlc_spec("t_junc");
+    tj.footprints.insert(
+        "SMD_P".into(),
+        FootprintSpec::Custom {
+            pads: vec![PadDef {
+                name: "1".into(),
+                kind: PadKind::Smd,
+                shape: PadShape::Rect {
+                    width: mm(0.8),
+                    height: mm(0.8),
+                },
+                pos: Pt::new(0, 0),
+                rot_deg: 0.0,
+                drill_nm: None,
+                drill_size_nm: None,
+                layers: vec!["F.Cu".into()],
+                mask_margin_nm: None,
+                paste_margin_nm: None,
+            }],
+            courtyard: vec![],
+            graphics: vec![],
+            keepouts: vec![],
+            models: vec![],
+            pin_types: BTreeMap::new(),
+            pin_names: BTreeMap::new(),
+            height_nm: None,
+        },
+    );
+    tj.placements.push(Placement {
+        refdes: "U1".into(),
+        footprint: "SMD_P".into(),
+        pos: Pt::new(mm(4.0), mm(15.0)),
+        pin_nets: BTreeMap::from([("1".into(), "SIG".into())]),
+        ..Default::default()
+    });
+    tj.pours = vec![
+        PourSpec {
+            name: "GND_L".into(),
+            net: "GND".into(),
+            layer: "In1.Cu".into(),
+            outline: rect_outline(mm(1.0), mm(1.0), mm(14.5), mm(29.0)),
+            remove_islands: false,
+            ..Default::default()
+        },
+        PourSpec {
+            name: "PWR_R".into(),
+            net: "3V3".into(),
+            layer: "In1.Cu".into(),
+            outline: rect_outline(mm(15.5), mm(1.0), mm(39.0), mm(29.0)),
+            remove_islands: false,
+            ..Default::default()
+        },
+    ];
+    tj.tracks = vec![
+        Track {
+            net: "SIG".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(4.0), mm(15.0)),
+            b: Pt::new(mm(15.0), mm(15.0)),
+            width: um(350.0),
+            locked: true,
+        },
+        Track {
+            net: "SIG".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(15.0), mm(15.0)),
+            b: Pt::new(mm(28.0), mm(15.0)),
+            width: um(350.0),
+            locked: true,
+        },
+        Track {
+            net: "SIG".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(15.0), mm(15.0)),
+            b: Pt::new(mm(15.0), mm(22.0)),
+            width: um(350.0),
+            locked: true,
+        },
+    ];
+    tj.constraints.impedance.push(ImpedanceRule {
+        name: "SIG50".into(),
+        nets: vec!["SIG".into()],
+        net_class: None,
+        target_ohm: 50.0,
+        tolerance_pct: 10.0,
+        layers: vec!["F.Cu".into()],
+        ref_layers: vec!["In1.Cu".into()],
+        check_ref_plane: true,
+    });
+    let mut ir_tj = BoardIr::from_spec(&tj).unwrap();
+    fill_zones(&mut ir_tj);
+    let tj_splits: Vec<_> = check_board_drc(&ir_tj)
+        .violations
+        .into_iter()
+        .filter(|v| v.kind == ViolationKind::PlaneSplitCrossing)
+        .collect();
+    assert!(!tj_splits.is_empty());
+    assert!(
+        !tj_splits
+            .iter()
+            .any(|v| v.message.contains("across layer transition/via")),
+        "unexpected via-hop duplicate on same-layer T-junction: {tj_splits:?}"
+    );
+}
+
+#[test]
+fn roast_cli_unscoped_diff_pair_and_overlapping_ref_layer() {
+    let mut spec = six_layer_imp_spec("cli_dp_roast");
+    spec.constraints.diff_pairs = vec![
+        DiffPairRule {
+            name: "DP_U".into(),
+            pos_net: "DP_P".into(),
+            neg_net: "DP_N".into(),
+            width_nm: Some(um(150.0)),
+            gap_nm: Some(um(150.0)),
+            target_zdiff_ohm: Some(100.0),
+            layers: vec![],
+            ref_layers: vec!["In3.Cu".into()],
+            ..Default::default()
+        },
+        DiffPairRule {
+            name: "DP_LAP".into(),
+            pos_net: "LP_P".into(),
+            neg_net: "LP_N".into(),
+            width_nm: Some(um(150.0)),
+            gap_nm: Some(um(150.0)),
+            target_zdiff_ohm: Some(100.0),
+            layers: vec!["F.Cu".into(), "F.Cu".into(), "B.Cu".into()],
+            ref_layers: vec!["F.Cu".into(), "B.Cu".into()],
+            ..Default::default()
+        },
+        DiffPairRule {
+            name: "DP_ONLY_F".into(),
+            pos_net: "OF_P".into(),
+            neg_net: "OF_N".into(),
+            width_nm: Some(um(150.0)),
+            gap_nm: Some(um(150.0)),
+            target_zdiff_ohm: Some(100.0),
+            layers: vec!["F.Cu".into()],
+            ..Default::default()
+        },
+    ];
+    let dir = temp_dir("cli_roast_dp");
+    let spec_path = dir.join("board.json");
+    fs::write(&spec_path, serde_json::to_string_pretty(&spec).unwrap()).unwrap();
+    let bin = env!("CARGO_BIN_EXE_boardc");
+
+    // 1. Unscoped DP_U: F.Cu resolves In1.Cu (shielded from In3.Cu), In2.Cu keeps In3.Cu.
+    let out_u = Command::new(bin)
+        .args([
+            "impedance",
+            spec_path.to_str().unwrap(),
+            "--diff-pair",
+            "DP_U",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_u.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_u.stderr)
+    );
+    let res_u: Vec<ImpedanceResult> = serde_json::from_slice(&out_u.stdout).unwrap();
+    let f_res = res_u.iter().find(|r| r.layer == "F.Cu").unwrap();
+    assert_eq!(f_res.ref_layers, vec!["In1.Cu"]);
+    let in2_res = res_u.iter().find(|r| r.layer == "In2.Cu").unwrap();
+    assert_eq!(in2_res.ref_layers, vec!["In3.Cu"]);
+
+    // 2. Overlapping layers & ref_layers deduplicates and skips self-reference cleanly.
+    let out_lap = Command::new(bin)
+        .args([
+            "impedance",
+            spec_path.to_str().unwrap(),
+            "--diff-pair",
+            "DP_LAP",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_lap.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_lap.stderr)
+    );
+    let res_lap: Vec<ImpedanceResult> = serde_json::from_slice(&out_lap.stdout).unwrap();
+    assert_eq!(res_lap.len(), 2);
+    assert_eq!(res_lap[0].layer, "F.Cu");
+    assert_eq!(res_lap[0].ref_layers, vec!["B.Cu"]);
+    assert_eq!(res_lap[1].layer, "B.Cu");
+    assert_eq!(res_lap[1].ref_layers, vec!["F.Cu"]);
+
+    // 3. --diff-pair DP_LAP --ref-layer F.Cu filters F.Cu out cleanly.
+    let out_filt = Command::new(bin)
+        .args([
+            "impedance",
+            spec_path.to_str().unwrap(),
+            "--diff-pair",
+            "DP_LAP",
+            "--ref-layer",
+            "F.Cu",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_filt.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_filt.stderr)
+    );
+    let res_filt: Vec<ImpedanceResult> = serde_json::from_slice(&out_filt.stdout).unwrap();
+    assert_eq!(res_filt.len(), 1);
+    assert_eq!(res_filt[0].layer, "B.Cu");
+    assert_eq!(res_filt[0].ref_layers, vec!["F.Cu"]);
+
+    // 4. --diff-pair DP_ONLY_F --ref-layer F.Cu errors cleanly when no layers remain.
+    let out_empty = Command::new(bin)
+        .args([
+            "impedance",
+            spec_path.to_str().unwrap(),
+            "--diff-pair",
+            "DP_ONLY_F",
+            "--ref-layer",
+            "F.Cu",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_empty.status.success());
 }

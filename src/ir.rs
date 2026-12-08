@@ -1334,6 +1334,8 @@ pub struct DiffPairRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zdiff_tolerance_pct: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ref_layers: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub check_ref_plane: bool,

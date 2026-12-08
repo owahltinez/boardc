@@ -99,6 +99,46 @@ fn pick_nearest_refs(
     (above, below)
 }
 
+fn layer_has_plane_or_pour(board: &BoardIr, idx: usize, name: &str) -> bool {
+    board
+        .layers
+        .get(idx)
+        .is_some_and(|l| l.kind == LayerKind::Plane)
+        || board.pours.iter().any(|p| p.layer == name)
+        || board.filled_pours.iter().any(|p| p.layer == name)
+}
+
+/// Filters rule `ref_layers` for `layer`, dropping self-references and shielded layers on unscoped rules.
+pub fn effective_rule_refs(
+    board: &BoardIr,
+    layer: &str,
+    rule_layers_empty: bool,
+    ref_layers: &[String],
+) -> Vec<String> {
+    let distinct: Vec<String> = ref_layers
+        .iter()
+        .filter(|rl| rl.as_str() != layer)
+        .cloned()
+        .collect();
+    if !rule_layers_empty || distinct.is_empty() {
+        return distinct;
+    }
+    let cu = board.copper_layer_names();
+    let Some(layer_idx) = cu.iter().position(|c| c == layer) else {
+        return distinct;
+    };
+    distinct
+        .into_iter()
+        .filter(|rl| {
+            let Some(ref_idx) = cu.iter().position(|c| c == rl) else {
+                return true;
+            };
+            let (lo, hi) = (layer_idx.min(ref_idx), layer_idx.max(ref_idx));
+            !(lo + 1..hi).any(|k| layer_has_plane_or_pour(board, k, &cu[k]))
+        })
+        .collect()
+}
+
 /// Resolves stackup transmission-line geometry and reference plane(s) for a signal layer.
 pub fn resolve_layer_geometry(
     board: &BoardIr,
@@ -125,10 +165,6 @@ pub fn resolve_layer_geometry(
             .get(i)
             .is_some_and(|l| l.kind == LayerKind::Plane)
     };
-    let has_pour = |name: &str| {
-        board.pours.iter().any(|p| p.layer == name)
-            || board.filled_pours.iter().any(|p| p.layer == name)
-    };
 
     let (above_idx, below_idx, ref_source) = if !explicit_ref_layers.is_empty() {
         let mut ref_indices = Vec::with_capacity(explicit_ref_layers.len());
@@ -147,7 +183,9 @@ pub fn resolve_layer_geometry(
         let (a, b) = pick_nearest_refs(layer_idx, cu.len(), |i| ref_indices.contains(&i));
         (a, b, RefPlaneSource::Explicit)
     } else {
-        let (ra, rb) = pick_nearest_refs(layer_idx, cu.len(), |i| is_plane(i) || has_pour(cu[i].0));
+        let (ra, rb) = pick_nearest_refs(layer_idx, cu.len(), |i| {
+            layer_has_plane_or_pour(board, i, cu[i].0)
+        });
         if ra.is_some() || rb.is_some() {
             let src = if ra.into_iter().chain(rb).all(is_plane) {
                 RefPlaneSource::Plane
