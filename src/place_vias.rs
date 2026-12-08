@@ -25,7 +25,7 @@ use crate::route_diff_geom::{via_clears_track, via_clears_via};
 use crate::shapes::{ResolvedShape, transform_pad_local_pt};
 use crate::spec_validate::validate_via_spans;
 use crate::zone_scene::match_pour_specs;
-use crate::zones::fill_zones;
+use crate::zones::{ZoneReport, fill_zones};
 
 const PLANE_DROP_BATCH_SIZE: usize = 16;
 
@@ -308,11 +308,29 @@ fn count_sealed_bga_pads(board: &BoardIr) -> usize {
         .sum()
 }
 
+#[derive(Clone, Copy)]
+struct PourBaseline {
+    island_count: usize,
+    connected_terminals: usize,
+    unconnected_terminals: usize,
+}
+
+fn pour_baselines(rep: &ZoneReport) -> Vec<PourBaseline> {
+    rep.pours
+        .iter()
+        .map(|p| PourBaseline {
+            island_count: p.island_count,
+            connected_terminals: p.connected_terminals,
+            unconnected_terminals: p.unconnected_terminals,
+        })
+        .collect()
+}
+
 struct PowerViaSolver<'a> {
     board: &'a mut BoardIr,
     probe: BoardIr,
     indexed_pours: Vec<IndexedFilledPour>,
-    baseline_chokes: usize,
+    baseline_pours: Vec<PourBaseline>,
     baseline_sealed: usize,
     pads: Vec<PadItem>,
     pad_bboxes: Vec<BBoxNm>,
@@ -1004,16 +1022,35 @@ impl<'a> PowerViaSolver<'a> {
             return false;
         }
         if !self.board.pours.is_empty() {
+            let added_vias = &self.board.vias[prev_vias_len..];
+            let added_tracks = &self.board.tracks[prev_tracks_len..];
             let mut next_probe = self.probe.clone();
-            next_probe
-                .vias
-                .extend(self.board.vias[prev_vias_len..].iter().cloned());
-            next_probe
-                .tracks
-                .extend(self.board.tracks[prev_tracks_len..].iter().cloned());
+            next_probe.vias.extend(added_vias.iter().cloned());
+            next_probe.tracks.extend(added_tracks.iter().cloned());
             let zone_rep = fill_zones(&mut next_probe);
-            if zone_rep.chokes.len() > self.baseline_chokes {
-                return false;
+            for (cur, base) in zone_rep.pours.iter().zip(&self.baseline_pours) {
+                if cur.island_count > base.island_count
+                    || (cur.island_count == 0 && base.island_count > 0)
+                {
+                    return false;
+                }
+                let has_other_net = added_vias.iter().any(|v| {
+                    !same_named_net(&v.net, &cur.net)
+                        && v.touches_layer(&cur.layer, &self.board.layers)
+                }) || added_tracks
+                    .iter()
+                    .any(|t| !same_named_net(&t.net, &cur.net) && t.layer == cur.layer);
+                if has_other_net
+                    && (cur.unconnected_terminals > base.unconnected_terminals
+                        || cur.connected_terminals < base.connected_terminals)
+                {
+                    return false;
+                }
+            }
+            for (base, cur) in self.baseline_pours.iter_mut().zip(&zone_rep.pours) {
+                base.island_count = base.island_count.min(cur.island_count);
+                base.connected_terminals = cur.connected_terminals;
+                base.unconnected_terminals = cur.unconnected_terminals;
             }
             self.indexed_pours = build_indexed_pours(&next_probe);
             next_probe.filled_pours.clear();
@@ -1698,13 +1735,13 @@ pub(crate) fn solve_power_vias(
     };
 
     let mut probe = make_probe_board(board);
-    let (baseline_chokes, indexed_pours) = if !probe.pours.is_empty() {
+    let (baseline_pours, indexed_pours) = if !probe.pours.is_empty() {
         let rep = fill_zones(&mut probe);
         let idx_pours = build_indexed_pours(&probe);
         probe.filled_pours.clear();
-        (rep.chokes.len(), idx_pours)
+        (pour_baselines(&rep), idx_pours)
     } else {
-        (0, Vec::new())
+        (Vec::new(), Vec::new())
     };
 
     let mut via_grid = SpatialGrid::new_dynamic(2_000_000);
@@ -1757,7 +1794,7 @@ pub(crate) fn solve_power_vias(
         board,
         probe,
         indexed_pours,
-        baseline_chokes,
+        baseline_pours,
         baseline_sealed,
         pads,
         pad_bboxes,
@@ -1905,6 +1942,39 @@ mod tests {
     use super::*;
     use crate::drc::check_board_drc;
     use crate::ir::{BoardSpec, FootprintDef, Keepout, KeepoutKind, PourSpec, Side, mm};
+    use crate::zones::ChokeKind;
+
+    fn test_via(net: &str, x_mm: f64, y_mm: f64) -> Via {
+        Via {
+            net: net.into(),
+            pos: Pt::new(mm(x_mm), mm(y_mm)),
+            diameter: 450_000,
+            drill: 200_000,
+            layers: ("F.Cu".into(), "B.Cu".into()),
+            locked: true,
+            tented: true,
+        }
+    }
+
+    fn fill_with_via(board: &BoardIr, via: &Via) -> ZoneReport {
+        let mut check = board.clone();
+        check.vias.push(via.clone());
+        fill_zones(&mut check)
+    }
+
+    fn rect_keepout(layer: &str, x0: Nm, y0: Nm, x1: Nm, y1: Nm) -> Keepout {
+        Keepout {
+            kind: KeepoutKind::Copper,
+            layers: vec![layer.into()],
+            poly: vec![
+                Pt::new(x0, y0),
+                Pt::new(x1, y0),
+                Pt::new(x1, y1),
+                Pt::new(x0, y1),
+            ],
+            max_height_nm: None,
+        }
+    }
 
     fn make_smd_board(
         name: &str,
@@ -1994,17 +2064,9 @@ via_drill_nm = 200000
         );
         board.rules.via_at_smd = true;
         for (y0, y1) in [(0, 6_600_000), (7_400_000, 14_000_000)] {
-            board.keepouts.push(Keepout {
-                kind: KeepoutKind::Copper,
-                layers: vec!["B.Cu".into()],
-                poly: vec![
-                    Pt::new(mm(12.0), y0),
-                    Pt::new(mm(13.0), y0),
-                    Pt::new(mm(13.0), y1),
-                    Pt::new(mm(12.0), y1),
-                ],
-                max_height_nm: None,
-            });
+            board
+                .keepouts
+                .push(rect_keepout("B.Cu", mm(12.0), y0, mm(13.0), y1));
         }
         board.pours.push(PourSpec {
             name: "GND_B".into(),
@@ -2111,42 +2173,22 @@ via_drill_nm = 200000
     }
 
     #[test]
-    fn same_net_terminal_transition_narrow_neck_caught_by_probe_fill_zones() {
+    fn same_net_terminal_transition_narrow_neck_allowed_by_probe_fill_zones() {
         let mut board = make_smd_board("same_net_neck", 16.0, 14.0, &[]);
-        board.vias.push(Via {
-            net: "GND".into(),
-            pos: Pt::new(mm(4.0), mm(7.0)),
-            diameter: 450_000,
-            drill: 200_000,
-            layers: ("F.Cu".into(), "B.Cu".into()),
-            locked: true,
-            tented: true,
-        });
+        board.vias.push(test_via("GND", 4.0, 7.0));
         // Narrow 0.3mm peninsula on B.Cu from x=8..14mm, y=6.85..7.15mm (< 0.4mm required neck width).
         for (y0, y1) in [(0, 6_850_000), (7_150_000, 14_000_000)] {
-            board.keepouts.push(Keepout {
-                kind: KeepoutKind::Copper,
-                layers: vec!["B.Cu".into()],
-                poly: vec![
-                    Pt::new(mm(8.0), y0),
-                    Pt::new(mm(16.0), y0),
-                    Pt::new(mm(16.0), y1),
-                    Pt::new(mm(8.0), y1),
-                ],
-                max_height_nm: None,
-            });
+            board
+                .keepouts
+                .push(rect_keepout("B.Cu", mm(8.0), y0, mm(16.0), y1));
         }
-        board.keepouts.push(Keepout {
-            kind: KeepoutKind::Copper,
-            layers: vec!["B.Cu".into()],
-            poly: vec![
-                Pt::new(mm(14.0), 6_850_000),
-                Pt::new(mm(16.0), 6_850_000),
-                Pt::new(mm(16.0), 7_150_000),
-                Pt::new(mm(14.0), 7_150_000),
-            ],
-            max_height_nm: None,
-        });
+        board.keepouts.push(rect_keepout(
+            "B.Cu",
+            mm(14.0),
+            6_850_000,
+            mm(16.0),
+            7_150_000,
+        ));
         board.pours.push(PourSpec {
             name: "GND_B".into(),
             net: "GND".into(),
@@ -2157,35 +2199,52 @@ via_drill_nm = 200000
             ..Default::default()
         });
 
-        let cu_layers = board.copper_layer_names();
-        let pads = collect_pads(&board, &cu_layers);
-        let pad_bboxes: Vec<BBoxNm> = pads
-            .iter()
-            .map(|p| pad_query_bbox(p.bbox, p.drill_shape.as_ref()))
-            .collect();
-        let mut probe = make_probe_board(&board);
-        let base_rep = fill_zones(&mut probe);
-        // With only 1 GND terminal (< 2), the 0.3mm peninsula triggers no NarrowNeck choke yet.
+        let cfg = PowerViaOptions::default();
+        let (mut solver, base_rep) = make_test_solver(&mut board, &cfg);
         assert_eq!(base_rep.chokes.len(), 0);
+
+        // Placing a second GND via on the peninsula tip (< 2 -> >= 2 terminals) triggers advisory NarrowNeck.
+        let tip_via = test_via("GND", 13.0, 7.0);
+        let tip_rep = fill_with_via(solver.board, &tip_via);
+        assert!(
+            tip_rep
+                .chokes
+                .iter()
+                .any(|c| c.kind == ChokeKind::NarrowNeck)
+        );
+        assert_eq!(tip_rep.pours[0].island_count, 1);
+        assert_eq!(tip_rep.pours[0].unconnected_terminals, 0);
+        assert!(solver.try_commit_vias(vec![tip_via], None, false));
+        assert_eq!(solver.board.vias.len(), 2);
+    }
+
+    fn make_test_solver<'a>(
+        board: &'a mut BoardIr,
+        cfg: &'a PowerViaOptions,
+    ) -> (PowerViaSolver<'a>, ZoneReport) {
+        let cu_layers = board.copper_layer_names();
+        let mut probe = make_probe_board(board);
+        let base_rep = fill_zones(&mut probe);
+        let baseline_pours = pour_baselines(&base_rep);
         let indexed_pours = build_indexed_pours(&probe);
         probe.filled_pours.clear();
 
-        let cfg = PowerViaOptions::default();
         let mut via_grid = SpatialGrid::new_dynamic(2_000_000);
-        let via_bboxes = vec![BBoxNm::from_pt(
-            board.vias[0].pos,
-            board.vias[0].diameter / 2,
-        )];
-        via_grid.insert(0, via_bboxes[0]);
-        let mut solver = PowerViaSolver {
-            board: &mut board,
+        let mut via_bboxes = Vec::with_capacity(board.vias.len());
+        for (vi, v) in board.vias.iter().enumerate() {
+            let bb = BBoxNm::from_pt(v.pos, v.diameter / 2);
+            via_bboxes.push(bb);
+            via_grid.insert(vi, bb);
+        }
+        let solver = PowerViaSolver {
+            board,
             probe,
             indexed_pours,
-            baseline_chokes: base_rep.chokes.len(),
+            baseline_pours,
             baseline_sealed: 0,
-            pads,
-            pad_grid: SpatialGrid::new(pad_bboxes.iter().copied(), 2_000_000),
-            pad_bboxes,
+            pads: Vec::new(),
+            pad_bboxes: Vec::new(),
+            pad_grid: SpatialGrid::new(std::iter::empty(), 2_000_000),
             is_dense_pad: Vec::new(),
             keepouts: Vec::new(),
             keepout_grid: SpatialGrid::new(std::iter::empty(), 2_000_000),
@@ -2196,26 +2255,318 @@ via_drill_nm = 200000
             track_bboxes: Vec::new(),
             max_clr: 150_000,
             dense_bga_zones: Vec::new(),
-            cu_layers: vec!["F.Cu".into(), "B.Cu".into()],
-            cfg: &cfg,
+            cu_layers,
+            cfg,
             scratch: GridQueryScratch::default(),
             cands: Vec::new(),
         };
+        (solver, base_rep)
+    }
 
-        // Placing a second GND via on the peninsula tip (< 2 -> >= 2 terminals) triggers NarrowNeck.
-        let tip_via = Via {
-            net: "GND".into(),
-            pos: Pt::new(mm(13.0), mm(7.0)),
-            diameter: 450_000,
-            drill: 200_000,
-            layers: ("F.Cu".into(), "B.Cu".into()),
-            locked: true,
-            tented: true,
+    #[test]
+    fn try_commit_vias_rejects_unconnected_terminal_and_worsening_split_pour() {
+        let mut unconn_board =
+            make_smd_board("unconn_term", 16.0, 14.0, &[("TP1", 13.5, 7.0, "GND")]);
+        unconn_board.footprints.get_mut("PAD").unwrap().pads[0].shape = PadShape::Rect {
+            width: 200_000,
+            height: 200_000,
         };
-        let mut check_board = solver.board.clone();
-        check_board.vias.push(tip_via.clone());
-        assert!(fill_zones(&mut check_board).chokes.len() > base_rep.chokes.len());
-        assert!(!solver.try_commit_vias(vec![tip_via], None, false));
-        assert_eq!(solver.board.vias.len(), 1);
+        unconn_board.placements[0].side = Side::Bottom;
+        unconn_board.vias.push(test_via("GND", 4.0, 7.0));
+        // Bay [8.0..13.60] x [6.75..7.25] keeps TP1 connected until a VCC via at x=13.0 pinches the tip.
+        for (y0, y1) in [(0, 6_750_000), (7_250_000, 14_000_000)] {
+            unconn_board
+                .keepouts
+                .push(rect_keepout("B.Cu", mm(8.0), y0, mm(16.0), y1));
+        }
+        unconn_board.keepouts.push(rect_keepout(
+            "B.Cu",
+            13_600_000,
+            6_750_000,
+            mm(16.0),
+            7_250_000,
+        ));
+        unconn_board.pours.push(PourSpec {
+            name: "GND_B".into(),
+            net: "GND".into(),
+            layer: "B.Cu".into(),
+            outline: unconn_board.outline.clone(),
+            min_width_nm: 250_000,
+            ..Default::default()
+        });
+
+        let cfg = PowerViaOptions::default();
+        let (mut unconn_solver, unconn_base) = make_test_solver(&mut unconn_board, &cfg);
+        assert_eq!(unconn_base.pours[0].unconnected_terminals, 0);
+        let disconnect_via = test_via("VCC", 13.0, 7.0);
+        let check_unconn_rep = fill_with_via(unconn_solver.board, &disconnect_via);
+        assert_eq!(check_unconn_rep.pours[0].unconnected_terminals, 1);
+        assert!(!unconn_solver.try_commit_vias(vec![disconnect_via], None, false));
+        assert_eq!(unconn_solver.board.vias.len(), 1);
+
+        let mut split_board = make_smd_board("worsen_split", 16.0, 14.0, &[]);
+        for x in [3.0, 9.0, 14.5] {
+            split_board.vias.push(test_via("GND", x, 7.0));
+        }
+        split_board
+            .keepouts
+            .push(rect_keepout("B.Cu", mm(6.0), 0, mm(7.0), mm(14.0)));
+        for (y0, y1) in [(0, 6_600_000), (7_400_000, 14_000_000)] {
+            split_board
+                .keepouts
+                .push(rect_keepout("B.Cu", mm(11.5), y0, mm(12.5), y1));
+        }
+        split_board.pours.push(PourSpec {
+            name: "GND_B".into(),
+            net: "GND".into(),
+            layer: "B.Cu".into(),
+            outline: split_board.outline.clone(),
+            min_width_nm: 200_000,
+            ..Default::default()
+        });
+
+        let (mut split_solver, split_base) = make_test_solver(&mut split_board, &cfg);
+        assert_eq!(split_base.pours[0].island_count, 2);
+        let split_via = test_via("VCC", 12.0, 7.0);
+        let check_split_rep = fill_with_via(split_solver.board, &split_via);
+        assert_eq!(check_split_rep.pours[0].island_count, 3);
+        assert!(!split_solver.try_commit_vias(vec![split_via], None, false));
+        assert_eq!(split_solver.board.vias.len(), 3);
+    }
+
+    #[test]
+    fn multi_layer_same_net_void_allows_pofv_and_rejects_later_opposite_net_disconnect() {
+        let spec: BoardSpec = toml::from_str(&format!(
+            r#"
+name = "ml_same_net_void"
+size_nm = [{}, {}]
+[[layers]]
+name = "F.Cu"
+kind = "signal"
+side = "top"
+[[layers]]
+name = "In1.Cu"
+kind = "plane"
+[[layers]]
+name = "In2.Cu"
+kind = "signal"
+[[layers]]
+name = "B.Cu"
+kind = "signal"
+side = "bottom"
+[rules]
+via_at_smd = true
+clearance_nm = 150000
+edge_clearance_nm = 300000
+track_width_nm = 200000
+via_dia_nm = 450000
+via_drill_nm = 200000
+"#,
+            mm(20.0),
+            mm(14.0)
+        ))
+        .unwrap();
+        let mut board = BoardIr::from_spec(&spec).unwrap();
+        board.footprints.insert(
+            "PAD".into(),
+            FootprintDef {
+                name: "PAD".into(),
+                pads: vec![PadDef {
+                    name: "1".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Rect {
+                        width: 200_000,
+                        height: 200_000,
+                    },
+                    pos: Pt::new(0, 0),
+                    rot_deg: 0.0,
+                    drill_nm: None,
+                    drill_size_nm: None,
+                    layers: vec!["F.Cu".into()],
+                    mask_margin_nm: None,
+                    paste_margin_nm: None,
+                }],
+                courtyard: Vec::new(),
+                graphics: Vec::new(),
+                keepouts: Vec::new(),
+                models: Vec::new(),
+                height_nm: None,
+                pin_types: Default::default(),
+                pin_labels: Default::default(),
+            },
+        );
+        for (rd, x) in [("U1", 5.0), ("TP1", 15.5)] {
+            board.placements.push(Placement {
+                refdes: rd.into(),
+                footprint: "PAD".into(),
+                pos: Pt::new(mm(x), mm(7.0)),
+                side: Side::Top,
+                locked: true,
+                pin_nets: [("1".into(), "GND".into())].into_iter().collect(),
+                ..Default::default()
+            });
+        }
+        board.vias.push(test_via("GND", 9.0, 7.0));
+        board
+            .keepouts
+            .push(rect_keepout("F.Cu", mm(4.0), mm(6.0), mm(6.0), mm(8.0)));
+        for (y0, y1) in [(0, 6_750_000), (7_250_000, 14_000_000)] {
+            board
+                .keepouts
+                .push(rect_keepout("F.Cu", mm(11.0), y0, mm(20.0), y1));
+        }
+        board.keepouts.push(rect_keepout(
+            "F.Cu",
+            15_600_000,
+            6_750_000,
+            mm(20.0),
+            7_250_000,
+        ));
+        board.pours.push(PourSpec {
+            name: "GND_IN1".into(),
+            net: "GND".into(),
+            layer: "In1.Cu".into(),
+            outline: board.outline.clone(),
+            min_width_nm: 200_000,
+            ..Default::default()
+        });
+        board.pours.push(PourSpec {
+            name: "GND_F".into(),
+            net: "GND".into(),
+            layer: "F.Cu".into(),
+            outline: board.outline.clone(),
+            min_width_nm: 250_000,
+            ..Default::default()
+        });
+
+        let cfg = PowerViaOptions {
+            allow_pofv: Some(true),
+            ..Default::default()
+        };
+        let mut solver_board = board.clone();
+        let (mut solver, base_rep) = make_test_solver(&mut solver_board, &cfg);
+        assert_eq!(base_rep.pours[1].unconnected_terminals, 1);
+        assert!(solver.try_commit_vias(vec![test_via("GND", 5.0, 7.0)], None, false));
+        assert!(!solver.try_commit_vias(vec![test_via("VCC", 15.0, 7.0)], None, false));
+
+        let rep = solve_power_vias(&mut board, &cfg).unwrap();
+        assert!(rep.ok, "solve_power_vias failed: {rep:?}");
+        assert!(
+            board
+                .vias
+                .iter()
+                .any(|v| v.net == "GND" && v.pos == Pt::new(mm(5.0), mm(7.0))),
+            "expected GND POFV via inside F.Cu void: {:?}",
+            board.vias
+        );
+        let (mut post_solver, _) = make_test_solver(&mut board, &cfg);
+        assert!(!post_solver.try_commit_vias(vec![test_via("VCC", 15.0, 7.0)], None, false));
+    }
+
+    #[test]
+    fn cross_pour_cancellation_and_stale_baseline_rejected() {
+        let mut board = make_smd_board("cross_pour", 20.0, 14.0, &[]);
+        for x in [1.5, 5.8, 16.0] {
+            board.vias.push(test_via("GND", x, 7.0));
+        }
+        // Pour A (F.Cu, x=0..9): bridge at x=4.5..5.5 + small dead island at [7.0..7.7] x [6.65..7.35].
+        for (y0, y1) in [(0, 6_600_000), (7_400_000, 14_000_000)] {
+            board
+                .keepouts
+                .push(rect_keepout("F.Cu", mm(4.5), y0, mm(5.5), y1));
+        }
+        for (y0, y1) in [(0, 6_650_000), (7_350_000, 14_000_000)] {
+            board
+                .keepouts
+                .push(rect_keepout("F.Cu", mm(7.0), y0, mm(9.0), y1));
+        }
+        board
+            .keepouts
+            .push(rect_keepout("F.Cu", mm(6.0), 0, mm(7.0), mm(14.0)));
+        board.keepouts.push(rect_keepout(
+            "F.Cu",
+            7_700_000,
+            6_650_000,
+            mm(9.0),
+            7_350_000,
+        ));
+        // Pour B (B.Cu, x=0..20): narrow bridge at x=11.5..12.5.
+        for (y0, y1) in [(0, 6_600_000), (7_400_000, 14_000_000)] {
+            board
+                .keepouts
+                .push(rect_keepout("B.Cu", mm(11.5), y0, mm(12.5), y1));
+        }
+        board.pours.push(PourSpec {
+            name: "GND_F".into(),
+            net: "GND".into(),
+            layer: "F.Cu".into(),
+            outline: vec![
+                Pt::new(0, 0),
+                Pt::new(mm(9.0), 0),
+                Pt::new(mm(9.0), mm(14.0)),
+                Pt::new(0, mm(14.0)),
+            ],
+            min_width_nm: 200_000,
+            remove_islands: false,
+            ..Default::default()
+        });
+        board.pours.push(PourSpec {
+            name: "GND_B".into(),
+            net: "GND".into(),
+            layer: "B.Cu".into(),
+            outline: board.outline.clone(),
+            min_width_nm: 200_000,
+            ..Default::default()
+        });
+
+        let cfg = PowerViaOptions::default();
+        let (mut solver, base_rep) = make_test_solver(&mut board, &cfg);
+        assert_eq!(
+            (
+                base_rep.pours[0].island_count,
+                base_rep.pours[1].island_count
+            ),
+            (2, 1)
+        );
+        // Batch erodes Pour A (2 -> 1) while splitting Pour B (1 -> 2): must be rejected.
+        assert!(!solver.try_commit_vias(
+            vec![test_via("VCC", 7.35, 7.0), test_via("VCC", 12.0, 7.0)],
+            None,
+            false
+        ));
+        // Clean erosion of Pour A (2 -> 1) commits and tightens baseline_pours[0].island_count to 1.
+        assert!(solver.try_commit_vias(vec![test_via("VCC", 7.35, 7.0)], None, false));
+        // Splitting Pour A back (1 -> 2) must be rejected against the tightened baseline.
+        assert!(!solver.try_commit_vias(vec![test_via("VCC", 5.0, 7.0)], None, false));
+    }
+
+    #[test]
+    fn try_commit_vias_rejects_complete_pour_wipeout() {
+        let mut board = make_smd_board("wipeout", 16.0, 14.0, &[]);
+        board.pours.push(PourSpec {
+            name: "GND_B".into(),
+            net: "GND".into(),
+            layer: "B.Cu".into(),
+            outline: vec![
+                Pt::new(7_650_000, 6_650_000),
+                Pt::new(8_350_000, 6_650_000),
+                Pt::new(8_350_000, 7_350_000),
+                Pt::new(7_650_000, 7_350_000),
+            ],
+            min_width_nm: 200_000,
+            remove_islands: false,
+            ..Default::default()
+        });
+
+        let cfg = PowerViaOptions::default();
+        let (mut solver, base_rep) = make_test_solver(&mut board, &cfg);
+        assert_eq!(base_rep.pours[0].island_count, 1);
+        let wipe_via = test_via("VCC", 8.0, 7.0);
+        assert_eq!(
+            fill_with_via(solver.board, &wipe_via).pours[0].island_count,
+            0
+        );
+        assert!(!solver.try_commit_vias(vec![wipe_via], None, false));
+        assert!(solver.board.vias.is_empty());
     }
 }

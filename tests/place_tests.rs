@@ -4,11 +4,12 @@ use std::process::Command;
 use boardc::drc::{ViolationKind, check_board_drc};
 use boardc::ir::{
     BgaShadowRule, BoardIr, BoardSpec, CapProximityRule, Constraints, DesignRules, FootprintSpec,
-    Keepout, KeepoutKind, LayerDef, LayerKind, MinViasRule, Placement, PourSpec, Pt, Side, mm, um,
+    Keepout, KeepoutKind, LayerDef, LayerKind, MinViasRule, PadDef, PadKind, PadShape, Placement,
+    PourSpec, Pt, Side, Via, mm, um,
 };
 use boardc::place::{PlaceOptions, PowerViaOptions, legalize_placement, solve_power_vias};
 use boardc::preflight::run_preflight;
-use boardc::zones::fill_zones;
+use boardc::zones::{ChokeKind, fill_zones};
 
 fn rect_pts(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<Pt> {
     vec![
@@ -938,4 +939,183 @@ fn legalize_placement_overhang_enforces_courtyard_keepout_npth_cutout_and_stays_
     );
     let drc3 = check_board_drc(&b3);
     assert!(drc3.passed, "{:?}", drc3.violations);
+}
+
+#[test]
+fn six_layer_04mm_bga_pofv_gnd_allows_advisory_narrow_neck_on_vddcore() {
+    let mut footprints = BTreeMap::new();
+    footprints.insert(
+        "BGA49_04MM".into(),
+        FootprintSpec::Bga {
+            rows: 7,
+            cols: 7,
+            pitch_nm: um(400.0),
+            ball_dia_nm: Some(um(250.0)),
+            pad_dia_nm: Some(um(220.0)),
+            mask_margin_nm: None,
+            paste_margin_nm: None,
+            pin_types: Default::default(),
+            pin_names: BTreeMap::new(),
+            height_nm: None,
+        },
+    );
+
+    footprints.insert(
+        "VDD_PAD".into(),
+        FootprintSpec::Custom {
+            pads: vec![PadDef {
+                name: "1".into(),
+                kind: PadKind::Smd,
+                shape: PadShape::Circle {
+                    diameter: um(300.0),
+                },
+                pos: Pt::new(0, 0),
+                rot_deg: 0.0,
+                drill_nm: None,
+                drill_size_nm: None,
+                layers: vec!["F.Cu".into()],
+                mask_margin_nm: None,
+                paste_margin_nm: None,
+            }],
+            courtyard: rect_pts(-0.3, -0.3, 0.3, 0.3),
+            graphics: vec![],
+            keepouts: vec![],
+            models: vec![],
+            pin_types: Default::default(),
+            pin_names: BTreeMap::new(),
+            height_nm: None,
+        },
+    );
+
+    let gnd_balls = ["B3", "B5", "C4", "D3", "D5", "E4", "F3", "F5"];
+    let mut u1_nets: BTreeMap<String, String> = gnd_balls
+        .iter()
+        .map(|&ball| (ball.into(), "GND".into()))
+        .collect();
+    u1_nets.insert("D4".into(), "VDDCORE".into());
+
+    let outline = rect_pts(0.0, 0.0, 30.0, 20.0);
+    let pours = [
+        ("GND_IN1", "GND", "In1.Cu", None),
+        ("VDDCORE_IN3", "VDDCORE", "In3.Cu", Some(um(250.0))),
+        ("GND_IN4", "GND", "In4.Cu", None),
+    ]
+    .into_iter()
+    .map(|(name, net, layer, min_neck_nm)| PourSpec {
+        name: name.into(),
+        net: net.into(),
+        layer: layer.into(),
+        outline: outline.clone(),
+        min_width_nm: um(100.0),
+        min_neck_nm,
+        thermal_relief: false,
+        ..Default::default()
+    })
+    .collect();
+
+    // Pre-place VDDCORE terminals (D4 center ball + external via) so VDDCORE has >= 2 terminals.
+    let vias = [15.0, 22.0]
+        .into_iter()
+        .map(|x| Via {
+            net: "VDDCORE".into(),
+            pos: Pt::new(mm(x), mm(10.0)),
+            diameter: um(200.0),
+            drill: um(100.0),
+            layers: ("F.Cu".into(), "B.Cu".into()),
+            locked: true,
+            tented: true,
+        })
+        .collect();
+
+    let spec = BoardSpec {
+        name: "bga_04mm_6l_pofv".into(),
+        size_nm: Some([mm(30.0), mm(20.0)]),
+        layers: vec![
+            layer_sig("F.Cu", Some(Side::Top)),
+            layer_plane("In1.Cu"),
+            layer_sig("In2.Cu", None),
+            layer_plane("In3.Cu"),
+            layer_plane("In4.Cu"),
+            layer_sig("B.Cu", Some(Side::Bottom)),
+        ],
+        footprints,
+        placements: vec![
+            Placement {
+                refdes: "U1".into(),
+                footprint: "BGA49_04MM".into(),
+                pos: Pt::new(mm(15.0), mm(10.0)),
+                side: Side::Top,
+                locked: true,
+                pin_nets: u1_nets,
+                ..Default::default()
+            },
+            Placement {
+                refdes: "J_VDD".into(),
+                footprint: "VDD_PAD".into(),
+                pos: Pt::new(mm(22.0), mm(10.0)),
+                side: Side::Top,
+                locked: true,
+                pin_nets: BTreeMap::from([("1".into(), "VDDCORE".into())]),
+                ..Default::default()
+            },
+        ],
+        pours,
+        vias,
+        rules: DesignRules {
+            via_at_smd: true,
+            via_dia_nm: um(200.0),
+            via_drill_nm: um(100.0),
+            min_annular_ring_nm: um(50.0),
+            clearance_nm: um(100.0),
+            hole_clearance_nm: Some(um(100.0)),
+            hole_to_hole_nm: um(150.0),
+            track_width_nm: um(130.0),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut board = BoardIr::from_spec(&spec).unwrap();
+    let rep = solve_power_vias(&mut board, &PowerViaOptions::default()).unwrap();
+    assert!(rep.ok, "solve_power_vias failed: {rep:?}");
+    assert!(rep.unresolved.is_empty(), "{:?}", rep.unresolved);
+    assert_eq!(rep.pofv_count, gnd_balls.len(), "{rep:?}");
+    assert_eq!(rep.plane_vias_added, gnd_balls.len());
+    assert_eq!(rep.stubs_added, 0);
+
+    let zone_rep = fill_zones(&mut board);
+    assert!(
+        zone_rep
+            .chokes
+            .iter()
+            .any(|c| c.kind == ChokeKind::NarrowNeck && c.layer == "In3.Cu" && c.net == "VDDCORE"),
+        "expected NarrowNeck on In3.Cu VDDCORE, got {:?}",
+        zone_rep.chokes
+    );
+    assert!(
+        !zone_rep
+            .chokes
+            .iter()
+            .any(|c| c.kind == ChokeKind::SplitPour),
+        "unexpected SplitPour choke: {:?}",
+        zone_rep.chokes
+    );
+    let vdd_pour = zone_rep
+        .pours
+        .iter()
+        .find(|p| p.layer == "In3.Cu" && p.net == "VDDCORE")
+        .expect("missing In3.Cu VDDCORE pour summary");
+    assert_eq!(vdd_pour.island_count, 1);
+    assert!(
+        zone_rep.pours.iter().all(|p| p.unconnected_terminals == 0),
+        "unexpected unconnected terminals: {:?}",
+        zone_rep.pours
+    );
+
+    let drc = check_board_drc(&board);
+    assert!(
+        drc.passed,
+        "expected 0 DRC errors, got {:?}",
+        drc.violations
+    );
 }
