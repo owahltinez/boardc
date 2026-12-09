@@ -357,6 +357,7 @@ struct PowerViaSolver<'a> {
     board: &'a mut BoardIr,
     probe: BoardIr,
     indexed_pours: Vec<IndexedFilledPour>,
+    locked_pours: Vec<IndexedFilledPour>,
     baseline_pours: Vec<PourBaseline>,
     baseline_sealed: usize,
     pads: Vec<PadItem>,
@@ -472,19 +473,21 @@ impl<'a> PowerViaSolver<'a> {
                 center: v.pos,
                 radius: v.diameter / 2,
             };
-            self.indexed_pours.iter().any(|pour| {
-                same_named_net(&pour.net, net)
-                    && pour.layer != pad_layer
-                    && self
-                        .cu_layers
-                        .iter()
-                        .position(|l| l == &pour.layer)
-                        .is_some_and(|li| span.0 <= li && li <= span.1)
-                    && pour
-                        .islands
-                        .iter()
-                        .any(|ip| self.shape_touches_island(pour, ip, &vshape, None, batch_start))
-            })
+            let hits = |pours: &[IndexedFilledPour]| {
+                pours.iter().any(|pour| {
+                    same_named_net(&pour.net, net)
+                        && pour.layer != pad_layer
+                        && self
+                            .cu_layers
+                            .iter()
+                            .position(|l| l == &pour.layer)
+                            .is_some_and(|li| span.0 <= li && li <= span.1)
+                        && pour.islands.iter().any(|ip| {
+                            self.shape_touches_island(pour, ip, &vshape, None, batch_start)
+                        })
+                })
+            };
+            hits(&self.indexed_pours) || (!self.locked_pours.is_empty() && hits(&self.locked_pours))
         };
         if via_lands_in_target_pour(start_via, start_span) {
             return true;
@@ -2087,13 +2090,23 @@ pub(crate) fn solve_power_vias(
     };
 
     let mut probe = make_probe_board(board);
-    let (baseline_pours, indexed_pours) = if !probe.pours.is_empty() {
+    let (baseline_pours, indexed_pours, locked_pours) = if !probe.pours.is_empty() {
         let rep = fill_zones(&mut probe);
         let idx_pours = build_indexed_pours(&probe);
         probe.filled_pours.clear();
-        (pour_baselines(&rep), idx_pours)
+        let locked_pours =
+            if board.vias.iter().any(|v| !v.locked) || board.tracks.iter().any(|t| !t.locked) {
+                let mut lprobe = probe.clone();
+                lprobe.vias.retain(|v| v.locked);
+                lprobe.tracks.retain(|t| t.locked);
+                fill_zones(&mut lprobe);
+                build_indexed_pours(&lprobe)
+            } else {
+                Vec::new()
+            };
+        (pour_baselines(&rep), idx_pours, locked_pours)
     } else {
-        (Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), Vec::new())
     };
 
     let mut via_grid = SpatialGrid::new_dynamic(2_000_000);
@@ -2146,6 +2159,7 @@ pub(crate) fn solve_power_vias(
         board,
         probe,
         indexed_pours,
+        locked_pours,
         baseline_pours,
         baseline_sealed,
         pads,
@@ -2607,6 +2621,7 @@ via_drill_nm = 200000
             board,
             probe,
             indexed_pours,
+            locked_pours: Vec::new(),
             baseline_pours,
             baseline_sealed: 0,
             pads: Vec::new(),
