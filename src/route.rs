@@ -10,26 +10,22 @@ use viahop::{
     RoutedVia, RouterConfig, route_board, validate_reroute_nets,
 };
 
-use crate::drc::Violation;
 use crate::drc_connect::open_net_counts;
 use crate::drc_constraints::count_length_violations;
 use crate::drc_dangling::CopperContext;
 use crate::drc_scene::{
-    NetClearance, PourItem, collect_drc_grids, collect_pads, collect_pours, collect_tracks,
-    collect_vias, layer_mask_for_name,
+    NetClearance, PourItem, collect_drc_grids, collect_pads_for_nets, collect_teardrops_for_nets,
+    collect_tracks_for_nets, collect_vias_for_nets, layer_mask_for_name,
 };
 use crate::geom::{EPS_NM, SpatialGrid};
-use crate::ir::{BoardIr, Nm, PourPoly, Pt, Track, Via, nm_to_um, um};
+use crate::ir::{BoardIr, FilledPour, Nm, PourPoly, Pt, Track, Via, nm_to_um, um};
 use crate::poly_index::IndexedPour;
 pub use crate::route_bridge::to_viahop_board;
 use crate::route_bridge::{
     pt_from_viahop, pt_to_viahop, to_viahop_board_with_layers, via_spanned_indices,
 };
 use crate::route_diff::route_diff_pairs;
-use crate::route_resolve::{
-    count_unlocked_routed_drc_errors, count_unlocked_routed_drc_errors_in_viols,
-    resolve_post_route_conflicts,
-};
+use crate::route_resolve::{count_unlocked_routed_drc_errors, resolve_post_route_conflicts};
 use crate::route_spans::{apply_post_route_via_spans, plan_span_phases};
 use crate::spec_validate::{validate_diff_pairs, validate_via_spans};
 use crate::tune::{TuneOptions, tune_match_groups};
@@ -270,45 +266,97 @@ fn write_routes_to_board(board: &mut BoardIr, vboard: &ViahopBoard, routes: &[Ne
 
 const MAX_STUB_LEN_NM: Nm = 80_000;
 
-pub(crate) fn prune_dead_end_stubs(
+#[derive(Clone, Copy)]
+pub(crate) enum PrunePours<'a> {
+    PreZone(&'a [FilledPour]),
+    Filled,
+}
+
+fn board_prune_pours(board: &BoardIr) -> PrunePours<'static> {
+    if board.pours.is_empty() {
+        PrunePours::Filled
+    } else {
+        PrunePours::PreZone(&[])
+    }
+}
+
+pub(crate) fn expand_net_filter(
+    board: &BoardIr,
+    filter: Option<&HashSet<String>>,
+) -> Option<HashSet<String>> {
+    filter.map(|f| {
+        board
+            .all_net_names()
+            .into_iter()
+            .filter(|n| board.net_in_filter(n, f))
+            .collect()
+    })
+}
+
+pub(crate) fn net_is_eligible(
+    board: &BoardIr,
+    ignored: &HashSet<String>,
+    exact_targets: Option<&HashSet<String>>,
+    net: &str,
+) -> bool {
+    !net.is_empty()
+        && !board.is_net_ignored(net, ignored)
+        && exact_targets.is_none_or(|t| t.contains(net))
+}
+
+fn make_pour_item<'a>(
+    board: &BoardIr,
+    cu_layers: &[String],
+    id: usize,
+    net: &'a str,
+    layer: &'a str,
+    poly: &'a PourPoly,
+) -> PourItem<'a> {
+    let indexed = IndexedPour::new(poly);
+    let bbox = indexed.outer.bbox;
+    let (layer_idx, layer_mask) = layer_mask_for_name(layer, cu_layers);
+    PourItem {
+        label: format!("pour#{id}"),
+        net,
+        layer,
+        layer_idx,
+        layer_mask,
+        poly,
+        bbox,
+        indexed,
+        clearance_override: None,
+        clr: NetClearance::of(board, net),
+    }
+}
+
+pub(crate) fn prune_dead_end_stubs_on_board(
     board: &mut BoardIr,
-    vboard: &ViahopBoard,
+    ignored_nets: &HashSet<String>,
     targets: Option<&HashSet<String>>,
-) -> (usize, f64, usize) {
-    let eligible_tracks: Vec<usize> = board
-        .tracks
-        .iter()
-        .enumerate()
-        .filter_map(|(i, t)| {
-            (!t.locked
-                && !t.net.is_empty()
-                && is_target_routable_net(vboard, targets, &t.net)
-                && t.a.dist(t.b) <= MAX_STUB_LEN_NM as f64 + EPS_NM)
-                .then_some(i)
-        })
-        .collect();
-    let eligible_vias: Vec<usize> = board
-        .vias
-        .iter()
-        .enumerate()
-        .filter_map(|(i, v)| {
-            (!v.locked && !v.net.is_empty() && is_target_routable_net(vboard, targets, &v.net))
-                .then_some(i)
-        })
-        .collect();
-    if eligible_tracks.is_empty() && eligible_vias.is_empty() {
-        return (0, 0.0, 0);
+    pours_mode: PrunePours<'_>,
+    prune_existing_stubs: bool,
+) -> (usize, usize) {
+    let in_scope = |net: &str| net_is_eligible(board, ignored_nets, targets, net);
+    let has_eligible_via = board.vias.iter().any(|v| !v.locked && in_scope(&v.net));
+    let has_existing_stub_cand = prune_existing_stubs
+        && board.tracks.iter().any(|t| {
+            !t.locked && in_scope(&t.net) && t.a.dist(t.b) <= MAX_STUB_LEN_NM as f64 + EPS_NM
+        });
+    if !has_eligible_via && !has_existing_stub_cand {
+        return (0, 0);
     }
 
-    let (alive_tracks, alive_vias) = {
+    let (alive_tracks, alive_vias, track_board_idx, via_board_idx) = {
         let cu_layers = board.copper_layer_names();
-        let pads = collect_pads(board, &cu_layers);
-        let vias = collect_vias(board, &cu_layers);
-        let unfilled_polys: Vec<(&str, &str, PourPoly)> = if board.filled_pours.is_empty() {
-            board
+        let pads = collect_pads_for_nets(board, &cu_layers, in_scope);
+        let (tracks, track_board_idx) = collect_tracks_for_nets(board, &cu_layers, in_scope);
+        let (vias, via_board_idx) = collect_vias_for_nets(board, &cu_layers, in_scope);
+        let teardrops = collect_teardrops_for_nets(board, &cu_layers, in_scope);
+        let unfilled_polys: Vec<(&str, &str, PourPoly)> = match pours_mode {
+            PrunePours::PreZone(_) => board
                 .pours
                 .iter()
-                .filter(|p| p.outline.len() >= 3)
+                .filter(|p| p.outline.len() >= 3 && in_scope(&p.net))
                 .map(|p| {
                     (
                         p.net.as_str(),
@@ -319,99 +367,142 @@ pub(crate) fn prune_dead_end_stubs(
                         },
                     )
                 })
-                .collect()
-        } else {
-            Vec::new()
+                .collect(),
+            PrunePours::Filled => Vec::new(),
         };
-        let pours: Vec<PourItem<'_>> = if board.filled_pours.is_empty() {
-            unfilled_polys
-                .iter()
-                .enumerate()
-                .map(|(id, (net, layer, poly))| {
-                    let indexed = IndexedPour::new(poly);
-                    let bbox = indexed.outer.bbox;
-                    let (layer_idx, layer_mask) = layer_mask_for_name(layer, &cu_layers);
-                    PourItem {
-                        label: format!("unfilled_pour#{id}"),
-                        net,
-                        layer,
-                        layer_idx,
-                        layer_mask,
-                        poly,
-                        bbox,
-                        indexed,
-                        clearance_override: None,
-                        clr: NetClearance::of(board, net),
+        let mut pours: Vec<PourItem<'_>> = Vec::new();
+        for fp in &board.filled_pours {
+            if !in_scope(&fp.net) {
+                continue;
+            }
+            for poly in &fp.polys {
+                if poly.outer.len() >= 3 {
+                    let id = pours.len();
+                    pours.push(make_pour_item(
+                        board, &cu_layers, id, &fp.net, &fp.layer, poly,
+                    ));
+                }
+            }
+        }
+        let trusted_pour_count = pours.len();
+        if let PrunePours::PreZone(extra) = pours_mode {
+            for (net, layer, poly) in &unfilled_polys {
+                let id = pours.len();
+                pours.push(make_pour_item(board, &cu_layers, id, net, layer, poly));
+            }
+            for fp in extra {
+                if !in_scope(&fp.net)
+                    || board
+                        .pours
+                        .iter()
+                        .any(|p| p.net == fp.net && p.layer == fp.layer && p.outline.len() >= 3)
+                {
+                    continue;
+                }
+                for poly in &fp.polys {
+                    if poly.outer.len() >= 3 {
+                        let id = pours.len();
+                        pours.push(make_pour_item(
+                            board, &cu_layers, id, &fp.net, &fp.layer, poly,
+                        ));
                     }
-                })
-                .collect()
-        } else {
-            collect_pours(board)
-        };
-        let tracks = collect_tracks(board, &cu_layers);
+                }
+            }
+        }
         let pad_grid = SpatialGrid::new(pads.iter().map(|p| p.bbox), 2_000_000);
-        let grids = collect_drc_grids(&cu_layers, &pad_grid, &vias, &tracks, &[]);
+        let grids = collect_drc_grids(&cu_layers, &pad_grid, &vias, &tracks, &teardrops);
         let mut ctx = CopperContext::new(
-            board,
-            &cu_layers,
-            &pads,
-            &vias,
-            &pours,
-            &tracks,
-            &[],
-            &grids,
+            board, &cu_layers, &pads, &vias, &pours, &tracks, &teardrops, &grids,
         );
+        ctx.trusted_pour_count = trusted_pour_count;
+
+        let unlocked_track_mask: Vec<bool> = track_board_idx
+            .iter()
+            .map(|&bi| !board.tracks[bi].locked)
+            .collect();
+        let unlocked_tracks: Vec<usize> = unlocked_track_mask
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &u)| u.then_some(i))
+            .collect();
+        let eligible_vias: Vec<usize> = via_board_idx
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &bi)| (!board.vias[bi].locked).then_some(i))
+            .collect();
+        let mut freed_end = vec![0u8; tracks.len()];
         let mut pruned_at: HashMap<(&str, &str, Pt), f64> = HashMap::new();
+        let mut run_tracks = prune_existing_stubs;
 
         loop {
-            loop {
-                let mut changed = false;
-                for &i in &eligible_tracks {
-                    if !ctx.alive_tracks[i] {
-                        continue;
-                    }
-                    let tr = &tracks[i];
-                    let a_anch = ctx.is_track_endpoint_anchored(i, tr.a);
-                    let b_anch = ctx.is_track_endpoint_anchored(i, tr.b);
-                    if a_anch && b_anch {
-                        continue;
-                    }
-                    let anchor = a_anch.then_some(tr.a).or_else(|| b_anch.then_some(tr.b));
-                    let prior = match (a_anch, b_anch) {
-                        (true, false) => pruned_at
-                            .get(&(tr.layer, tr.net, tr.b))
-                            .copied()
-                            .unwrap_or(0.0),
-                        (false, true) => pruned_at
-                            .get(&(tr.layer, tr.net, tr.a))
-                            .copied()
-                            .unwrap_or(0.0),
-                        _ => {
-                            pruned_at
-                                .get(&(tr.layer, tr.net, tr.a))
-                                .copied()
-                                .unwrap_or(0.0)
-                                + pruned_at
+            if run_tracks {
+                loop {
+                    let mut changed = false;
+                    for &i in &unlocked_tracks {
+                        if !ctx.alive_tracks[i] {
+                            continue;
+                        }
+                        let fe = freed_end[i];
+                        if !prune_existing_stubs && fe == 0 {
+                            continue;
+                        }
+                        let tr = &tracks[i];
+                        let len = tr.a.dist(tr.b);
+                        if fe == 0 && len > MAX_STUB_LEN_NM as f64 + EPS_NM {
+                            continue;
+                        }
+                        let a_anch = ctx.is_track_endpoint_anchored(i, tr.a);
+                        let b_anch = ctx.is_track_endpoint_anchored(i, tr.b);
+                        if a_anch && b_anch {
+                            continue;
+                        }
+                        let via_freed = (!a_anch && (fe & 1) != 0) || (!b_anch && (fe & 2) != 0);
+                        if !via_freed && !prune_existing_stubs {
+                            continue;
+                        }
+                        let anchor = a_anch.then_some(tr.a).or_else(|| b_anch.then_some(tr.b));
+                        let mut total_chain_len = len;
+                        if !via_freed {
+                            let prior = match (a_anch, b_anch) {
+                                (true, false) => pruned_at
                                     .get(&(tr.layer, tr.net, tr.b))
                                     .copied()
-                                    .unwrap_or(0.0)
+                                    .unwrap_or(0.0),
+                                (false, true) => pruned_at
+                                    .get(&(tr.layer, tr.net, tr.a))
+                                    .copied()
+                                    .unwrap_or(0.0),
+                                _ => {
+                                    pruned_at
+                                        .get(&(tr.layer, tr.net, tr.a))
+                                        .copied()
+                                        .unwrap_or(0.0)
+                                        + pruned_at
+                                            .get(&(tr.layer, tr.net, tr.b))
+                                            .copied()
+                                            .unwrap_or(0.0)
+                                }
+                            };
+                            total_chain_len += prior;
+                            if total_chain_len > MAX_STUB_LEN_NM as f64 + EPS_NM {
+                                continue;
+                            }
                         }
-                    };
-                    let total_chain_len = prior + tr.a.dist(tr.b);
-                    if total_chain_len > MAX_STUB_LEN_NM as f64 + EPS_NM {
-                        continue;
+                        if ctx.track_has_external_touch(i, anchor) {
+                            continue;
+                        }
+                        ctx.alive_tracks[i] = false;
+                        if via_freed {
+                            ctx.mark_track_freed_neighbors(i, &unlocked_track_mask, &mut freed_end);
+                        } else if let Some(anc) = anchor {
+                            *pruned_at.entry((tr.layer, tr.net, anc)).or_insert(0.0) +=
+                                total_chain_len;
+                        }
+                        changed = true;
                     }
-                    if ctx.track_has_external_touch(i, anchor) {
-                        continue;
+                    if !changed {
+                        break;
                     }
-                    ctx.alive_tracks[i] = false;
-                    if let Some(anc) = anchor {
-                        *pruned_at.entry((tr.layer, tr.net, anc)).or_insert(0.0) += total_chain_len;
-                    }
-                    changed = true;
-                }
-                if !changed {
-                    break;
                 }
             }
 
@@ -419,7 +510,8 @@ pub(crate) fn prune_dead_end_stubs(
             if !eligible_vias.is_empty() {
                 let via_counts = ctx.compute_via_connected_counts();
                 for &vi in &eligible_vias {
-                    if ctx.alive_vias[vi] && via_counts[vi] < 2 {
+                    if ctx.alive_vias[vi] && via_counts[vi] < 2 && ctx.via_can_prune_safely(vi) {
+                        ctx.mark_via_freed_tracks(vi, &unlocked_track_mask, &mut freed_end);
                         ctx.alive_vias[vi] = false;
                         via_pruned = true;
                     }
@@ -428,33 +520,49 @@ pub(crate) fn prune_dead_end_stubs(
             if !via_pruned {
                 break;
             }
+            run_tracks = true;
         }
-        (ctx.alive_tracks, ctx.alive_vias)
+        (
+            ctx.alive_tracks,
+            ctx.alive_vias,
+            track_board_idx,
+            via_board_idx,
+        )
     };
 
     let mut pruned_tracks = 0usize;
-    let mut pruned_len_nm = 0.0_f64;
-    let mut idx = 0usize;
-    board.tracks.retain(|t| {
-        let keep = alive_tracks[idx];
-        idx += 1;
+    let mut keep_tracks = vec![true; board.tracks.len()];
+    for (loc_i, &keep) in alive_tracks.iter().enumerate() {
         if !keep {
+            keep_tracks[track_board_idx[loc_i]] = false;
             pruned_tracks += 1;
-            pruned_len_nm += t.a.dist(t.b);
         }
-        keep
-    });
+    }
+    if pruned_tracks > 0 {
+        let mut idx = 0usize;
+        board.tracks.retain(|_| {
+            let keep = keep_tracks[idx];
+            idx += 1;
+            keep
+        });
+    }
     let mut pruned_vias = 0usize;
-    let mut vidx = 0usize;
-    board.vias.retain(|_| {
-        let keep = alive_vias[vidx];
-        vidx += 1;
+    let mut keep_vias = vec![true; board.vias.len()];
+    for (loc_i, &keep) in alive_vias.iter().enumerate() {
         if !keep {
+            keep_vias[via_board_idx[loc_i]] = false;
             pruned_vias += 1;
         }
-        keep
-    });
-    (pruned_tracks, pruned_len_nm, pruned_vias)
+    }
+    if pruned_vias > 0 {
+        let mut idx = 0usize;
+        board.vias.retain(|_| {
+            let keep = keep_vias[idx];
+            idx += 1;
+            keep
+        });
+    }
+    (pruned_tracks, pruned_vias)
 }
 
 pub(crate) fn expand_diff_pair_only_nets(
@@ -473,7 +581,10 @@ pub(crate) fn expand_diff_pair_only_nets(
     })
 }
 
-fn count_routed_copper(board: &BoardIr, pred: impl Fn(&str) -> bool) -> (usize, usize, f64) {
+pub(crate) fn count_routed_copper(
+    board: &BoardIr,
+    pred: impl Fn(&str) -> bool,
+) -> (usize, usize, f64) {
     let mut segs = 0usize;
     let mut len_um = 0.0_f64;
     for t in &board.tracks {
@@ -513,6 +624,7 @@ pub(crate) fn run_viahop_phase(
     timeout_secs: Option<u64>,
     use_initial: bool,
     stop_flag: Option<Arc<AtomicBool>>,
+    extra_filled_pours: &[FilledPour],
     acc: &mut PhaseAccum,
 ) {
     let initial_routes = use_initial.then(|| build_initial_routes(board, vboard));
@@ -534,7 +646,14 @@ pub(crate) fn run_viahop_phase(
     };
     let result = route_board(vboard, &rcfg);
     write_routes_to_board(board, vboard, &result.routes);
-    prune_dead_end_stubs(board, vboard, reroute_nets.as_ref());
+    let prune_targets = expand_net_filter(board, reroute_nets.as_ref());
+    prune_dead_end_stubs_on_board(
+        board,
+        &rcfg.ignored_nets,
+        prune_targets.as_ref(),
+        PrunePours::PreZone(extra_filled_pours),
+        true,
+    );
     let s = result.stats;
     acc.passes_run = acc.passes_run.max(s.passes_run);
     acc.starts_run = acc.starts_run.max(s.starts_run);
@@ -585,19 +704,30 @@ pub(crate) fn apply_match_group_tuning(
     let mut modified_tracks = false;
     let has_tune_rules = board.constraints.has_tune_rules();
     if has_tune_rules {
-        let len_before: f64 = board.tracks.iter().map(|t| t.a.dist(t.b)).sum();
+        let expanded = expand_diff_pair_only_nets(board, only_nets);
         let tune = tune_match_groups(
             board,
             &TuneOptions {
-                only_nets: expand_diff_pair_only_nets(board, only_nets),
+                only_nets: expanded.clone(),
                 ignored_nets: ignored_nets.clone(),
             },
         );
-        let len_after: f64 = board.tracks.iter().map(|t| t.a.dist(t.b)).sum();
         modified_tracks = tune.added_meanders > 0 || tune.added_segments > 0;
-        summary.total_segments += tune.added_segments;
-        summary.total_wirelength_um =
-            (summary.total_wirelength_um + (len_after - len_before) / 1000.0).max(0.0);
+        if modified_tracks {
+            let exact_targets = expand_net_filter(board, expanded.as_ref());
+            prune_dead_end_stubs_on_board(
+                board,
+                ignored_nets,
+                exact_targets.as_ref(),
+                board_prune_pours(board),
+                true,
+            );
+            let (segs, vias, wl) =
+                count_routed_copper(board, |n| !board.is_net_ignored(n, ignored_nets));
+            summary.total_segments = segs;
+            summary.total_vias = vias;
+            summary.total_wirelength_um = wl;
+        }
         summary.elapsed_ms += tune.elapsed_ms;
     }
     if has_tune_rules || !board.constraints.max_lengths.is_empty() {
@@ -706,7 +836,11 @@ pub(crate) fn route_board_ir_inner(
         None
     };
 
-    let mut resolved_viols: Option<Vec<Violation>> = None;
+    let expanded_cfg_reroute = expand_net_filter(
+        board,
+        expand_diff_pair_only_nets(board, cfg.reroute_nets.clone()).as_ref(),
+    );
+    let mut resolved_drc_errors: Option<usize> = None;
     let (mut summary, unconnected_nets) = if has_viahop_work {
         let use_initial = cfg.resume || eff_reroute.is_some();
         let mut acc = PhaseAccum {
@@ -773,6 +907,7 @@ pub(crate) fn route_board_ir_inner(
                     phase_timeout,
                     use_initial,
                     stop_flag.clone(),
+                    &[],
                     &mut acc,
                 );
             }
@@ -792,12 +927,33 @@ pub(crate) fn route_board_ir_inner(
                 phase_timeout,
                 use_initial,
                 stop_flag.clone(),
+                &[],
                 &mut acc,
             );
         }
 
+        if !diff_out.protected_nets.is_empty() && !stopped_by_diff {
+            let dp_prune_targets: HashSet<String> = diff_out
+                .protected_nets
+                .iter()
+                .filter(|n| {
+                    net_is_eligible(board, &cfg.ignored_nets, expanded_cfg_reroute.as_ref(), n)
+                })
+                .cloned()
+                .collect();
+            if !dp_prune_targets.is_empty() {
+                prune_dead_end_stubs_on_board(
+                    board,
+                    &cfg.ignored_nets,
+                    Some(&dp_prune_targets),
+                    board_prune_pours(board),
+                    true,
+                );
+            }
+        }
+
         if !acc.stopped_early {
-            resolved_viols = Some(resolve_post_route_conflicts(
+            resolved_drc_errors = Some(resolve_post_route_conflicts(
                 board,
                 vboard,
                 cfg,
@@ -808,6 +964,15 @@ pub(crate) fn route_board_ir_inner(
                 stop_flag.as_ref(),
                 &mut acc,
             )?);
+        } else {
+            let exact_reroute = expand_net_filter(board, eff_reroute.as_ref());
+            prune_dead_end_stubs_on_board(
+                board,
+                &eff_ignored,
+                exact_reroute.as_ref(),
+                board_prune_pours(board),
+                false,
+            );
         }
 
         let (routable_nets, routed_nets, unconnected_pairs, unconnected_nets) =
@@ -835,8 +1000,17 @@ pub(crate) fn route_board_ir_inner(
         };
         (summary, unconnected_nets)
     } else {
-        if !stopped_by_diff && !cfg.resume && eff_reroute.is_none() {
-            write_routes_to_board(board, vboard, &[]);
+        if !stopped_by_diff {
+            if !cfg.resume && eff_reroute.is_none() {
+                write_routes_to_board(board, vboard, &[]);
+            }
+            prune_dead_end_stubs_on_board(
+                board,
+                &cfg.ignored_nets,
+                expanded_cfg_reroute.as_ref(),
+                board_prune_pours(board),
+                true,
+            );
         }
         let (routable_nets, routed_nets, unconnected_pairs, unconnected_nets) =
             global_route_connectivity(board, &orig_vboard);
@@ -875,13 +1049,8 @@ pub(crate) fn route_board_ir_inner(
     } else if board.constraints.has_tune_rules() || !board.constraints.max_lengths.is_empty() {
         summary.length_violations = count_length_violations(board);
     }
-    summary.drc_violations = match resolved_viols.as_deref() {
-        Some(viols) if !tuned_modified => count_unlocked_routed_drc_errors_in_viols(
-            board,
-            viols,
-            cfg.reroute_nets.as_ref(),
-            &cfg.ignored_nets,
-        ),
+    summary.drc_violations = match resolved_drc_errors {
+        Some(n) if !tuned_modified => n,
         _ => count_unlocked_routed_drc_errors(
             board,
             cfg.reroute_nets.as_ref(),

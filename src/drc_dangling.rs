@@ -1,14 +1,32 @@
 use std::collections::VecDeque;
 
 use crate::drc::{Severity, Violation, ViolationKind};
-use crate::drc_scene::{DrcGrids, PadItem, PourItem, TeardropItem, TrackItem, ViaItem};
+use crate::drc_scene::{
+    DrcGrids, PadItem, PourItem, TeardropItem, TrackItem, ViaItem, all_cu_mask,
+};
 use crate::geom::{GridQueryScratch, SpatialGrid, point_to_segment_dist, segment_to_segment_dist};
-use crate::ir::{BBoxNm, BoardIr, Nm, PadKind, Pt, same_named_net};
+use crate::ir::{BBoxNm, BoardIr, Nm, PadKind, Pt, Via, same_named_net};
 use crate::shapes::ResolvedShape;
 
 const TOUCH_TOL_NM: f64 = 1.0;
 const PRUNE_COPPER_TOL_NM: f64 = 2_000.0;
 const PRUNE_PAD_NM: Nm = 2_002;
+const MAX_VIA_BFS_VISITED: usize = 32;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopperNode {
+    Pad(usize),
+    Barrel(usize),
+    Track(usize),
+    Pour(usize),
+    Teardrop(usize),
+    Via(usize),
+}
+
+enum NodeGeom<'a> {
+    Shape(&'a ResolvedShape),
+    Pour(&'a PourItem<'a>),
+}
 
 pub(crate) struct CopperContext<'a> {
     cu_layers: &'a [String],
@@ -18,6 +36,7 @@ pub(crate) struct CopperContext<'a> {
     vias: &'a [ViaItem],
     via_spanned_idx: Vec<Vec<usize>>,
     pours: &'a [PourItem<'a>],
+    pub(crate) trusted_pour_count: usize,
     tracks: &'a [TrackItem<'a>],
     teardrops: &'a [TeardropItem<'a>],
     grids: &'a DrcGrids<'a>,
@@ -65,11 +84,10 @@ impl<'a> CopperContext<'a> {
                 2_000_000,
             )
         });
-        let via_spanned_idx = board
-            .vias
+        let via_spanned_idx = vias
             .iter()
             .map(|v| {
-                v.spanned_layers(cu_layers, &board.layers)
+                Via::spanned_layers_of(&v.layers, cu_layers, &board.layers)
                     .into_iter()
                     .filter_map(|l| cu_layers.iter().position(|c| c == &l))
                     .collect()
@@ -83,6 +101,7 @@ impl<'a> CopperContext<'a> {
             vias,
             via_spanned_idx,
             pours,
+            trusted_pour_count: pours.len(),
             tracks,
             teardrops,
             grids,
@@ -120,6 +139,15 @@ impl<'a> CopperContext<'a> {
     }
 
     pub(crate) fn is_track_endpoint_anchored(&mut self, track_idx: usize, p: Pt) -> bool {
+        self.is_track_endpoint_anchored_pours(track_idx, p, self.pours.len())
+    }
+
+    fn is_track_endpoint_anchored_pours(
+        &mut self,
+        track_idx: usize,
+        p: Pt,
+        pour_limit: usize,
+    ) -> bool {
         let tr = &self.tracks[track_idx];
         if tr.net.is_empty() {
             return false;
@@ -151,7 +179,7 @@ impl<'a> CopperContext<'a> {
                 center: p,
                 radius: 0,
             };
-            self.pours.iter().any(|pour| {
+            self.pours[..pour_limit].iter().any(|pour| {
                 pour.layer == tr.layer
                     && same_named_net(pour.net, tr.net)
                     && pour.indexed.dist_to_shape_bounded(&pt_shape, 2) <= TOUCH_TOL_NM
@@ -544,6 +572,352 @@ impl<'a> CopperContext<'a> {
             }
         }
         counts
+    }
+
+    pub(crate) fn mark_via_freed_tracks(
+        &mut self,
+        via_idx: usize,
+        unlocked: &[bool],
+        freed_end: &mut [u8],
+    ) {
+        let via = &self.vias[via_idx];
+        let q = via.bbox.expand(2);
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let mut cands = std::mem::take(&mut self.candidates);
+        self.grids
+            .track_grid
+            .query_with(q, &mut scratch, &mut cands);
+        for &ti in &cands {
+            if !self.alive_tracks[ti] || !unlocked[ti] {
+                continue;
+            }
+            let tr = &self.tracks[ti];
+            if !same_named_net(tr.net, &via.net) || !self.via_touches_layer(via_idx, tr.layer) {
+                continue;
+            }
+            if via.shape.dist_to_point(tr.a) <= TOUCH_TOL_NM {
+                freed_end[ti] |= 1;
+            }
+            if via.shape.dist_to_point(tr.b) <= TOUCH_TOL_NM {
+                freed_end[ti] |= 2;
+            }
+        }
+        self.scratch = scratch;
+        self.candidates = cands;
+    }
+
+    pub(crate) fn mark_track_freed_neighbors(
+        &mut self,
+        track_idx: usize,
+        unlocked: &[bool],
+        freed_end: &mut [u8],
+    ) {
+        let tr = &self.tracks[track_idx];
+        let q = tr.bbox.expand(2);
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let mut cands = std::mem::take(&mut self.candidates);
+        if let Some(li) = tr.layer_idx {
+            let (layer_idxs, layer_grid) = &self.grids.tracks_by_layer[li];
+            layer_grid.query_with(q, &mut scratch, &mut cands);
+            for &loc_oi in &cands {
+                let oi = layer_idxs[loc_oi];
+                if oi == track_idx || !self.alive_tracks[oi] || !unlocked[oi] {
+                    continue;
+                }
+                let other = &self.tracks[oi];
+                if !same_named_net(other.net, tr.net) || !other.bbox.intersects(q) {
+                    continue;
+                }
+                if point_to_segment_dist(other.a, tr.a, tr.b) <= TOUCH_TOL_NM {
+                    freed_end[oi] |= 1;
+                }
+                if point_to_segment_dist(other.b, tr.a, tr.b) <= TOUCH_TOL_NM {
+                    freed_end[oi] |= 2;
+                }
+            }
+        } else {
+            self.grids
+                .track_grid
+                .query_with(q, &mut scratch, &mut cands);
+            for &oi in &cands {
+                if oi == track_idx || !self.alive_tracks[oi] || !unlocked[oi] {
+                    continue;
+                }
+                let other = &self.tracks[oi];
+                if other.layer != tr.layer
+                    || !same_named_net(other.net, tr.net)
+                    || !other.bbox.intersects(q)
+                {
+                    continue;
+                }
+                if point_to_segment_dist(other.a, tr.a, tr.b) <= TOUCH_TOL_NM {
+                    freed_end[oi] |= 1;
+                }
+                if point_to_segment_dist(other.b, tr.a, tr.b) <= TOUCH_TOL_NM {
+                    freed_end[oi] |= 2;
+                }
+            }
+        }
+        self.scratch = scratch;
+        self.candidates = cands;
+    }
+
+    fn node_info(&self, node: CopperNode, full_cu_mask: u64) -> (u64, BBoxNm, NodeGeom<'_>) {
+        match node {
+            CopperNode::Pad(pi) => (
+                self.pads[pi].layer_mask,
+                self.pads[pi].bbox,
+                NodeGeom::Shape(&self.pads[pi].shape),
+            ),
+            CopperNode::Barrel(pi) => {
+                let b = self.tht_barrels[pi]
+                    .as_ref()
+                    .expect("barrel node has tht_barrel");
+                (full_cu_mask, b.bbox(), NodeGeom::Shape(b))
+            }
+            CopperNode::Track(ti) => (
+                self.tracks[ti].layer_mask,
+                self.tracks[ti].bbox,
+                NodeGeom::Shape(&self.tracks[ti].shape),
+            ),
+            CopperNode::Pour(pi) => (
+                self.pours[pi].layer_mask,
+                self.pours[pi].bbox,
+                NodeGeom::Pour(&self.pours[pi]),
+            ),
+            CopperNode::Teardrop(tdi) => (
+                self.teardrops[tdi].layer_mask,
+                self.teardrops[tdi].bbox,
+                NodeGeom::Shape(&self.teardrops[tdi].shape),
+            ),
+            CopperNode::Via(vi) => (
+                self.vias[vi].layer_mask,
+                self.vias[vi].bbox,
+                NodeGeom::Shape(&self.vias[vi].shape),
+            ),
+        }
+    }
+
+    fn nodes_touch(&self, a: CopperNode, b: CopperNode, full_cu_mask: u64) -> bool {
+        let (ma, ba, ga) = self.node_info(a, full_cu_mask);
+        let (mb, bb, gb) = self.node_info(b, full_cu_mask);
+        if (ma & mb) == 0 || !ba.expand(2).intersects(bb) {
+            return false;
+        }
+        match (ga, gb) {
+            (NodeGeom::Pour(pa), NodeGeom::Pour(pb)) => {
+                pa.indexed.dist_to_pour_bounded(&pb.indexed, 2) <= TOUCH_TOL_NM
+            }
+            (NodeGeom::Pour(p), NodeGeom::Shape(s)) | (NodeGeom::Shape(s), NodeGeom::Pour(p)) => {
+                p.indexed.dist_to_shape_bounded(s, 2) <= TOUCH_TOL_NM
+            }
+            (NodeGeom::Shape(sa), NodeGeom::Shape(sb)) => sa.dist_to_shape(sb) <= TOUCH_TOL_NM,
+        }
+    }
+
+    fn try_add_node(
+        &self,
+        src: CopperNode,
+        cand: CopperNode,
+        full_cu_mask: u64,
+        limit: usize,
+        out: &mut Vec<CopperNode>,
+    ) -> bool {
+        if out.len() >= limit {
+            return true;
+        }
+        if cand != src && !out.contains(&cand) && self.nodes_touch(src, cand, full_cu_mask) {
+            out.push(cand);
+            return out.len() >= limit;
+        }
+        false
+    }
+
+    fn push_touching_nodes(
+        &mut self,
+        src: CopperNode,
+        net: &str,
+        exclude_via: usize,
+        full_cu_mask: u64,
+        limit: usize,
+        out: &mut Vec<CopperNode>,
+    ) {
+        if out.len() >= limit {
+            return;
+        }
+        let (_, src_bbox, _) = self.node_info(src, full_cu_mask);
+        let q = src_bbox.expand(2);
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let mut cands = std::mem::take(&mut self.candidates);
+        let mut full = false;
+
+        self.pad_grid().query_with(q, &mut scratch, &mut cands);
+        for &pi in &cands {
+            if self.pads[pi].kind == PadKind::Npth || !same_named_net(&self.pads[pi].net, net) {
+                continue;
+            }
+            if self.try_add_node(src, CopperNode::Pad(pi), full_cu_mask, limit, out) {
+                full = true;
+                break;
+            }
+            if self.tht_barrels[pi].is_some()
+                && self.try_add_node(src, CopperNode::Barrel(pi), full_cu_mask, limit, out)
+            {
+                full = true;
+                break;
+            }
+        }
+
+        if !full {
+            self.grids
+                .track_grid
+                .query_with(q, &mut scratch, &mut cands);
+            for &ti in &cands {
+                if !self.alive_tracks[ti] || !same_named_net(self.tracks[ti].net, net) {
+                    continue;
+                }
+                if self.try_add_node(src, CopperNode::Track(ti), full_cu_mask, limit, out) {
+                    full = true;
+                    break;
+                }
+            }
+        }
+
+        if !full {
+            for pi in 0..self.trusted_pour_count {
+                if !same_named_net(self.pours[pi].net, net) {
+                    continue;
+                }
+                if self.try_add_node(src, CopperNode::Pour(pi), full_cu_mask, limit, out) {
+                    full = true;
+                    break;
+                }
+            }
+        }
+
+        if !full && !self.teardrops.is_empty() {
+            self.grids
+                .teardrop_grid
+                .query_with(q, &mut scratch, &mut cands);
+            for &tdi in &cands {
+                if !same_named_net(self.teardrops[tdi].net, net) {
+                    continue;
+                }
+                if self.try_add_node(src, CopperNode::Teardrop(tdi), full_cu_mask, limit, out) {
+                    full = true;
+                    break;
+                }
+            }
+        }
+
+        if !full {
+            self.grids.via_grid.query_with(q, &mut scratch, &mut cands);
+            for &vj in &cands {
+                if vj == exclude_via
+                    || !self.alive_vias[vj]
+                    || !same_named_net(&self.vias[vj].net, net)
+                {
+                    continue;
+                }
+                if self.try_add_node(src, CopperNode::Via(vj), full_cu_mask, limit, out) {
+                    break;
+                }
+            }
+        }
+
+        self.scratch = scratch;
+        self.candidates = cands;
+    }
+
+    // Returns false if removing `via_idx` would disconnect touching same-net copper or unanchor a neighbor track.
+    pub(crate) fn via_can_prune_safely(&mut self, via_idx: usize) -> bool {
+        let net = self.vias[via_idx].net.as_str();
+        if net.is_empty() {
+            return true;
+        }
+        if self.cu_layers.len() > 64 {
+            return false;
+        }
+        let full_cu_mask = all_cu_mask(self.cu_layers);
+        let mut neighbors = Vec::new();
+        self.push_touching_nodes(
+            CopperNode::Via(via_idx),
+            net,
+            via_idx,
+            full_cu_mask,
+            usize::MAX,
+            &mut neighbors,
+        );
+        if neighbors.len() <= 1 {
+            return true;
+        }
+
+        let mut reached = vec![false; neighbors.len()];
+        reached[0] = true;
+        let mut stack = vec![0usize];
+        let mut reached_cnt = 1usize;
+        while let Some(u) = stack.pop() {
+            for v in 0..neighbors.len() {
+                if !reached[v] && self.nodes_touch(neighbors[u], neighbors[v], full_cu_mask) {
+                    reached[v] = true;
+                    reached_cnt += 1;
+                    stack.push(v);
+                }
+            }
+        }
+
+        let via_shape = &self.vias[via_idx].shape;
+        self.alive_vias[via_idx] = false;
+        let mut safe = neighbors.iter().all(|&n| match n {
+            CopperNode::Track(ti) => {
+                let (a, b) = (self.tracks[ti].a, self.tracks[ti].b);
+                (via_shape.dist_to_point(a) > TOUCH_TOL_NM
+                    || self.is_track_endpoint_anchored_pours(ti, a, self.trusted_pour_count))
+                    && (via_shape.dist_to_point(b) > TOUCH_TOL_NM
+                        || self.is_track_endpoint_anchored_pours(ti, b, self.trusted_pour_count))
+            }
+            _ => true,
+        });
+        if safe && reached_cnt < neighbors.len() {
+            if neighbors.len() > MAX_VIA_BFS_VISITED {
+                safe = false;
+            } else {
+                let mut visited = Vec::with_capacity(MAX_VIA_BFS_VISITED);
+                let mut queue = VecDeque::new();
+                for (idx, &n) in neighbors.iter().enumerate() {
+                    if reached[idx] {
+                        visited.push(n);
+                        queue.push_back(n);
+                    }
+                }
+                while reached_cnt < neighbors.len()
+                    && visited.len() < MAX_VIA_BFS_VISITED
+                    && let Some(u) = queue.pop_front()
+                {
+                    let before = visited.len();
+                    self.push_touching_nodes(
+                        u,
+                        net,
+                        via_idx,
+                        full_cu_mask,
+                        MAX_VIA_BFS_VISITED,
+                        &mut visited,
+                    );
+                    for &w in &visited[before..] {
+                        if let Some(pos) = neighbors.iter().position(|&n| n == w)
+                            && !reached[pos]
+                        {
+                            reached[pos] = true;
+                            reached_cnt += 1;
+                        }
+                        queue.push_back(w);
+                    }
+                }
+                safe = reached_cnt == neighbors.len();
+            }
+        }
+        self.alive_vias[via_idx] = true;
+        safe
     }
 }
 

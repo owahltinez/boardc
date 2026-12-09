@@ -27,14 +27,17 @@ use crate::preflight::{
     PreflightBlockedNet, PreflightFixedViolation, PreflightSealedPad, PreflightSummary,
     run_preflight,
 };
-use crate::route::{RouteOptions, RouteSummary, expand_diff_pair_only_nets};
+use crate::route::{
+    PrunePours, RouteOptions, RouteSummary, expand_diff_pair_only_nets, expand_net_filter,
+    prune_dead_end_stubs_on_board,
+};
 use crate::shapes::transform_pad_local_pt;
 use crate::stitch::{ViaStitchReport, stitch_vias};
 use crate::svg::write_board_svgs;
 use crate::teardrops::{TeardropReport, generate_teardrops};
 use crate::zones::{ChokeKind, ZoneChoke, ZoneReport, fill_zones};
 
-const CACHE_SCHEMA: &str = "v24";
+const CACHE_SCHEMA: &str = "v25";
 static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Pipeline stage identifier in execution order.
@@ -413,6 +416,7 @@ struct ZonesKeyInput<'a> {
 
 #[derive(Serialize, Deserialize)]
 struct ZonesCache {
+    tracks: Vec<Track>,
     vias: Vec<Via>,
     filled_teardrops: Vec<Teardrop>,
     filled_pours: Vec<FilledPour>,
@@ -819,6 +823,7 @@ pub fn compile_board(mut board: BoardIr, cfg: &BuildOptions) -> Result<BuildRepo
     let route_summary = route_cache.summary;
 
     // 5. Zones (via stitching + teardrops + Clipper2 pour fill + choke check).
+    let expanded_exact_targets = expand_net_filter(&board, expanded_targets.as_ref());
     let any_untented = board.via_stitching.iter().any(|s| !s.tented);
     let stitch_needs_fab = any_untented && board.rules.silk_to_mask_nm.is_some();
     let stitch_needs_graphics = any_untented
@@ -849,6 +854,7 @@ pub fn compile_board(mut board: BoardIr, cfg: &BuildOptions) -> Result<BuildRepo
                 && let Some((filled_pours, report)) = precomputed_zones.take()
             {
                 return Ok(ZonesCache {
+                    tracks: board.tracks.clone(),
                     vias: board.vias.clone(),
                     filled_teardrops: board.filled_teardrops.clone(),
                     filled_pours,
@@ -862,13 +868,36 @@ pub fn compile_board(mut board: BoardIr, cfg: &BuildOptions) -> Result<BuildRepo
             } else {
                 None
             };
-            let teardrops = if board.teardrops.enabled {
+            let mut teardrops = if board.teardrops.enabled {
                 Some(generate_teardrops(&mut board)?)
             } else {
                 None
             };
-            let report = fill_zones(&mut board);
+            let mut report = fill_zones(&mut board);
+            if !board.pours.is_empty() {
+                // Temporarily hide dynamic teardrops so a via-teardrop cannot block peeling its dead feeder stub.
+                let saved_tds = board
+                    .teardrops
+                    .enabled
+                    .then(|| std::mem::take(&mut board.filled_teardrops));
+                let (pt, pv) = prune_dead_end_stubs_on_board(
+                    &mut board,
+                    &eff_route_cfg.ignored_nets,
+                    expanded_exact_targets.as_ref(),
+                    PrunePours::Filled,
+                    false,
+                );
+                if pt > 0 || pv > 0 {
+                    if board.teardrops.enabled {
+                        teardrops = Some(generate_teardrops(&mut board)?);
+                    }
+                    report = fill_zones(&mut board);
+                } else if let Some(tds) = saved_tds {
+                    board.filled_teardrops = tds;
+                }
+            }
             Ok(ZonesCache {
+                tracks: board.tracks.clone(),
                 vias: board.vias.clone(),
                 filled_teardrops: board.filled_teardrops.clone(),
                 filled_pours: board.filled_pours.clone(),
@@ -878,6 +907,7 @@ pub fn compile_board(mut board: BoardIr, cfg: &BuildOptions) -> Result<BuildRepo
             })
         },
     )?;
+    board.tracks = zones_cache.tracks;
     board.vias = zones_cache.vias;
     board.filled_teardrops = zones_cache.filled_teardrops;
     board.filled_pours = zones_cache.filled_pours;
@@ -954,7 +984,10 @@ pub fn compile_board(mut board: BoardIr, cfg: &BuildOptions) -> Result<BuildRepo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{BoardSpec, ImpedanceRule, LayerDef, NetClass, NetDef, Pt, Side, mm};
+    use crate::ir::{
+        BoardSpec, FootprintSpec, ImpedanceRule, KeepoutKind, LayerDef, NetClass, NetDef, PadDef,
+        PadShape, Pt, Side, mm, um,
+    };
 
     #[test]
     fn effective_ignored_nets_includes_impedance_net_class() {
@@ -1044,5 +1077,175 @@ mod tests {
             elapsed_ms: 0,
         };
         assert!(!effective_ignored_nets(&board, &HashSet::new(), &pv).contains("VCC_IMP"));
+    }
+
+    #[test]
+    fn stage5_compile_board_repair_passes_zero_prunes_voided_via_and_dogbone() {
+        let pad_fp = FootprintSpec::Custom {
+            pads: vec![PadDef {
+                name: "1".into(),
+                kind: PadKind::Smd,
+                shape: PadShape::Circle { diameter: mm(0.6) },
+                pos: Pt::new(0, 0),
+                rot_deg: 0.0,
+                drill_nm: None,
+                drill_size_nm: None,
+                layers: vec!["F.Cu".into()],
+                mask_margin_nm: None,
+                paste_margin_nm: None,
+            }],
+            courtyard: Vec::new(),
+            graphics: Vec::new(),
+            keepouts: Vec::new(),
+            models: Vec::new(),
+            pin_types: Default::default(),
+            pin_names: BTreeMap::new(),
+            height_nm: None,
+        };
+        let place = |refdes: &str, x: f64, y: f64, net: &str| Placement {
+            refdes: refdes.into(),
+            footprint: "PAD".into(),
+            pos: Pt::new(mm(x), mm(y)),
+            side: Side::Top,
+            locked: true,
+            pin_nets: BTreeMap::from([("1".into(), net.into())]),
+            ..Default::default()
+        };
+        let spec = BoardSpec {
+            name: "stage5_prune_rp0".into(),
+            size_nm: Some([mm(24.0), mm(18.0)]),
+            layers: vec![
+                LayerDef {
+                    name: "F.Cu".into(),
+                    kind: LayerKind::Signal,
+                    side: Some(Side::Top),
+                    thickness_nm: None,
+                },
+                LayerDef {
+                    name: "B.Cu".into(),
+                    kind: LayerKind::Plane,
+                    side: Some(Side::Bottom),
+                    thickness_nm: None,
+                },
+            ],
+            footprints: BTreeMap::from([("PAD".into(), pad_fp)]),
+            placements: vec![
+                place("G1", 4.0, 12.0, "GND"),
+                place("G2", 20.0, 12.0, "GND"),
+                place("S1", 4.0, 6.0, "SIG"),
+                place("S2", 20.0, 6.0, "SIG"),
+            ],
+            pours: vec![PourSpec {
+                name: "GND_BOT".into(),
+                net: "GND".into(),
+                layer: "B.Cu".into(),
+                outline: vec![
+                    Pt::new(mm(0.5), mm(0.5)),
+                    Pt::new(mm(23.5), mm(0.5)),
+                    Pt::new(mm(23.5), mm(17.5)),
+                    Pt::new(mm(0.5), mm(17.5)),
+                ],
+                min_width_nm: um(200.0),
+                thermal_relief: false,
+                remove_islands: true,
+                ..Default::default()
+            }],
+            keepouts: vec![Keepout {
+                kind: KeepoutKind::Copper,
+                layers: vec!["B.Cu".into()],
+                poly: vec![
+                    Pt::new(mm(11.0), mm(11.0)),
+                    Pt::new(mm(13.5), mm(11.0)),
+                    Pt::new(mm(13.5), mm(14.0)),
+                    Pt::new(mm(11.0), mm(14.0)),
+                ],
+                max_height_nm: None,
+            }],
+            rules: DesignRules {
+                clearance_nm: um(150.0),
+                edge_clearance_nm: um(300.0),
+                track_width_nm: um(200.0),
+                via_dia_nm: um(450.0),
+                via_drill_nm: um(200.0),
+                min_annular_ring_nm: um(100.0),
+                hole_to_hole_nm: um(200.0),
+                via_at_smd: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mk_via = |x: f64, y: f64| Via {
+            net: "GND".into(),
+            pos: Pt::new(mm(x), mm(y)),
+            diameter: um(450.0),
+            drill: um(200.0),
+            layers: ("F.Cu".into(), "B.Cu".into()),
+            locked: false,
+            tented: true,
+        };
+        let dogbone = Track {
+            net: "GND".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(12.0), mm(12.0)),
+            b: Pt::new(mm(12.0), mm(12.4)),
+            width: um(200.0),
+            locked: false,
+        };
+        let ko_via = mk_via(12.0, 12.4);
+
+        for enable_teardrops in [false, true] {
+            let mut board = BoardIr::from_spec(&spec).unwrap();
+            // Keep GND out of effective_ignored_nets so Stage 5 tests pruning an unlocked plane-net via + dogbone.
+            board.constraints.max_lengths.push(MaxLengthRule {
+                nets: vec!["GND".into()],
+                max_nm: mm(50.0),
+            });
+            board.teardrops.enabled = enable_teardrops;
+            board.tracks = vec![
+                Track {
+                    net: "SIG".into(),
+                    layer: "F.Cu".into(),
+                    a: Pt::new(mm(4.0), mm(6.0)),
+                    b: Pt::new(mm(20.0), mm(6.0)),
+                    width: um(200.0),
+                    locked: false,
+                },
+                Track {
+                    net: "GND".into(),
+                    layer: "F.Cu".into(),
+                    a: Pt::new(mm(4.0), mm(12.0)),
+                    b: Pt::new(mm(20.0), mm(12.0)),
+                    width: um(200.0),
+                    locked: false,
+                },
+                dogbone.clone(),
+            ];
+            board.vias = vec![mk_via(4.0, 12.0), mk_via(20.0, 12.0), ko_via.clone()];
+
+            let cfg = BuildOptions {
+                use_cache: false,
+                emit_outputs: false,
+                repair_passes: 0,
+                route: RouteOptions {
+                    resume: true,
+                    max_passes: 0,
+                    multi_start: 1,
+                    optimize: false,
+                    tune_match_groups: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let report = compile_board(board, &cfg).unwrap();
+            assert!(
+                report.ok && report.drc.passed,
+                "Stage 5 rp=0 (teardrops={enable_teardrops}) must pass DRC: {:?}",
+                report.drc.violations
+            );
+            assert!(!report.board.vias.contains(&ko_via));
+            assert!(!report.board.tracks.contains(&dogbone));
+            assert!(report.board.vias.contains(&mk_via(4.0, 12.0)));
+            assert!(report.board.vias.contains(&mk_via(20.0, 12.0)));
+        }
     }
 }

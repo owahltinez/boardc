@@ -370,13 +370,25 @@ pub(crate) fn pad_annular_ring_nm(
 }
 
 pub(crate) fn collect_pads(board: &BoardIr, cu_layers: &[String]) -> Vec<PadItem> {
+    collect_pads_for_nets(board, cu_layers, |_| true)
+}
+
+pub(crate) fn collect_pads_for_nets(
+    board: &BoardIr,
+    cu_layers: &[String],
+    mut pred: impl FnMut(&str) -> bool,
+) -> Vec<PadItem> {
     let mut pads = Vec::new();
     for (pl_idx, pl) in board.placements.iter().enumerate() {
         let Some(fp) = board.footprints.get(&pl.footprint) else {
             continue;
         };
         for pad in &fp.pads {
-            let net = pl.pin_nets.get(&pad.name).cloned().unwrap_or_default();
+            let net_str = pl.pin_nets.get(&pad.name).map_or("", String::as_str);
+            if !pred(net_str) {
+                continue;
+            }
+            let net = net_str.to_string();
             let center = local_to_board(pad.pos, pl.pos.x, pl.pos.y, pl.rot_deg, pl.side);
             let shape = pad_to_world_shape(pad, pl, 16);
             let bbox = shape.bbox();
@@ -428,61 +440,81 @@ pub(crate) fn collect_pads(board: &BoardIr, cu_layers: &[String]) -> Vec<PadItem
 }
 
 pub(crate) fn collect_tracks<'a>(board: &'a BoardIr, cu_layers: &[String]) -> Vec<TrackItem<'a>> {
-    board
-        .tracks
-        .iter()
-        .enumerate()
-        .map(|(idx, t)| {
-            let shape = ResolvedShape::Capsule {
-                a: t.a,
-                b: t.b,
-                radius: t.width / 2,
-            };
-            let (layer_idx, layer_mask) = layer_mask_for_name(&t.layer, cu_layers);
-            TrackItem {
-                label: format!("track#{idx}"),
-                net: &t.net,
-                layer: &t.layer,
-                layer_idx,
-                layer_mask,
-                a: t.a,
-                b: t.b,
-                width: t.width,
-                bbox: shape.bbox(),
-                shape,
-                clr: NetClearance::of(board, &t.net),
-            }
-        })
-        .collect()
+    collect_tracks_for_nets(board, cu_layers, |_| true).0
+}
+
+pub(crate) fn collect_tracks_for_nets<'a>(
+    board: &'a BoardIr,
+    cu_layers: &[String],
+    mut pred: impl FnMut(&str) -> bool,
+) -> (Vec<TrackItem<'a>>, Vec<usize>) {
+    let mut items = Vec::new();
+    let mut indices = Vec::new();
+    for (idx, t) in board.tracks.iter().enumerate() {
+        if !pred(&t.net) {
+            continue;
+        }
+        let shape = ResolvedShape::Capsule {
+            a: t.a,
+            b: t.b,
+            radius: t.width / 2,
+        };
+        let (layer_idx, layer_mask) = layer_mask_for_name(&t.layer, cu_layers);
+        items.push(TrackItem {
+            label: format!("track#{idx}"),
+            net: &t.net,
+            layer: &t.layer,
+            layer_idx,
+            layer_mask,
+            a: t.a,
+            b: t.b,
+            width: t.width,
+            bbox: shape.bbox(),
+            shape,
+            clr: NetClearance::of(board, &t.net),
+        });
+        indices.push(idx);
+    }
+    (items, indices)
 }
 
 pub(crate) fn collect_vias(board: &BoardIr, cu_layers: &[String]) -> Vec<ViaItem> {
-    board
-        .vias
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            let shape = ResolvedShape::Circle {
-                center: v.pos,
-                radius: v.diameter / 2,
-            };
-            let spanned = v.spanned_layers(cu_layers, &board.layers);
-            let layer_mask = layer_mask_for_list(&spanned, cu_layers);
-            ViaItem {
-                label: format!("via#{i}"),
-                net: v.net.clone(),
-                pos: v.pos,
-                dia: v.diameter,
-                drill: v.drill,
-                bbox: shape.bbox(),
-                shape,
-                layers: v.layers.clone(),
-                layer_mask,
-                tented: v.tented,
-                clr: NetClearance::of(board, &v.net),
-            }
-        })
-        .collect()
+    collect_vias_for_nets(board, cu_layers, |_| true).0
+}
+
+pub(crate) fn collect_vias_for_nets(
+    board: &BoardIr,
+    cu_layers: &[String],
+    mut pred: impl FnMut(&str) -> bool,
+) -> (Vec<ViaItem>, Vec<usize>) {
+    let mut items = Vec::new();
+    let mut indices = Vec::new();
+    for (i, v) in board.vias.iter().enumerate() {
+        if !pred(&v.net) {
+            continue;
+        }
+        let shape = ResolvedShape::Circle {
+            center: v.pos,
+            radius: v.diameter / 2,
+        };
+        let spanned = v.spanned_layers(cu_layers, &board.layers);
+        let layer_mask = layer_mask_for_list(&spanned, cu_layers);
+        items.push(ViaItem {
+            label: format!("via#{i}"),
+            net: v.net.clone(),
+            pos: v.pos,
+            dia: v.diameter,
+            drill: v.drill,
+            bbox: shape.bbox(),
+            shape,
+            layers: v.layers.clone(),
+            layer_mask,
+            tented: v.tented,
+            clr: NetClearance::of(board, &v.net),
+        });
+        indices.push(i);
+    }
+    (items, indices)
 }
 
 pub(crate) fn collect_drills(
@@ -605,11 +637,19 @@ pub(crate) fn collect_teardrops<'a>(
     board: &'a BoardIr,
     cu_layers: &[String],
 ) -> Vec<TeardropItem<'a>> {
+    collect_teardrops_for_nets(board, cu_layers, |_| true)
+}
+
+pub(crate) fn collect_teardrops_for_nets<'a>(
+    board: &'a BoardIr,
+    cu_layers: &[String],
+    mut pred: impl FnMut(&str) -> bool,
+) -> Vec<TeardropItem<'a>> {
     board
         .filled_teardrops
         .iter()
         .enumerate()
-        .filter(|(_, td)| td.poly.len() >= 3)
+        .filter(|(_, td)| td.poly.len() >= 3 && pred(&td.net))
         .map(|(idx, td)| {
             let shape = ResolvedShape::polygon(td.poly.clone());
             let (layer_idx, layer_mask) = layer_mask_for_name(&td.layer, cu_layers);

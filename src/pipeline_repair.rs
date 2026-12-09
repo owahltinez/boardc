@@ -16,11 +16,13 @@ use crate::pipeline_repair_pour::{
     collect_hotspot_targets, collect_pour_hotspots, resolve_pad_centers,
 };
 use crate::route::{
-    RouteOptions, RouteSummary, apply_match_group_tuning, route_board_ir, route_board_ir_inner,
+    PrunePours, RouteOptions, RouteSummary, apply_match_group_tuning, count_routed_copper,
+    expand_diff_pair_only_nets, expand_net_filter, prune_dead_end_stubs_on_board, route_board_ir,
+    route_board_ir_inner,
 };
 use crate::route_resolve::{
     count_unlocked_routed_drc_errors, count_unlocked_routed_drc_errors_in_viols,
-    is_unlocked_routed_item,
+    is_unlocked_routed_item, violation_covered_by_pending_pour,
 };
 use crate::zones::{ZoneReport, fill_zones};
 
@@ -308,7 +310,8 @@ fn eval_repair_violations(
         if matches!(
             v.kind,
             ViolationKind::TrackDangling | ViolationKind::ViaDangling
-        ) && (net_ignored || (!zones_active && is_pour_net))
+        ) && (net_ignored
+            || (!zones_active && violation_covered_by_pending_pour(board, &v, &[])))
         {
             continue;
         }
@@ -605,13 +608,41 @@ impl<'a> RepairState<'a> {
         targets: impl IntoIterator<Item = String>,
         extra_keepouts: Vec<Keepout>,
     ) -> Result<bool, String> {
-        let cand_zone_rep = self.zone_state.is_some().then(|| fill_zones(board));
+        let target_set: HashSet<String> = targets.into_iter().collect();
+        let cand_zone_rep = if self.zone_state.is_some() {
+            let mut rep = fill_zones(board);
+            let prune_targets = expand_net_filter(
+                board,
+                expand_diff_pair_only_nets(board, Some(target_set.clone())).as_ref(),
+            );
+            let (pt, pv) = prune_dead_end_stubs_on_board(
+                board,
+                &self.cfg.ignored_nets,
+                prune_targets.as_ref(),
+                PrunePours::Filled,
+                false,
+            );
+            if pt > 0 || pv > 0 {
+                let (segs, vias, wl) = count_routed_copper(board, |n| {
+                    !board.is_net_ignored(n, &self.cfg.ignored_nets)
+                });
+                cand_summary.total_segments = segs;
+                cand_summary.total_vias = vias;
+                cand_summary.total_wirelength_um = wl;
+                rep = fill_zones(board);
+            }
+            Some(rep)
+        } else {
+            None
+        };
         let viols = check_repair_drc(board, &self.drc_static);
         let cand_drc_errors = count_unlocked_routed_drc_errors_in_viols(
             board,
             &viols,
             self.cfg.reroute_nets.as_ref(),
             &self.cfg.ignored_nets,
+            cand_zone_rep.is_some(),
+            &[],
         );
         let cand_eval = eval_repair_violations(
             board,
@@ -623,7 +654,7 @@ impl<'a> RepairState<'a> {
         if cand_eval.score.is_better_than(&self.cur_eval.score) {
             cand_summary.drc_violations = cand_drc_errors;
             self.summary = cand_summary;
-            self.repaired_nets.extend(targets);
+            self.repaired_nets.extend(target_set);
             self.cur_eval = cand_eval;
             self.pour_keepouts.extend(extra_keepouts);
             if let Some(rep) = cand_zone_rep {
@@ -1076,7 +1107,6 @@ pub(crate) fn route_with_repair_and_zones(
         .map(|limit| start + initial_route_budget(limit));
     let (initial_summary, _, init_timed_out) =
         route_with_deadline(board, &init_cfg, init_deadline)?;
-
     let initial_eval = eval_repair_state_with_static(
         board,
         &cfg.ignored_nets,
@@ -1182,6 +1212,48 @@ pub(crate) fn route_with_repair_and_zones(
         )?;
     }
 
+    let mut post_pruned = false;
+    if state.zone_state.is_some() {
+        let prune_targets = expand_net_filter(
+            board,
+            expand_diff_pair_only_nets(
+                board,
+                cfg.reroute_nets.clone().map(|mut s| {
+                    s.extend(state.repaired_nets.iter().cloned());
+                    s
+                }),
+            )
+            .as_ref(),
+        );
+        let (post_pt, post_pv) = prune_dead_end_stubs_on_board(
+            board,
+            &cfg.ignored_nets,
+            prune_targets.as_ref(),
+            PrunePours::Filled,
+            false,
+        );
+        post_pruned = post_pt > 0 || post_pv > 0;
+        if post_pruned {
+            let (segs, vias, wl) =
+                count_routed_copper(board, |n| !board.is_net_ignored(n, &cfg.ignored_nets));
+            state.summary.total_segments = segs;
+            state.summary.total_vias = vias;
+            state.summary.total_wirelength_um = wl;
+            if !state.any_stopped_early
+                && !state.can_step()
+                && state.repair_passes_run < state.repair_passes
+            {
+                state.cur_eval = eval_repair_state_with_static(
+                    board,
+                    &cfg.ignored_nets,
+                    state.summary.unconnected_pairs,
+                    state.zone_state.as_ref(),
+                    &state.drc_static,
+                );
+            }
+        }
+    }
+
     if !state.any_stopped_early
         && !state.can_step()
         && state.repair_passes_run < state.repair_passes
@@ -1195,6 +1267,13 @@ pub(crate) fn route_with_repair_and_zones(
         )
     {
         state.any_stopped_early = true;
+    }
+
+    if post_pruned {
+        state.zone_state = None;
+        if !board.pours.is_empty() {
+            board.filled_pours.clear();
+        }
     }
 
     let saved_filled_pours = if !board.pours.is_empty() {
@@ -1227,7 +1306,7 @@ pub(crate) fn route_with_repair_and_zones(
         }
         false
     };
-    if tuned_tracks || !saved_filled_pours.is_empty() {
+    if tuned_tracks || post_pruned || !saved_filled_pours.is_empty() {
         summary.drc_violations = count_unlocked_routed_drc_errors(
             board,
             cfg.reroute_nets.as_ref(),
@@ -1841,7 +1920,7 @@ kind = "signal"
 side = "top"
 [[layers]]
 name = "B.Cu"
-kind = "signal"
+kind = "plane"
 side = "bottom"
 [footprints.PAD1]
 kind = "custom"
@@ -2172,6 +2251,193 @@ track_width_nm = 200000
         assert!(
             after_tune.zones.is_none(),
             "precomputed zones must be invalidated when match-group tuning edits tracks"
+        );
+    }
+
+    #[test]
+    fn route_with_repair_and_zones_prunes_dangling_vias_and_invalidates_stale_zones() {
+        let base_toml = r#"
+name = "repair_prune_zones"
+size_nm = [24000000, 18000000]
+[[layers]]
+name = "F.Cu"
+kind = "signal"
+side = "top"
+[[layers]]
+name = "B.Cu"
+kind = "plane"
+side = "bottom"
+[footprints.PAD]
+kind = "custom"
+[[footprints.PAD.pads]]
+name = "1"
+kind = "smd"
+shape = { shape = "circle", diameter = 600000 }
+pos = { x = 0, y = 0 }
+layers = ["F.Cu"]
+[[placements]]
+refdes = "G1"
+footprint = "PAD"
+pos = { x = 4000000, y = 12000000 }
+locked = true
+pin_nets = { "1" = "GND" }
+[[placements]]
+refdes = "G2"
+footprint = "PAD"
+pos = { x = 20000000, y = 12000000 }
+locked = true
+pin_nets = { "1" = "GND" }
+[[placements]]
+refdes = "S1"
+footprint = "PAD"
+pos = { x = 4000000, y = 6000000 }
+locked = true
+pin_nets = { "1" = "SIG" }
+[[placements]]
+refdes = "S2"
+footprint = "PAD"
+pos = { x = 20000000, y = 6000000 }
+locked = true
+pin_nets = { "1" = "SIG" }
+[[pours]]
+name = "GND_BOT"
+net = "GND"
+layer = "B.Cu"
+outline = [
+  { x = 500000, y = 500000 },
+  { x = 23500000, y = 500000 },
+  { x = 23500000, y = 17500000 },
+  { x = 500000, y = 17500000 },
+]
+min_width_nm = 200000
+thermal_relief = false
+remove_islands = true
+[rules]
+clearance_nm = 150000
+edge_clearance_nm = 300000
+track_width_nm = 200000
+via_dia_nm = 450000
+via_drill_nm = 200000
+min_annular_ring_nm = 100000
+hole_to_hole_nm = 200000
+via_at_smd = true
+"#;
+        let spec: BoardSpec = toml::from_str(base_toml).unwrap();
+        let mk_via = |net: &str, x: f64, y: f64, locked: bool| Via {
+            net: net.into(),
+            pos: Pt::new(mm(x), mm(y)),
+            diameter: mm(0.45),
+            drill: mm(0.2),
+            layers: ("F.Cu".into(), "B.Cu".into()),
+            locked,
+            tented: true,
+        };
+
+        // Case A: pre-zone unlocked 1-layer SIG via is pruned while valid GND pour vias and locked via stay.
+        let mut board_a = BoardIr::from_spec(&spec).unwrap();
+        let gnd_v1 = mk_via("GND", 4.0, 12.0, false);
+        let gnd_v2 = mk_via("GND", 20.0, 12.0, false);
+        let sig_dangling = mk_via("SIG", 12.0, 6.0, false);
+        let locked_via = mk_via("SIG", 8.0, 6.0, true);
+        board_a.tracks.push(Track {
+            net: "SIG".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(4.0), mm(6.0)),
+            b: Pt::new(mm(20.0), mm(6.0)),
+            width: mm(0.2),
+            locked: false,
+        });
+        board_a.vias = vec![
+            gnd_v1.clone(),
+            gnd_v2.clone(),
+            sig_dangling.clone(),
+            locked_via.clone(),
+        ];
+        let cfg_resume = RouteOptions {
+            resume: true,
+            max_passes: 0,
+            multi_start: 1,
+            optimize: false,
+            tune_match_groups: false,
+            ..Default::default()
+        };
+        let res_a = route_with_repair_and_zones(&mut board_a, &cfg_resume, 2).unwrap();
+        assert!(
+            !board_a.vias.contains(&sig_dangling),
+            "unlocked 1-layer SIG via must be pruned directly"
+        );
+        assert!(
+            board_a.vias.contains(&gnd_v1) && board_a.vias.contains(&gnd_v2),
+            "valid pour-connected GND vias must be preserved"
+        );
+        assert!(
+            board_a.vias.contains(&locked_via),
+            "locked via must be preserved"
+        );
+        let (filled_a, _) = res_a
+            .zones
+            .expect("pre-zone pruning before fill_zones should keep fresh zones");
+        board_a.filled_pours = filled_a;
+        let drc_a = check_board_drc(&board_a);
+        assert!(
+            drc_a
+                .violations
+                .iter()
+                .all(|v| v.kind == ViolationKind::ViaDangling && v.pos_nm == locked_via.pos),
+            "expected only intentional locked via dangling, got {:?}",
+            drc_a.violations
+        );
+
+        // Case B: unlocked GND via inside a B.Cu copper keepout becomes 1-layer after fill_zones -> pruned and zones invalidated.
+        let mut board_b = BoardIr::from_spec(&spec).unwrap();
+        board_b.keepouts.push(Keepout {
+            kind: KeepoutKind::Copper,
+            layers: vec!["B.Cu".into()],
+            poly: vec![
+                Pt::new(mm(11.0), mm(11.0)),
+                Pt::new(mm(13.0), mm(11.0)),
+                Pt::new(mm(13.0), mm(13.0)),
+                Pt::new(mm(11.0), mm(13.0)),
+            ],
+            max_height_nm: None,
+        });
+        board_b.tracks.push(Track {
+            net: "SIG".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(4.0), mm(6.0)),
+            b: Pt::new(mm(20.0), mm(6.0)),
+            width: mm(0.2),
+            locked: false,
+        });
+        board_b.tracks.push(Track {
+            net: "GND".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(4.0), mm(12.0)),
+            b: Pt::new(mm(20.0), mm(12.0)),
+            width: mm(0.2),
+            locked: false,
+        });
+        let gnd_dead_in_ko = mk_via("GND", 12.0, 12.0, false);
+        board_b.vias = vec![gnd_v1.clone(), gnd_v2.clone(), gnd_dead_in_ko.clone()];
+        let res_b = route_with_repair_and_zones(&mut board_b, &cfg_resume, 2).unwrap();
+        assert!(
+            !board_b.vias.contains(&gnd_dead_in_ko),
+            "post-zone 1-layer GND via inside B.Cu keepout must be pruned"
+        );
+        assert!(
+            board_b.vias.contains(&gnd_v1) && board_b.vias.contains(&gnd_v2),
+            "valid pour-connected GND vias must stay intact"
+        );
+        assert!(
+            res_b.zones.is_none(),
+            "precomputed zones must be invalidated when post-zone pruning deletes copper"
+        );
+        fill_zones(&mut board_b);
+        let drc_b = check_board_drc(&board_b);
+        assert!(
+            drc_b.passed,
+            "fresh fill_zones after post-zone pruning must pass DRC: {:?}",
+            drc_b.violations
         );
     }
 }
