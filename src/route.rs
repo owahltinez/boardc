@@ -146,6 +146,9 @@ fn build_initial_routes(board: &BoardIr, vboard: &ViahopBoard) -> Vec<NetRoute> 
         let Some(&layer) = vboard.layer_name_to_idx.get(&t.layer) else {
             continue;
         };
+        if !vboard.signal_layers.contains(&layer) {
+            continue;
+        }
         routes[nid].segments.push(RoutedSegment {
             layer,
             a: pt_to_viahop(t.a),
@@ -727,7 +730,7 @@ pub(crate) fn route_board_ir_inner(
             let mut phases: Vec<(Option<Vec<usize>>, Vec<String>)> = plan
                 .groups
                 .into_iter()
-                .map(|((lo, hi), nets)| (Some((lo..=hi).collect()), nets))
+                .map(|(layers, nets)| (Some(layers), nets))
                 .collect();
             if !plan.unrestricted.is_empty() {
                 phases.push((None, plan.unrestricted));

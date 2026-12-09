@@ -151,6 +151,7 @@ pub(crate) fn collect_mask_guards(
     board: &BoardIr,
     layer_names: &[String],
     signal_layers: &[usize],
+    phase_via_layers: &[bool],
     net_name_to_id: &HashMap<String, usize>,
     pin_to_net: &HashMap<(&str, &str), usize>,
     nets: &[NetInfo],
@@ -160,16 +161,19 @@ pub(crate) fn collect_mask_guards(
     let Some(m2c_nm) = board.rules.mask_to_copper_nm.filter(|&v| v >= 0) else {
         return (planes, keepouts);
     };
-    let outer_sides: Vec<(usize, &str, &str)> = [("F.Cu", "F.Mask"), ("B.Cu", "B.Mask")]
+    let outer_sides: Vec<(usize, &str, &str, bool)> = [("F.Cu", "F.Mask"), ("B.Cu", "B.Mask")]
         .into_iter()
         .filter_map(|(cu, mask)| {
             let idx = layer_names.iter().position(|n| n == cu)?;
-            signal_layers.contains(&idx).then_some((idx, cu, mask))
+            let is_sig = signal_layers.contains(&idx);
+            (is_sig || phase_via_layers.get(idx).copied().unwrap_or(false))
+                .then_some((idx, cu, mask, is_sig))
         })
         .collect();
     if outer_sides.is_empty() {
         return (planes, keepouts);
     }
+    let ko_offset = (m2c_nm - 5_000).max(0);
 
     let default_clr = default_clearances(board, nets);
 
@@ -181,7 +185,7 @@ pub(crate) fn collect_mask_guards(
             let world_layers = pad_world_layers(pad, pl.side, layer_names);
             if !outer_sides
                 .iter()
-                .any(|&(_, _, mask)| world_layers.iter().any(|l| l == mask))
+                .any(|&(_, _, mask, _)| world_layers.iter().any(|l| l == mask))
             {
                 continue;
             }
@@ -211,7 +215,7 @@ pub(crate) fn collect_mask_guards(
             let guard_clr_nm = clr.clr.min(clr.via_wire);
             let delta_nm = m2c_nm - guard_clr_nm;
 
-            for &(cu_idx, cu_name, mask_name) in &outer_sides {
+            for &(cu_idx, cu_name, mask_name, is_sig) in &outer_sides {
                 if !world_layers.iter().any(|l| l == mask_name) {
                     continue;
                 }
@@ -224,13 +228,27 @@ pub(crate) fn collect_mask_guards(
                     } else {
                         margin_nm
                     };
-                    if eff_margin + m2c_nm <= copper_min_clr {
+                    let min_clr = if is_sig {
+                        copper_min_clr
+                    } else {
+                        via_copper_clr_nm
+                    };
+                    if eff_margin + m2c_nm <= min_clr {
                         continue;
                     }
                 }
-                // No-net mask-only/NPTH pads with delta_nm < 0 use Keepout (5um viahop margin) to avoid phantom plane bloat.
-                if net_id.is_none() && !has_copper && delta_nm < 0 {
-                    let ko_offset = (m2c_nm - 5_000).max(0);
+                if !is_sig {
+                    for shape in offset_mask_shapes(pad, pl, &mask_shape, margin_nm, ko_offset) {
+                        keepouts.push(ResolvedKeepout {
+                            kind: ViahopKeepoutKind::Via,
+                            is_structure: false,
+                            layers: vec![cu_idx],
+                            bbox: shape.bbox(),
+                            shape,
+                        });
+                    }
+                } else if net_id.is_none() && !has_copper && delta_nm < 0 {
+                    // No-net mask-only/NPTH pads with delta_nm < 0 use Keepout (5um viahop margin) to avoid phantom plane bloat.
                     for shape in offset_mask_shapes(pad, pl, &mask_shape, margin_nm, ko_offset) {
                         keepouts.push(ResolvedKeepout {
                             kind: ViahopKeepoutKind::All,
@@ -264,23 +282,41 @@ pub(crate) fn collect_mask_guards(
             continue;
         }
         let clr = net_id.map_or(default_clr, |nid| clearances_from_net(&nets[nid]));
-        if board.rules.mask_expansion_nm + m2c_nm <= clr.via_wire.min(clr.via_via) {
-            continue;
-        }
         let delta_nm = m2c_nm - clr.clr.min(clr.via_wire);
-        let guard_r_um = (nm_to_um(mask_dia) * 0.5 + nm_to_um(delta_nm)).max(0.0);
-        let shape = Shape::Circle {
-            center: pt_to_viahop(v.pos),
-            radius: guard_r_um,
-        };
-        let bbox = shape.bbox();
-        for &(cu_idx, cu_name, _) in &outer_sides {
-            if v.touches_layer(cu_name, &board.layers) {
+        let sig_r_um = (nm_to_um(mask_dia) * 0.5 + nm_to_um(delta_nm)).max(0.0);
+        let via_r_um = (nm_to_um(mask_dia) * 0.5 + nm_to_um(ko_offset)).max(0.0);
+        for &(cu_idx, cu_name, _, is_sig) in &outer_sides {
+            if !v.touches_layer(cu_name, &board.layers) {
+                continue;
+            }
+            if is_sig {
+                if board.rules.mask_expansion_nm + m2c_nm <= clr.via_wire.min(clr.via_via) {
+                    continue;
+                }
+                let shape = Shape::Circle {
+                    center: pt_to_viahop(v.pos),
+                    radius: sig_r_um,
+                };
                 planes.push(FixedPlane {
                     layer: cu_idx,
                     net_id,
-                    bbox,
-                    shape: shape.clone(),
+                    bbox: shape.bbox(),
+                    shape,
+                });
+            } else {
+                if board.rules.mask_expansion_nm + m2c_nm <= clr.via_via {
+                    continue;
+                }
+                let shape = Shape::Circle {
+                    center: pt_to_viahop(v.pos),
+                    radius: via_r_um,
+                };
+                keepouts.push(ResolvedKeepout {
+                    kind: ViahopKeepoutKind::Via,
+                    is_structure: false,
+                    layers: vec![cu_idx],
+                    bbox: shape.bbox(),
+                    shape,
                 });
             }
         }

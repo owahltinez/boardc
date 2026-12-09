@@ -8,14 +8,15 @@ use crate::drc_scene::{
     cu_spans_overlap, via_ply_span,
 };
 use crate::drc_voltage::VoltageCtx;
+use crate::electrical::{TraceThermalContext, ipc2152_min_trace_width_nm, resolve_thermal_context};
 use crate::geom::{EPS_NM, GridQueryScratch, point_in_polygon, point_to_segment_dist};
-use crate::ir::{BoardIr, LayerKind, Nm, PadKind, Pt, ResolvedViaSpan, Via, same_named_net};
+use crate::ir::{BoardIr, LayerKind, Nm, PadKind, Pt, ResolvedViaSpan, Via, same_named_net, um};
 use crate::poly_index::indexed_shape_edge_clearance;
 use crate::route_diff_geom::{via_clears_track, via_clears_via};
 use crate::shapes::ResolvedShape;
 
 pub(crate) struct SpanPhasePlan {
-    pub groups: Vec<((usize, usize), Vec<String>)>,
+    pub groups: Vec<(Vec<usize>, Vec<String>)>,
     pub unrestricted: Vec<String>,
 }
 
@@ -35,12 +36,63 @@ fn span_components(spans: &[ResolvedViaSpan]) -> Vec<(usize, usize)> {
     comps
 }
 
+pub(crate) fn assign_net_span(
+    board: &BoardIr,
+    net_name: &str,
+    cu_layers: &[String],
+    pad_layers: &[usize],
+    distinct_pad_layers: usize,
+) -> (Option<(usize, usize)>, (usize, usize)) {
+    let comps = span_components(&board.resolved_via_spans_with(net_name, cu_layers));
+    let full = (
+        comps.iter().map(|c| c.0).min().unwrap_or(0),
+        comps
+            .iter()
+            .map(|c| c.1)
+            .max()
+            .unwrap_or_else(|| cu_layers.len().saturating_sub(1)),
+    );
+    let assigned =
+        if let (Some(&p_min), Some(&p_max)) = (pad_layers.iter().min(), pad_layers.iter().max()) {
+            if let Some(&(clo, chi)) = comps.iter().find(|&&(lo, hi)| lo <= p_min && p_max <= hi) {
+                Some((clo, chi))
+            } else if distinct_pad_layers == 1 {
+                Some((p_min, p_min))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+    (assigned, assigned.unwrap_or(full))
+}
+
+pub(crate) fn net_can_switch(
+    pad_layers: &[usize],
+    sig_layers: &[usize],
+    lo: usize,
+    hi: usize,
+) -> bool {
+    let sig_in_span = sig_layers
+        .iter()
+        .filter(|&&sl| lo <= sl && sl <= hi)
+        .count();
+    pad_layers.iter().any(|&pl| lo <= pl && pl <= hi)
+        && (sig_in_span >= 2
+            || (sig_in_span >= 1
+                && pad_layers
+                    .iter()
+                    .any(|&pl| lo <= pl && pl <= hi && !sig_layers.contains(&pl))))
+}
+
 pub(crate) fn plan_span_phases(
     board: &BoardIr,
     vboard: &ViahopBoard,
     targets: Option<&HashSet<String>>,
 ) -> Option<SpanPhasePlan> {
-    if !board.has_custom_via_spans() {
+    let has_spans = board.has_custom_via_spans();
+    let has_curr = board.has_current_rules();
+    if !has_spans && !has_curr {
         return None;
     }
     let layers = board.effective_layers();
@@ -55,7 +107,16 @@ pub(crate) fn plan_span_phases(
         board_sig.extend(0..layers.len());
     }
 
-    let mut restricted_map: BTreeMap<(usize, usize), Vec<String>> = BTreeMap::new();
+    let layer_ctxs: Option<Vec<TraceThermalContext>> = has_curr.then(|| {
+        cu_layers
+            .iter()
+            .map(|l| resolve_thermal_context(board, l))
+            .collect()
+    });
+    let full_span = (0, layers.len().saturating_sub(1));
+
+    type SpanGroupKey = (Vec<usize>, (usize, usize));
+    let mut restricted_map: BTreeMap<SpanGroupKey, Vec<String>> = BTreeMap::new();
     let mut unrestricted = Vec::new();
     for net in &vboard.nets {
         if net.ignored || net.pad_ids.len() < 2 {
@@ -64,28 +125,58 @@ pub(crate) fn plan_span_phases(
         if targets.is_some_and(|t| !t.contains(&net.name) && !t.contains(&net.class_name)) {
             continue;
         }
-        let mut pad_layers = BTreeSet::new();
+        let mut pad_layers_set = BTreeSet::new();
         for &pid in &net.pad_ids {
-            pad_layers.extend(vboard.pads[pid].layer_shapes.iter().map(|&(li, _)| li));
+            pad_layers_set.extend(vboard.pads[pid].layer_shapes.iter().map(|&(li, _)| li));
         }
-        let comps = span_components(&board.resolved_via_spans_with(&net.name, &cu_layers));
-        let assigned = if let (Some(&p_min), Some(&p_max)) = (pad_layers.first(), pad_layers.last())
+        let pad_layers: Vec<usize> = pad_layers_set.iter().copied().collect();
+
+        let (assigned, span_bounds) = if has_spans {
+            assign_net_span(board, &net.name, &cu_layers, &pad_layers, pad_layers.len())
+        } else {
+            (None, full_span)
+        };
+        let span_allowed: Vec<usize> = if let Some((lo, hi)) = assigned {
+            board_sig
+                .iter()
+                .copied()
+                .filter(|&sl| lo <= sl && sl <= hi)
+                .collect()
+        } else {
+            board_sig.clone()
+        };
+
+        let allowed = if let Some(ref lctxs) = layer_ctxs
+            && let Some(req_ma) = board
+                .net_max_current_ma(&net.name)
+                .filter(|&m| m > 0.0 && m.is_finite())
         {
-            if let Some(&(clo, chi)) = comps.iter().find(|&&(lo, hi)| lo <= p_min && p_max <= hi) {
-                Some((clo, chi))
-            } else if pad_layers.len() == 1 {
-                Some((p_min, p_min))
+            let eff_w = um(net.rules.width);
+            let dt = board.net_max_temp_rise_c(&net.name);
+            let (lo, hi) = span_bounds;
+            let can_switch = net_can_switch(&pad_layers, &span_allowed, lo, hi);
+            let curr_allowed: Vec<usize> = span_allowed
+                .iter()
+                .copied()
+                .filter(|&sl| {
+                    (pad_layers.is_empty()
+                        || pad_layers.contains(&sl)
+                        || (can_switch && lo <= sl && sl <= hi))
+                        && ipc2152_min_trace_width_nm(&lctxs[sl], req_ma, dt) <= eff_w
+                })
+                .collect();
+            if curr_allowed.is_empty() {
+                span_allowed
             } else {
-                None
+                curr_allowed
             }
         } else {
-            None
+            span_allowed
         };
-        if let Some((lo, hi)) = assigned
-            && board_sig.iter().any(|&sl| sl < lo || sl > hi)
-        {
+
+        if !allowed.is_empty() && allowed.len() < board_sig.len() {
             restricted_map
-                .entry((lo, hi))
+                .entry((allowed, span_bounds))
                 .or_default()
                 .push(net.name.clone());
         } else {
@@ -96,8 +187,11 @@ pub(crate) fn plan_span_phases(
     if restricted_map.is_empty() {
         return None;
     }
-    let mut groups: Vec<((usize, usize), Vec<String>)> = restricted_map.into_iter().collect();
-    groups.sort_by_key(|((lo, hi), _)| (hi - lo, *lo, *hi));
+    let mut groups: Vec<(Vec<usize>, Vec<String>)> = restricted_map
+        .into_iter()
+        .map(|((layers, _), nets)| (layers, nets))
+        .collect();
+    groups.sort_by_key(|(layers, _)| layers.len());
     Some(SpanPhasePlan {
         groups,
         unrestricted,
@@ -528,4 +622,201 @@ pub(crate) fn apply_post_route_via_spans(
         out_vias.push(v);
     }
     board.vias.extend(out_vias);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::ir::{
+        BoardSpec, DesignRules, FootprintSpec, LayerDef, NetClass, NetDef, PadDef, PadShape,
+        Placement, Side, mm, um,
+    };
+    use crate::route::to_viahop_board;
+
+    #[test]
+    fn mixed_span_phases_stay_isolated_and_plane_only_keeps_custom_span() {
+        let lt = |name: &str, kind: LayerKind, side: Option<Side>, t_nm: i64| LayerDef {
+            name: name.into(),
+            kind,
+            side,
+            thickness_nm: Some(t_nm),
+        };
+        let fp = |layers: &[&str]| FootprintSpec::Custom {
+            pads: vec![PadDef {
+                name: "1".into(),
+                kind: PadKind::Smd,
+                shape: PadShape::Circle { diameter: mm(0.5) },
+                pos: Pt::new(0, 0),
+                rot_deg: 0.0,
+                drill_nm: None,
+                drill_size_nm: None,
+                layers: layers.iter().map(|&s| s.into()).collect(),
+                mask_margin_nm: None,
+                paste_margin_nm: None,
+            }],
+            courtyard: Vec::new(),
+            graphics: Vec::new(),
+            keepouts: Vec::new(),
+            models: Vec::new(),
+            pin_types: Default::default(),
+            pin_names: BTreeMap::new(),
+            height_nm: None,
+        };
+        let smd_tight = PadShape::RoundRect {
+            width: um(450.0),
+            height: um(220.0),
+            corner_radius: um(40.0),
+        };
+        let tight2 = FootprintSpec::Custom {
+            pads: vec![
+                PadDef {
+                    name: "1".into(),
+                    kind: PadKind::Smd,
+                    shape: smd_tight.clone(),
+                    pos: Pt::new(0, um(-200.0)),
+                    rot_deg: 0.0,
+                    drill_nm: None,
+                    drill_size_nm: None,
+                    layers: vec!["F.Cu".into()],
+                    mask_margin_nm: None,
+                    paste_margin_nm: None,
+                },
+                PadDef {
+                    name: "2".into(),
+                    kind: PadKind::Smd,
+                    shape: smd_tight,
+                    pos: Pt::new(0, um(200.0)),
+                    rot_deg: 0.0,
+                    drill_nm: None,
+                    drill_size_nm: None,
+                    layers: vec!["F.Cu".into()],
+                    mask_margin_nm: None,
+                    paste_margin_nm: None,
+                },
+            ],
+            courtyard: Vec::new(),
+            graphics: Vec::new(),
+            keepouts: Vec::new(),
+            models: Vec::new(),
+            pin_types: Default::default(),
+            pin_names: BTreeMap::new(),
+            height_nm: None,
+        };
+        let place = |r: &str, f: &str, x: f64, net: &str| Placement {
+            refdes: r.into(),
+            footprint: f.into(),
+            pos: Pt::new(mm(x), mm(5.0)),
+            side: Side::Top,
+            pin_nets: BTreeMap::from([("1".into(), net.into())]),
+            ..Default::default()
+        };
+        let spec = BoardSpec {
+            name: "mixed_spans".into(),
+            outline: vec![
+                Pt::new(0, 0),
+                Pt::new(mm(20.0), 0),
+                Pt::new(mm(20.0), mm(10.0)),
+                Pt::new(0, mm(10.0)),
+            ],
+            layers: vec![
+                lt("F.Cu", LayerKind::Signal, Some(Side::Top), 35_000),
+                lt("In1.Cu", LayerKind::Plane, None, 17_500),
+                lt("In2.Cu", LayerKind::Signal, None, 35_000),
+                lt("In3.Cu", LayerKind::Plane, None, 17_500),
+                lt("In4.Cu", LayerKind::Signal, None, 17_500),
+                lt("B.Cu", LayerKind::Signal, Some(Side::Bottom), 17_500),
+            ],
+            footprints: BTreeMap::from([
+                ("PF".into(), fp(&["F.Cu"])),
+                ("PP".into(), fp(&["In1.Cu"])),
+                ("T2".into(), tight2),
+            ]),
+            placements: vec![
+                place("A1", "PF", 2.0, "BLIND"),
+                place("A2", "PF", 18.0, "BLIND"),
+                Placement {
+                    refdes: "B1".into(),
+                    footprint: "T2".into(),
+                    pos: Pt::new(mm(4.0), mm(5.0)),
+                    side: Side::Top,
+                    pin_nets: BTreeMap::from([
+                        ("1".into(), "CURR".into()),
+                        ("2".into(), "BLK".into()),
+                    ]),
+                    ..Default::default()
+                },
+                place("B2", "PF", 16.0, "CURR"),
+                place("C1", "PP", 6.0, "PLANE_ONLY"),
+                place("C2", "PP", 14.0, "PLANE_ONLY"),
+            ],
+            net_classes: BTreeMap::from([(
+                "Blind".into(),
+                NetClass {
+                    name: "Blind".into(),
+                    track_width_nm: um(120.0),
+                    clearance_nm: um(80.0),
+                    via_dia_nm: um(250.0),
+                    via_drill_nm: um(100.0),
+                    diff_pair_width_nm: None,
+                    diff_pair_gap_nm: None,
+                    via_layers: Some(("F.Cu".into(), "In2.Cu".into())),
+                    max_current_ma: None,
+                    max_temp_rise_c: None,
+                    voltage_v: None,
+                    min_voltage_v: None,
+                },
+            )]),
+            nets: BTreeMap::from([
+                (
+                    "BLIND".into(),
+                    NetDef {
+                        class: "Blind".into(),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "CURR".into(),
+                    NetDef {
+                        max_current_ma: Some(500.0),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "PLANE_ONLY".into(),
+                    NetDef {
+                        class: "Blind".into(),
+                        max_current_ma: Some(500.0),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            rules: DesignRules {
+                track_width_nm: um(120.0),
+                clearance_nm: um(80.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let board = BoardIr::from_spec(&spec).unwrap();
+        let vboard = to_viahop_board(&board, &HashSet::new(), None).unwrap();
+        let plan = plan_span_phases(&board, &vboard, None).unwrap();
+        assert!(plan.unrestricted.is_empty());
+        assert_eq!(plan.groups.len(), 2);
+        let blind_grp = plan
+            .groups
+            .iter()
+            .find(|(_, ns)| ns.contains(&"BLIND".into()))
+            .unwrap();
+        let curr_grp = plan
+            .groups
+            .iter()
+            .find(|(_, ns)| ns.contains(&"CURR".into()))
+            .unwrap();
+        assert_eq!(blind_grp.0, vec![0, 2]);
+        assert!(blind_grp.1.contains(&"PLANE_ONLY".into()));
+        assert_eq!(curr_grp.0, vec![0, 2]);
+        assert!(!curr_grp.1.contains(&"BLIND".into()));
+    }
 }

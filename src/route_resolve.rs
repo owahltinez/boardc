@@ -232,10 +232,10 @@ fn partition_targets_by_span(
         return vec![(None, targets)];
     };
     let mut batches = Vec::new();
-    for ((lo, hi), nets) in plan.groups {
+    for (layers, nets) in plan.groups {
         let sub: HashSet<String> = nets.into_iter().filter(|n| targets.contains(n)).collect();
         if !sub.is_empty() {
-            batches.push((Some((lo..=hi).collect()), sub));
+            batches.push((Some(layers), sub));
         }
     }
     let unr: HashSet<String> = plan
@@ -302,14 +302,20 @@ fn try_reroute_targets(
                 .as_secs()
                 .max(1)
         });
-        let rebuilt = if active_layers.is_some() || pin_via.is_some() {
+        let (rebuilt, run_ignored) = if active_layers.is_some() || pin_via.is_some() {
+            let mut phase_ignored = ctx.eff_ignored.clone();
+            for n in &ctx.vboard.nets {
+                if !sub_targets.contains(&n.name) {
+                    phase_ignored.insert(n.name.clone());
+                }
+            }
             match to_viahop_board_with_layers(
                 board,
-                ctx.eff_ignored,
+                &phase_ignored,
                 ctx.cfg.via_at_smd,
                 active_layers.as_deref(),
             ) {
-                Ok(vb) => Some(vb),
+                Ok(vb) => (Some(vb), phase_ignored),
                 Err(e) => {
                     board.tracks = snap_tracks;
                     board.vias = snap_vias;
@@ -317,14 +323,14 @@ fn try_reroute_targets(
                 }
             }
         } else {
-            None
+            (None, ctx.eff_ignored.clone())
         };
         let phase_vboard = rebuilt.as_ref().unwrap_or(ctx.vboard);
         run_viahop_phase(
             board,
             phase_vboard,
             ctx.cfg,
-            ctx.eff_ignored.clone(),
+            run_ignored,
             Some(sub_targets),
             ctx.length_constraints.clone(),
             phase_timeout,
@@ -652,4 +658,185 @@ pub(crate) fn resolve_post_route_conflicts(
     }
 
     Ok(cur_viols)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::drc::check_board_drc;
+    use crate::ir::{
+        BoardSpec, DesignRules, FootprintSpec, Keepout, KeepoutKind, LayerDef, NetDef, PadDef,
+        PadKind, PadShape, Placement, Side, Track, mm, um,
+    };
+    use crate::route::to_viahop_board;
+
+    #[test]
+    fn conflict_reroute_respects_current_restricted_layers() {
+        let layer_t = |name: &str, kind: LayerKind, side: Option<Side>, t_nm: i64| LayerDef {
+            name: name.into(),
+            kind,
+            side,
+            thickness_nm: Some(t_nm),
+        };
+        let pad = |name: &str, shape: PadShape, y_um: f64| PadDef {
+            name: name.into(),
+            kind: PadKind::Smd,
+            shape,
+            pos: Pt::new(0, um(y_um)),
+            rot_deg: 0.0,
+            drill_nm: None,
+            drill_size_nm: None,
+            layers: vec!["F.Cu".into(), "F.Mask".into()],
+            mask_margin_nm: None,
+            paste_margin_nm: None,
+        };
+        let fp = |pads: Vec<PadDef>| FootprintSpec::Custom {
+            pads,
+            courtyard: Vec::new(),
+            graphics: Vec::new(),
+            keepouts: Vec::new(),
+            models: Vec::new(),
+            pin_types: Default::default(),
+            pin_names: BTreeMap::new(),
+            height_nm: None,
+        };
+        let place =
+            |refdes: &str, fp_name: &str, x: f64, y: f64, pins: &[(&str, &str)]| Placement {
+                refdes: refdes.into(),
+                footprint: fp_name.into(),
+                pos: Pt::new(mm(x), mm(y)),
+                side: Side::Top,
+                locked: true,
+                pin_nets: pins.iter().map(|&(k, v)| (k.into(), v.into())).collect(),
+                ..Default::default()
+            };
+        let smd_tight = PadShape::RoundRect {
+            width: um(450.0),
+            height: um(220.0),
+            corner_radius: um(40.0),
+        };
+        let footprints = BTreeMap::from([
+            (
+                "TIGHT2".into(),
+                fp(vec![
+                    pad("1", smd_tight.clone(), -200.0),
+                    pad("2", smd_tight, 200.0),
+                ]),
+            ),
+            (
+                "P1".into(),
+                fp(vec![pad("1", PadShape::Circle { diameter: mm(0.6) }, 0.0)]),
+            ),
+        ]);
+        let spec = BoardSpec {
+            name: "resolve_curr_layers".into(),
+            outline: vec![
+                Pt::new(0, 0),
+                Pt::new(mm(22.0), 0),
+                Pt::new(mm(22.0), mm(14.0)),
+                Pt::new(0, mm(14.0)),
+            ],
+            layers: vec![
+                layer_t("F.Cu", LayerKind::Signal, Some(Side::Top), 35_000),
+                layer_t("In1.Cu", LayerKind::Plane, None, 17_500),
+                layer_t("In2.Cu", LayerKind::Signal, None, 17_500),
+                layer_t("In3.Cu", LayerKind::Plane, None, 17_500),
+                layer_t("In4.Cu", LayerKind::Signal, None, 17_500),
+                layer_t("B.Cu", LayerKind::Signal, Some(Side::Bottom), 35_000),
+            ],
+            footprints,
+            placements: vec![
+                place(
+                    "U1",
+                    "TIGHT2",
+                    4.1,
+                    7.0,
+                    &[("1", "PWR_500"), ("2", "BLK_PAD")],
+                ),
+                place("J1", "P1", 17.0, 7.0, &[("1", "PWR_500")]),
+                place("L1", "P1", 12.0, 6.2, &[("1", "LOCKED_F")]),
+                place("L2", "P1", 12.0, 7.8, &[("1", "LOCKED_F")]),
+            ],
+            keepouts: vec![Keepout {
+                kind: KeepoutKind::Track,
+                layers: vec!["F.Cu".into()],
+                poly: vec![
+                    Pt::new(mm(9.0), 0),
+                    Pt::new(mm(11.0), 0),
+                    Pt::new(mm(11.0), mm(14.0)),
+                    Pt::new(mm(9.0), mm(14.0)),
+                ],
+                max_height_nm: None,
+            }],
+            nets: BTreeMap::from([(
+                "PWR_500".into(),
+                NetDef {
+                    max_current_ma: Some(500.0),
+                    ..Default::default()
+                },
+            )]),
+            rules: DesignRules {
+                track_width_nm: um(120.0),
+                clearance_nm: um(80.0),
+                via_dia_nm: um(300.0),
+                via_drill_nm: um(150.0),
+                min_annular_ring_nm: um(75.0),
+                hole_to_hole_nm: um(200.0),
+                edge_clearance_nm: um(300.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut board = BoardIr::from_spec(&spec).unwrap();
+        board.tracks.push(Track {
+            net: "LOCKED_F".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(12.0), mm(6.2)),
+            b: Pt::new(mm(12.0), mm(7.8)),
+            width: um(150.0),
+            locked: true,
+        });
+        board.tracks.push(Track {
+            net: "PWR_500".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(4.1), mm(6.8)),
+            b: Pt::new(mm(17.0), mm(7.0)),
+            width: um(120.0),
+            locked: false,
+        });
+
+        let ignored = HashSet::from(["LOCKED_F".into()]);
+        let vboard = to_viahop_board(&board, &ignored, None).unwrap();
+        let batches = partition_targets_by_span(&board, &vboard, HashSet::from(["PWR_500".into()]));
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].0.as_deref(), Some([0usize, 5usize].as_slice()));
+
+        let mut acc = PhaseAccum::default();
+        resolve_post_route_conflicts(
+            &mut board,
+            &vboard,
+            &RouteOptions::default(),
+            &ignored,
+            None,
+            &LengthConstraints::default(),
+            None,
+            None,
+            &mut acc,
+        )
+        .unwrap();
+        assert!(
+            board
+                .tracks
+                .iter()
+                .all(|t| t.net != "PWR_500" || (t.layer == "F.Cu" || t.layer == "B.Cu"))
+        );
+        let drc = check_board_drc(&board);
+        assert!(
+            drc.passed,
+            "conflict-rerouted board must pass DRC: {:?}",
+            drc.violations
+        );
+    }
 }

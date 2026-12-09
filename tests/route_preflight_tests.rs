@@ -3027,3 +3027,550 @@ fn reroute_ignored_locked_via_and_stale_signal_pour_summary_accuracy() {
         "stale signal-layer filled_pours must be restored after conflict resolution"
     );
 }
+
+fn wson10_04mm_fp() -> FootprintSpec {
+    let mut pads = Vec::new();
+    for i in 0..5 {
+        let y = um(-800.0 + (i as f64) * 400.0);
+        pads.push(PadDef {
+            name: format!("{}", i + 1),
+            kind: PadKind::Smd,
+            shape: PadShape::RoundRect {
+                width: um(450.0),
+                height: um(220.0),
+                corner_radius: um(40.0),
+            },
+            pos: Pt::new(um(-900.0), y),
+            rot_deg: 0.0,
+            drill_nm: None,
+            drill_size_nm: None,
+            layers: vec!["F.Cu".into(), "F.Mask".into()],
+            mask_margin_nm: None,
+            paste_margin_nm: None,
+        });
+        pads.push(PadDef {
+            name: format!("{}", 10 - i),
+            kind: PadKind::Smd,
+            shape: PadShape::RoundRect {
+                width: um(450.0),
+                height: um(220.0),
+                corner_radius: um(40.0),
+            },
+            pos: Pt::new(um(900.0), y),
+            rot_deg: 0.0,
+            drill_nm: None,
+            drill_size_nm: None,
+            layers: vec!["F.Cu".into(), "F.Mask".into()],
+            mask_margin_nm: None,
+            paste_margin_nm: None,
+        });
+    }
+    custom_fp(pads)
+}
+
+fn build_issue83_6layer_board(
+    pwr_track_width_override_nm: Option<i64>,
+    block_fcu: bool,
+    block_bcu: bool,
+) -> BoardIr {
+    let layer_t = |name: &str, kind: LayerKind, side: Option<Side>, thickness_nm: i64| LayerDef {
+        name: name.into(),
+        kind,
+        side,
+        thickness_nm: Some(thickness_nm),
+    };
+    let mut footprints = BTreeMap::new();
+    footprints.insert("WSON10".into(), wson10_04mm_fp());
+    footprints.insert("P1".into(), term_fp(mm(0.6), &["F.Cu", "F.Mask"]));
+
+    let mut net_classes = BTreeMap::new();
+    if let Some(w_nm) = pwr_track_width_override_nm {
+        net_classes.insert(
+            "PwrWide".into(),
+            NetClass {
+                name: "PwrWide".into(),
+                track_width_nm: w_nm,
+                clearance_nm: um(80.0),
+                via_dia_nm: um(300.0),
+                via_drill_nm: um(150.0),
+                diff_pair_width_nm: None,
+                diff_pair_gap_nm: None,
+                via_layers: None,
+                max_current_ma: Some(500.0),
+                max_temp_rise_c: None,
+                voltage_v: None,
+                min_voltage_v: None,
+            },
+        );
+    }
+
+    let mut nets = BTreeMap::new();
+    nets.insert(
+        "PWR_500".into(),
+        NetDef {
+            class: if pwr_track_width_override_nm.is_some() {
+                "PwrWide".into()
+            } else {
+                "Default".into()
+            },
+            max_current_ma: Some(500.0),
+            ..Default::default()
+        },
+    );
+
+    let mut u1_nets = BTreeMap::new();
+    u1_nets.insert("1".into(), "PWR_500".into());
+    u1_nets.insert("2".into(), "BLK_PAD".into());
+    u1_nets.insert("5".into(), "SIG_A".into());
+    u1_nets.insert("6".into(), "SIG_B".into());
+
+    let mut keepouts = Vec::new();
+    if block_fcu {
+        keepouts.push(Keepout {
+            kind: KeepoutKind::Track,
+            layers: vec!["F.Cu".into()],
+            poly: rect_pts(9.0, 0.0, 11.0, 14.0),
+            max_height_nm: None,
+        });
+    }
+    if block_bcu {
+        keepouts.push(Keepout {
+            kind: KeepoutKind::Track,
+            layers: vec!["B.Cu".into()],
+            poly: rect_pts(9.0, 0.0, 11.0, 14.0),
+            max_height_nm: None,
+        });
+    }
+
+    let spec = BoardSpec {
+        name: "issue83_6layer".into(),
+        outline: rect_pts(0.0, 0.0, 22.0, 14.0),
+        layers: vec![
+            layer_t("F.Cu", LayerKind::Signal, Some(Side::Top), 35_000),
+            layer_t("In1.Cu", LayerKind::Plane, None, 17_500),
+            layer_t("In2.Cu", LayerKind::Signal, None, 17_500),
+            layer_t("In3.Cu", LayerKind::Plane, None, 17_500),
+            layer_t("In4.Cu", LayerKind::Signal, None, 17_500),
+            layer_t("B.Cu", LayerKind::Signal, Some(Side::Bottom), 35_000),
+        ],
+        footprints,
+        placements: vec![
+            Placement {
+                refdes: "U1".into(),
+                footprint: "WSON10".into(),
+                pos: Pt::new(mm(5.0), mm(7.0)),
+                side: Side::Top,
+                locked: true,
+                pin_nets: u1_nets,
+                ..Default::default()
+            },
+            place_1pin("J1", "P1", (17.0, 7.0), Side::Top, "PWR_500"),
+            place_1pin("J2", "P1", (17.0, 9.0), Side::Top, "SIG_A"),
+            place_1pin("J3", "P1", (17.0, 5.0), Side::Top, "SIG_B"),
+        ],
+        keepouts,
+        net_classes,
+        nets,
+        rules: DesignRules {
+            track_width_nm: um(120.0),
+            clearance_nm: um(80.0),
+            via_dia_nm: um(300.0),
+            via_drill_nm: um(150.0),
+            min_annular_ring_nm: um(75.0),
+            hole_to_hole_nm: um(200.0),
+            edge_clearance_nm: um(300.0),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    BoardIr::from_spec(&spec).unwrap()
+}
+
+#[test]
+fn issue83_tight_pad_500ma_keeps_tracks_off_half_oz_inner_layers() {
+    // F.Cu track keepout forces layer transition; PWR_500 must use 1oz B.Cu, not 0.5oz In2/In4.Cu.
+    let mut board = build_issue83_6layer_board(None, true, false);
+    let summary = route_board_ir(&mut board, &RouteOptions::default()).unwrap();
+    assert_eq!(summary.unconnected_pairs, 0);
+
+    let pwr_inner: Vec<_> = board
+        .tracks
+        .iter()
+        .filter(|t| t.net == "PWR_500" && (t.layer == "In2.Cu" || t.layer == "In4.Cu"))
+        .collect();
+    assert!(
+        pwr_inner.is_empty(),
+        "tight-pad 500mA net at 120um must not route on 0.5oz inner layers: {pwr_inner:?}"
+    );
+    assert!(
+        board
+            .tracks
+            .iter()
+            .any(|t| t.net == "PWR_500" && t.layer == "B.Cu"),
+        "PWR_500 should route on 1oz B.Cu when F.Cu corridor is blocked"
+    );
+
+    let drc = check_board_drc(&board);
+    assert!(
+        drc.passed,
+        "tight-pad 500mA DRC failed: {:?}",
+        drc.violations
+    );
+}
+
+#[test]
+fn issue83_manual_wide_netclass_keeps_half_oz_inner_layers_routable() {
+    // Both F.Cu and B.Cu blocked in middle; 250um NetClass >= all_min_w allows 0.5oz In2/In4.Cu.
+    let mut board = build_issue83_6layer_board(Some(um(250.0)), true, true);
+    let summary = route_board_ir(&mut board, &RouteOptions::default()).unwrap();
+    assert_eq!(summary.unconnected_pairs, 0);
+    assert!(
+        board
+            .tracks
+            .iter()
+            .any(|t| t.net == "PWR_500" && (t.layer == "In2.Cu" || t.layer == "In4.Cu")),
+        "manual track_width_nm >= all_min_w must keep 0.5oz inner layers available"
+    );
+    let drc = check_board_drc(&board);
+    assert!(
+        drc.passed,
+        "manual wide NetClass DRC failed: {:?}",
+        drc.violations
+    );
+}
+
+#[test]
+fn issue83_non_contiguous_active_layers_respect_inner_layer_via_obstacles() {
+    let mut board = build_issue83_6layer_board(None, true, false);
+    if let Some(j1) = board.placements.iter_mut().find(|p| p.refdes == "J1") {
+        j1.side = Side::Bottom;
+    }
+    board.keepouts.push(Keepout {
+        kind: KeepoutKind::Track,
+        layers: vec!["B.Cu".into()],
+        poly: rect_pts(0.0, 0.0, 6.6, 14.0),
+        max_height_nm: None,
+    });
+    for (y0, y1) in [(0.0, 4.8), (9.2, 14.0)] {
+        board.keepouts.push(Keepout {
+            kind: KeepoutKind::Via,
+            layers: vec!["F.Cu".into()],
+            poly: rect_pts(6.5, y0, 9.2, y1),
+            max_height_nm: None,
+        });
+    }
+    board.footprints.insert(
+        "SM_INNER".into(),
+        term_fp(mm(0.6), &["In2.Cu"]).resolve("SM_INNER").unwrap(),
+    );
+    board.footprints.insert(
+        "SM_IN4".into(),
+        term_fp(mm(0.6), &["In4.Cu"]).resolve("SM_IN4").unwrap(),
+    );
+    // Force F.Cu->B.Cu transition into [6.6..9.0] x [4.8..9.2] across all four In2.Cu obstacles.
+    board.placements.push(place_1pin(
+        "IN2_A",
+        "SM_INNER",
+        (7.0, 2.0),
+        Side::Top,
+        "LOCKED_IN2",
+    ));
+    board.placements.push(place_1pin(
+        "IN2_B",
+        "SM_INNER",
+        (7.0, 12.0),
+        Side::Top,
+        "LOCKED_IN2",
+    ));
+    board.placements.push(place_1pin(
+        "IN4_A",
+        "SM_IN4",
+        (12.5, 5.6),
+        Side::Top,
+        "LOCKED_IN2",
+    ));
+    board.tracks.push(Track {
+        net: "LOCKED_IN2".into(),
+        layer: "In2.Cu".into(),
+        a: Pt::new(mm(7.0), mm(2.0)),
+        b: Pt::new(mm(7.0), mm(12.0)),
+        width: um(150.0),
+        locked: true,
+    });
+    board.tracks.push(Track {
+        net: "LOCKED_IN2".into(),
+        layer: "In2.Cu".into(),
+        a: Pt::new(mm(7.0), mm(5.6)),
+        b: Pt::new(mm(7.6), mm(5.6)),
+        width: um(150.0),
+        locked: true,
+    });
+    board.tracks.push(Track {
+        net: "LOCKED_IN2".into(),
+        layer: "In4.Cu".into(),
+        a: Pt::new(mm(12.5), mm(5.6)),
+        b: Pt::new(mm(7.6), mm(5.6)),
+        width: um(150.0),
+        locked: true,
+    });
+    board.vias.push(Via {
+        net: "LOCKED_IN2".into(),
+        pos: Pt::new(mm(7.6), mm(5.6)),
+        diameter: um(300.0),
+        drill: um(150.0),
+        layers: ("In2.Cu".into(), "In4.Cu".into()),
+        locked: true,
+        tented: true,
+    });
+    board.keepouts.push(Keepout {
+        kind: KeepoutKind::Via,
+        layers: vec!["In2.Cu".into()],
+        poly: rect_pts(7.4, 6.5, 8.1, 7.5),
+        max_height_nm: None,
+    });
+    board.placements.push(place_1pin(
+        "IN2_PAD",
+        "SM_INNER",
+        (8.1, 8.3),
+        Side::Top,
+        "IGN_IN2",
+    ));
+
+    let summary = route_board_ir(
+        &mut board,
+        &RouteOptions {
+            ignored_nets: HashSet::from(["IGN_IN2".into(), "LOCKED_IN2".into()]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(summary.unconnected_pairs, 0);
+    assert!(
+        board
+            .vias
+            .iter()
+            .any(|v| v.net == "PWR_500" && v.pos.x >= mm(6.5) && v.pos.x <= mm(9.2)),
+        "PWR_500 transition via should sit inside forced corridor: {:?}",
+        board.vias
+    );
+
+    let drc = check_board_drc(&board);
+    assert!(
+        drc.passed,
+        "non-contiguous [F.Cu, B.Cu] vias must respect In2.Cu obstacles: {:?}",
+        drc.violations
+    );
+}
+
+#[test]
+fn issue83_tht_plus_tight_smd_keeps_500ma_off_half_oz_inner_layers() {
+    let mut board = build_issue83_6layer_board(None, true, false);
+    let tht_fp = FootprintSpec::Custom {
+        pads: vec![PadDef {
+            name: "1".into(),
+            kind: PadKind::Tht,
+            shape: PadShape::Circle { diameter: mm(1.2) },
+            pos: Pt::new(0, 0),
+            rot_deg: 0.0,
+            drill_nm: Some(mm(0.7)),
+            drill_size_nm: None,
+            layers: vec!["*.Cu".into(), "*.Mask".into()],
+            mask_margin_nm: None,
+            paste_margin_nm: None,
+        }],
+        courtyard: Vec::new(),
+        graphics: Vec::new(),
+        keepouts: Vec::new(),
+        models: Vec::new(),
+        pin_types: Default::default(),
+        pin_names: BTreeMap::new(),
+        height_nm: None,
+    }
+    .resolve("THT1")
+    .unwrap();
+    board.footprints.insert("THT1".into(), tht_fp);
+    if let Some(j1) = board.placements.iter_mut().find(|p| p.refdes == "J1") {
+        j1.footprint = "THT1".into();
+    }
+
+    let summary = route_board_ir(&mut board, &RouteOptions::default()).unwrap();
+    assert_eq!(summary.unconnected_pairs, 0);
+    assert!(
+        board
+            .tracks
+            .iter()
+            .all(|t| t.net != "PWR_500" || (t.layer != "In2.Cu" && t.layer != "In4.Cu")),
+        "THT + tight SMD 500mA net must keep tracks off 0.5oz inner layers: {:?}",
+        board.tracks
+    );
+    let drc = check_board_drc(&board);
+    assert!(
+        drc.passed,
+        "THT + tight SMD DRC failed: {:?}",
+        drc.violations
+    );
+}
+
+#[test]
+fn issue83_asymmetric_600ma_picks_bcu_width_and_excludes_half_oz_inner() {
+    let mut board = build_issue83_6layer_board(None, true, false);
+    // 0.5mm-pitch SMD pads (280um tall, 500um pitch -> 220um gap) allows 1oz B.Cu (~128.3um) but not 0.5oz In2/In4 (~210.3um).
+    let pitch05_fp = FootprintSpec::Custom {
+        pads: vec![
+            PadDef {
+                name: "1".into(),
+                kind: PadKind::Smd,
+                shape: PadShape::RoundRect {
+                    width: um(450.0),
+                    height: um(280.0),
+                    corner_radius: um(40.0),
+                },
+                pos: Pt::new(um(-900.0), um(-250.0)),
+                rot_deg: 0.0,
+                drill_nm: None,
+                drill_size_nm: None,
+                layers: vec!["F.Cu".into(), "F.Mask".into()],
+                mask_margin_nm: None,
+                paste_margin_nm: None,
+            },
+            PadDef {
+                name: "2".into(),
+                kind: PadKind::Smd,
+                shape: PadShape::RoundRect {
+                    width: um(450.0),
+                    height: um(280.0),
+                    corner_radius: um(40.0),
+                },
+                pos: Pt::new(um(-900.0), um(250.0)),
+                rot_deg: 0.0,
+                drill_nm: None,
+                drill_size_nm: None,
+                layers: vec!["F.Cu".into(), "F.Mask".into()],
+                mask_margin_nm: None,
+                paste_margin_nm: None,
+            },
+        ],
+        courtyard: Vec::new(),
+        graphics: Vec::new(),
+        keepouts: Vec::new(),
+        models: Vec::new(),
+        pin_types: Default::default(),
+        pin_names: BTreeMap::new(),
+        height_nm: None,
+    }
+    .resolve("PITCH05")
+    .unwrap();
+    board.footprints.insert("PITCH05".into(), pitch05_fp);
+    if let Some(u1) = board.placements.iter_mut().find(|p| p.refdes == "U1") {
+        u1.footprint = "PITCH05".into();
+        u1.pin_nets = BTreeMap::from([
+            ("1".into(), "PWR_600".into()),
+            ("2".into(), "BLK_PAD".into()),
+        ]);
+    }
+    board
+        .placements
+        .retain(|p| p.refdes != "J2" && p.refdes != "J3");
+    if let Some(j1) = board.placements.iter_mut().find(|p| p.refdes == "J1") {
+        j1.pin_nets = BTreeMap::from([("1".into(), "PWR_600".into())]);
+    }
+    board.nets.clear();
+    board.nets.insert(
+        "PWR_600".into(),
+        NetDef {
+            max_current_ma: Some(600.0),
+            ..Default::default()
+        },
+    );
+
+    let vboard = to_viahop_board(&board, &HashSet::new(), None).unwrap();
+    let pwr_w = vboard.nets[vboard.net_name_to_id["PWR_600"]].rules.width;
+    assert!(
+        (125.0..=140.0).contains(&pwr_w),
+        "expected B.Cu ~128.3um width for 600mA on 0.5mm pitch, got {pwr_w}um"
+    );
+
+    let summary = route_board_ir(&mut board, &RouteOptions::default()).unwrap();
+    assert_eq!(summary.unconnected_pairs, 0);
+    assert!(
+        board
+            .tracks
+            .iter()
+            .any(|t| t.net == "PWR_600" && t.layer == "B.Cu")
+    );
+    assert!(
+        board
+            .tracks
+            .iter()
+            .all(|t| t.net != "PWR_600" || (t.layer != "In2.Cu" && t.layer != "In4.Cu")),
+        "600mA net must not route on 0.5oz inner layers: {:?}",
+        board.tracks
+    );
+    let drc = check_board_drc(&board);
+    assert!(
+        drc.passed,
+        "600mA asymmetric DRC failed: {:?}",
+        drc.violations
+    );
+}
+
+#[test]
+fn issue83_reroute_nets_strips_illegal_inner_layer_track() {
+    let mut board = build_issue83_6layer_board(None, true, false);
+    let init = route_board_ir(&mut board, &RouteOptions::default()).unwrap();
+    assert_eq!(init.unconnected_pairs, 0);
+
+    board.tracks.retain(|t| t.net != "PWR_500");
+    board.vias.retain(|v| v.net != "PWR_500");
+    board.tracks.push(Track {
+        net: "PWR_500".into(),
+        layer: "In2.Cu".into(),
+        a: Pt::new(mm(4.1), mm(6.2)),
+        b: Pt::new(mm(17.0), mm(7.0)),
+        width: um(120.0),
+        locked: false,
+    });
+
+    let summary = route_board_ir(
+        &mut board,
+        &RouteOptions {
+            reroute_nets: Some(HashSet::from(["PWR_500".into()])),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(summary.unconnected_pairs, 0);
+    assert!(
+        board
+            .tracks
+            .iter()
+            .all(|t| t.net != "PWR_500" || (t.layer != "In2.Cu" && t.layer != "In4.Cu")),
+        "--reroute-nets must strip disallowed 0.5oz inner track: {:?}",
+        board.tracks
+    );
+    assert!(
+        board
+            .tracks
+            .iter()
+            .any(|t| t.net == "PWR_500" && t.layer == "B.Cu")
+    );
+    let drc = check_board_drc(&board);
+    assert!(
+        drc.passed,
+        "--reroute-nets tight-pad DRC failed: {:?}",
+        drc.violations
+    );
+}
+
+#[test]
+fn issue83_preflight_catches_blocked_current_restricted_net() {
+    // Both F.Cu and B.Cu blocked while 0.5oz In2/In4.Cu are open: preflight must flag PWR_500 as blocked.
+    let board = build_issue83_6layer_board(None, true, true);
+    let summary = run_preflight(&board, &HashSet::new()).unwrap();
+    assert!(!summary.ok);
+    assert!(
+        summary.blocked_nets.iter().any(|b| b.net == "PWR_500"),
+        "preflight must report PWR_500 blocked when only 0.5oz inner layers are open: {:?}",
+        summary.blocked_nets
+    );
+}

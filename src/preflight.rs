@@ -18,6 +18,8 @@ use crate::erc::{ErcViolation, check_board_erc};
 use crate::geom::SpatialGrid;
 use crate::ir::{BoardIr, LayerKind, Pt, nm_to_um};
 use crate::route::{point_from_viahop as pt_from_viahop, to_viahop_board};
+use crate::route_bridge::to_viahop_board_with_layers;
+use crate::route_spans::plan_span_phases;
 use crate::zones::{ChokeKind, ZoneChoke, analyze_zone_chokes, fill_zones};
 
 /// Dense BGA cluster summary emitted by `run_preflight`.
@@ -139,6 +141,7 @@ pub fn run_preflight(
     check_cap_proximity(board, &pads, &mut layout_violations);
 
     let vboard = to_viahop_board(board, ignored_nets, None)?;
+    let span_plan = plan_span_phases(board, &vboard, None);
     let threads = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .clamp(1, 8);
@@ -159,6 +162,7 @@ pub fn run_preflight(
         (zone_chokes, vreport)
     });
 
+    let mut stopped_early = vreport.stopped_early;
     let bga_clusters = vreport
         .bga_clusters
         .into_iter()
@@ -171,7 +175,7 @@ pub fn run_preflight(
             sealed_count: c.sealed_count,
         })
         .collect();
-    let sealed_pads: Vec<PreflightSealedPad> = vreport
+    let mut sealed_pads: Vec<PreflightSealedPad> = vreport
         .sealed_pads
         .into_iter()
         .map(|p| PreflightSealedPad {
@@ -183,19 +187,55 @@ pub fn run_preflight(
             blocker: p.blocker,
         })
         .collect();
-    let blocked_nets: Vec<PreflightBlockedNet> = vreport
-        .blocked_nets
-        .into_iter()
-        .map(|b| PreflightBlockedNet {
-            net: b.net,
-            class_name: b.class_name,
-            from_pin: b.from_pin,
-            from_nm: pt_from_viahop(b.from_pos),
-            to_pin: b.to_pin,
-            to_nm: pt_from_viahop(b.to_pos),
-            reason: b.reason,
-        })
-        .collect();
+    let map_blocked = |b: viahop::BlockedNetPair| PreflightBlockedNet {
+        net: b.net,
+        class_name: b.class_name,
+        from_pin: b.from_pin,
+        from_nm: pt_from_viahop(b.from_pos),
+        to_pin: b.to_pin,
+        to_nm: pt_from_viahop(b.to_pos),
+        reason: b.reason,
+    };
+    let mut blocked_nets: Vec<PreflightBlockedNet> =
+        vreport.blocked_nets.into_iter().map(map_blocked).collect();
+    if let Some(plan) = span_plan {
+        let restricted: HashSet<String> = plan
+            .groups
+            .iter()
+            .flat_map(|(_, nets)| nets.iter().cloned())
+            .collect();
+        blocked_nets.retain(|b| !restricted.contains(&b.net));
+        for (active_layers, phase_nets) in plan.groups {
+            let phase_set: HashSet<String> = phase_nets.into_iter().collect();
+            let mut phase_ignored = ignored_nets.clone();
+            for n in &vboard.nets {
+                if !phase_set.contains(&n.name) {
+                    phase_ignored.insert(n.name.clone());
+                }
+            }
+            let phase_vboard =
+                to_viahop_board_with_layers(board, &phase_ignored, None, Some(&active_layers))?;
+            let prep = viahop_run_preflight(&phase_vboard, threads);
+            stopped_early |= prep.stopped_early;
+            blocked_nets.extend(prep.blocked_nets.into_iter().map(map_blocked));
+            for p in prep.sealed_pads {
+                if phase_set.contains(&p.net)
+                    && !sealed_pads
+                        .iter()
+                        .any(|s| s.refdes == p.refdes && s.pin == p.pin)
+                {
+                    sealed_pads.push(PreflightSealedPad {
+                        refdes: p.refdes,
+                        pin: p.pin,
+                        net: p.net,
+                        pos_nm: pt_from_viahop(p.pos),
+                        ring: p.ring,
+                        blocker: p.blocker,
+                    });
+                }
+            }
+        }
+    }
     let mask_active = board.rules.mask_to_copper_nm.is_some_and(|v| v >= 0);
     let eff_layers = board.effective_layers();
     let has_signal_layer = eff_layers.iter().any(|l| l.kind != LayerKind::Plane);
@@ -238,7 +278,7 @@ pub fn run_preflight(
 
     let erc = check_board_erc(board);
 
-    let ok = !vreport.stopped_early
+    let ok = !stopped_early
         && layout_violations.is_empty()
         && !zone_chokes.iter().any(|c| c.kind == ChokeKind::SplitPour)
         && sealed_pads.is_empty()
@@ -248,7 +288,7 @@ pub fn run_preflight(
 
     Ok(PreflightSummary {
         ok,
-        stopped_early: vreport.stopped_early,
+        stopped_early,
         total_nets: vreport.total_nets,
         routable_nets: vreport.routable_nets,
         grid_step_um: vreport.grid_step_um,
