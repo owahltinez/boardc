@@ -12,7 +12,7 @@ use crate::geom::{
 };
 use crate::ir::{BBoxNm, BoardIr, LayerKind, Nm, PadKind, Pt, Track, Via, same_named_net};
 use crate::poly_index::indexed_shape_edge_clearance;
-use crate::shapes::ResolvedShape;
+use crate::shapes::{PofvFit, ResolvedShape, check_pofv_fit};
 
 pub(crate) const DIRS: [(i64, i64); 8] = [
     (1, 0),
@@ -121,6 +121,7 @@ pub(crate) struct DiffScene<'a> {
     pub mask_to_copper: Option<Nm>,
     top_masks: Option<MaskIndex>,
     bot_masks: Option<MaskIndex>,
+    pub via_at_smd: bool,
     pub max_clr: Nm,
     scratch: GridQueryScratch,
     cands: Vec<usize>,
@@ -132,6 +133,7 @@ impl<'a> DiffScene<'a> {
         cu_layers: &'a [String],
         tracks: Vec<Track>,
         vias: Vec<Via>,
+        via_at_smd: Option<bool>,
     ) -> Self {
         let eff_layers = board.effective_layers();
         let mut signal_layers: Vec<String> = eff_layers
@@ -189,6 +191,7 @@ impl<'a> DiffScene<'a> {
             mask_to_copper,
             top_masks,
             bot_masks,
+            via_at_smd: via_at_smd.unwrap_or(board.rules.via_at_smd),
             max_clr,
             scratch: GridQueryScratch::default(),
             cands: Vec::new(),
@@ -531,13 +534,27 @@ impl<'a> DiffScene<'a> {
                 .iter()
                 .any(|cl| pad.layers.iter().any(|l| l == cl));
             if same_named_net(net, &pad.net) {
-                if shares_cu
-                    && pad.kind == PadKind::Smd
-                    && !self.board.rules.via_at_smd
-                    && pad.min_dim_nm < 1_500_000
-                    && pad.shape.dist_to_circle(pos, drill / 2) < -EPS_NM
-                {
-                    return false;
+                if shares_cu && pad.kind == PadKind::Smd {
+                    let eff_margin = span_layers
+                        .iter()
+                        .filter(|cl| pad.layers.iter().any(|l| l == *cl))
+                        .filter_map(|cl| {
+                            pad.effective_nsmd_margin(cl, self.board.rules.mask_expansion_nm)
+                        })
+                        .max();
+                    let pofv_ok = match check_pofv_fit(&pad.shape, pos, dia, drill, eff_margin) {
+                        PofvFit::NotInPad => true,
+                        _ if !self.via_at_smd && pad.min_dim_nm < 1_500_000 => false,
+                        PofvFit::DrillBreakout { .. } => false,
+                        PofvFit::NsmdOverhang {
+                            breaches_mask: true,
+                            ..
+                        } if self.via_at_smd => false,
+                        PofvFit::Contained | PofvFit::NsmdOverhang { .. } => true,
+                    };
+                    if !pofv_ok {
+                        return false;
+                    }
                 }
                 continue;
             }

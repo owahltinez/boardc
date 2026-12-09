@@ -3,6 +3,7 @@ use crate::drc_scene::{ClearanceHit, DrcInputs, TrackItem, push_clearance_violat
 use crate::drc_voltage::{VoltageCtx, VoltageHit};
 use crate::geom::{EPS_NM, GridQueryScratch, closest_pt_on_segment, segment_pair_midpoint};
 use crate::ir::{BoardIr, PadKind, same_named_net};
+use crate::shapes::{PofvFit, check_pofv_fit};
 
 #[inline]
 fn masks_share_layer(
@@ -542,27 +543,73 @@ pub(crate) fn check_via_to_via_and_pad(
                 l
             };
             if same_named_net(&pad.net, &via.net) {
-                if pad.kind == PadKind::Smd
-                    && !board.rules.via_at_smd
-                    && pad.min_dim_nm < 1_500_000
-                    && pad.shape.dist_to_circle(via.pos, via.drill / 2) < -EPS_NM
-                {
-                    out.push(Violation {
-                        kind: ViolationKind::ViaAtSmd,
-                        severity: Severity::Error,
-                        layer: layer.clone(),
-                        pos_nm: via.pos,
-                        measured_nm: 0,
-                        required_nm: 1,
-                        item_a: via.label.clone(),
-                        item_b: Some(pad.label.clone()),
-                        net_a: via.net.clone(),
-                        net_b: pad.net.clone(),
-                        message: format!(
-                            "{} inside SMD pad {} with via_at_smd=false",
-                            via.label, pad.label
-                        ),
-                    });
+                if pad.kind == PadKind::Smd {
+                    let eff_margin =
+                        pad.effective_nsmd_margin(layer, board.rules.mask_expansion_nm);
+                    let detail = match check_pofv_fit(
+                        &pad.shape, via.pos, via.dia, via.drill, eff_margin,
+                    ) {
+                        PofvFit::NotInPad => None,
+                        _ if !board.rules.via_at_smd && pad.min_dim_nm < 1_500_000 => Some((
+                            Severity::Error,
+                            0,
+                            1,
+                            format!(
+                                "{} inside SMD pad {} with via_at_smd=false",
+                                via.label, pad.label
+                            ),
+                        )),
+                        PofvFit::DrillBreakout {
+                            edge_clr_nm,
+                            breakout_nm,
+                        } => Some((
+                            Severity::Error,
+                            edge_clr_nm,
+                            via.drill / 2,
+                            format!(
+                                "{} drill breaks {breakout_nm} nm outside SMD pad {} (edge clearance {edge_clr_nm} nm < {} nm drill radius)",
+                                via.label,
+                                pad.label,
+                                via.drill / 2
+                            ),
+                        )),
+                        PofvFit::NsmdOverhang {
+                            edge_clr_nm,
+                            overhang_nm,
+                            mask_margin_nm,
+                            breaches_mask,
+                        } if board.rules.via_at_smd => Some((
+                            if breaches_mask {
+                                Severity::Error
+                            } else {
+                                Severity::Warning
+                            },
+                            edge_clr_nm,
+                            via.dia / 2,
+                            format!(
+                                "{} copper overhangs NSMD pad {} by {overhang_nm} nm (reduces solder-mask margin from {mask_margin_nm} nm to {} nm)",
+                                via.label,
+                                pad.label,
+                                (mask_margin_nm - overhang_nm).max(0)
+                            ),
+                        )),
+                        PofvFit::Contained | PofvFit::NsmdOverhang { .. } => None,
+                    };
+                    if let Some((severity, measured_nm, required_nm, message)) = detail {
+                        out.push(Violation {
+                            kind: ViolationKind::ViaAtSmd,
+                            severity,
+                            layer: layer.clone(),
+                            pos_nm: via.pos,
+                            measured_nm,
+                            required_nm,
+                            item_a: via.label.clone(),
+                            item_b: Some(pad.label.clone()),
+                            net_a: via.net.clone(),
+                            net_b: pad.net.clone(),
+                            message,
+                        });
+                    }
                 }
                 continue;
             }

@@ -3574,3 +3574,571 @@ fn issue83_preflight_catches_blocked_current_restricted_net() {
         summary.blocked_nets
     );
 }
+
+#[test]
+fn issue84_fine_pitch_wson_qfn_routes_via_at_smd_with_zero_drill_breakouts() {
+    let mut footprints = BTreeMap::new();
+    footprints.insert(
+        "WSON10".into(),
+        FootprintSpec::Qfn {
+            pins_per_side: 3,
+            pitch_nm: um(400.0),
+            body_nm: um(2400.0),
+            ep_nm: um(1000.0),
+            ep_paste_grid: None,
+            ep_paste_ratio: None,
+            pin_types: Default::default(),
+            pin_names: BTreeMap::new(),
+            height_nm: None,
+        },
+    );
+    footprints.insert("TERM".into(), term_fp(um(500.0), &["B.Cu", "B.Mask"]));
+
+    let mut qfn_nets = BTreeMap::new();
+    let mut placements = Vec::new();
+    for pin in 1..=6 {
+        let net = format!("SIG_{pin}");
+        qfn_nets.insert(pin.to_string(), net.clone());
+        let x = if pin <= 3 { 4.0 } else { 16.0 };
+        let y = 5.0 + ((pin - 1) % 3) as f64 * 2.0;
+        placements.push(place_1pin(
+            &format!("J{pin}"),
+            "TERM",
+            (x, y),
+            Side::Top,
+            &net,
+        ));
+    }
+    // Offset WSON by 37 um off any 50/100 um routing grid to provoke off-center grid snaps.
+    placements.push(Placement {
+        refdes: "U1".into(),
+        footprint: "WSON10".into(),
+        pos: Pt::new(mm(10.0) + um(37.0), mm(8.0) + um(19.0)),
+        side: Side::Top,
+        locked: true,
+        pin_nets: qfn_nets,
+        ..Default::default()
+    });
+
+    let spec = BoardSpec {
+        name: "issue84_wson_pofv".into(),
+        outline: rect_pts(0.0, 0.0, 20.0, 16.0),
+        layers: vec![
+            layer_sig("F.Cu", Some(Side::Top)),
+            layer_sig("B.Cu", Some(Side::Bottom)),
+        ],
+        footprints,
+        placements,
+        // Force POFV vias inside U1 pads by blocking F.Cu tracks right outside U1's pad perimeter.
+        keepouts: vec![
+            Keepout {
+                kind: KeepoutKind::Track,
+                layers: vec!["F.Cu".into()],
+                poly: rect_pts(6.5, 0.0, 8.45, 16.0),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::Track,
+                layers: vec!["F.Cu".into()],
+                poly: rect_pts(11.65, 0.0, 13.5, 16.0),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::Track,
+                layers: vec!["F.Cu".into()],
+                poly: rect_pts(8.45, 4.5, 11.65, 6.45),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::Track,
+                layers: vec!["F.Cu".into()],
+                poly: rect_pts(8.45, 9.65, 11.65, 11.5),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::Via,
+                layers: vec!["F.Cu".into(), "B.Cu".into()],
+                poly: rect_pts(3.0, 4.0, 5.0, 12.0),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::Via,
+                layers: vec!["F.Cu".into(), "B.Cu".into()],
+                poly: rect_pts(15.0, 4.0, 17.0, 12.0),
+                max_height_nm: None,
+            },
+        ],
+        rules: DesignRules {
+            track_width_nm: um(100.0),
+            clearance_nm: um(90.0),
+            via_dia_nm: um(250.0),
+            via_drill_nm: um(150.0),
+            min_annular_ring_nm: um(50.0),
+            hole_to_hole_nm: um(150.0),
+            edge_clearance_nm: um(300.0),
+            via_at_smd: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut board = BoardIr::from_spec(&spec).unwrap();
+    let summary = route_board_ir(
+        &mut board,
+        &RouteOptions {
+            via_at_smd: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(summary.unconnected_pairs, 0);
+    let pofv_vias = board
+        .vias
+        .iter()
+        .filter(|v| {
+            v.pos.x >= mm(8.45)
+                && v.pos.x <= mm(11.65)
+                && v.pos.y >= mm(6.45)
+                && v.pos.y <= mm(9.65)
+        })
+        .count();
+    assert!(
+        pofv_vias >= 4,
+        "expected POFV vias to be exercised inside WSON pads, got {pofv_vias} in {:?}",
+        board.vias
+    );
+    let drc = check_board_drc(&board);
+    assert!(
+        drc.passed,
+        "fine-pitch WSON/QFN POFV routing must have 0 drill breakouts: {:?}",
+        drc.violations
+    );
+    assert!(
+        drc.violations.iter().all(
+            |v| v.kind != ViolationKind::ViaAtSmd || v.severity != boardc::drc::Severity::Error
+        ),
+        "unexpected ViaAtSmd error: {:?}",
+        drc.violations
+    );
+}
+
+#[test]
+fn issue84_narrow_pad_below_via_drill_blocks_pofv_and_uses_dogbone() {
+    let mut footprints = BTreeMap::new();
+    footprints.insert("NARROW".into(), rect_pad_fp(um(120.0), um(600.0)));
+    footprints.insert("BOT_PAD".into(), term_fp(um(500.0), &["B.Cu", "B.Mask"]));
+
+    let spec = BoardSpec {
+        name: "issue84_narrow_pad".into(),
+        outline: rect_pts(0.0, 0.0, 20.0, 14.0),
+        layers: vec![
+            layer_sig("F.Cu", Some(Side::Top)),
+            layer_sig("B.Cu", Some(Side::Bottom)),
+        ],
+        footprints,
+        placements: vec![
+            place_1pin("U1", "NARROW", (5.0, 7.0), Side::Top, "SIG"),
+            place_1pin("U2", "BOT_PAD", (15.0, 7.0), Side::Top, "SIG"),
+        ],
+        keepouts: vec![
+            Keepout {
+                kind: KeepoutKind::Track,
+                layers: vec!["F.Cu".into()],
+                poly: rect_pts(6.5, 0.0, 13.5, 14.0),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::Via,
+                layers: vec!["F.Cu".into(), "B.Cu".into()],
+                poly: rect_pts(14.0, 6.0, 16.0, 8.0),
+                max_height_nm: None,
+            },
+        ],
+        rules: DesignRules {
+            track_width_nm: um(100.0),
+            clearance_nm: um(100.0),
+            via_dia_nm: um(250.0),
+            via_drill_nm: um(150.0),
+            min_annular_ring_nm: um(50.0),
+            hole_to_hole_nm: um(150.0),
+            edge_clearance_nm: um(300.0),
+            via_at_smd: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut board = BoardIr::from_spec(&spec).unwrap();
+    let summary = route_board_ir(
+        &mut board,
+        &RouteOptions {
+            via_at_smd: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(summary.unconnected_pairs, 0);
+    assert!(
+        board
+            .vias
+            .iter()
+            .all(|v| v.pos.dist(Pt::new(mm(5.0), mm(7.0))) >= um(135.0) as f64),
+        "router placed POFV via on 120 um pad with 150 um drill: {:?}",
+        board.vias
+    );
+    let drc = check_board_drc(&board);
+    assert!(
+        drc.passed,
+        "narrow pad dogbone route must pass DRC: {:?}",
+        drc.violations
+    );
+}
+
+#[test]
+fn issue84_narrow_roundrect_and_circle_pofv_guard_and_mixed_blind_via_isolation() {
+    // Part A: 140x600 um RoundRect + 140 um Circle pads with 150 um drill cannot fit POFV (tests full-pad keepout vs old 0.001 um spine bug).
+    let rr_fp = custom_fp(vec![PadDef {
+        name: "1".into(),
+        kind: PadKind::Smd,
+        shape: PadShape::RoundRect {
+            width: um(140.0),
+            height: um(600.0),
+            corner_radius: um(20.0),
+        },
+        pos: Pt::new(0, 0),
+        rot_deg: 0.0,
+        drill_nm: None,
+        drill_size_nm: None,
+        layers: vec!["F.Cu".into(), "F.Mask".into()],
+        mask_margin_nm: Some(0),
+        paste_margin_nm: None,
+    }]);
+    let mut fps = BTreeMap::new();
+    fps.insert("NARROW_RR".into(), rr_fp);
+    fps.insert(
+        "NARROW_CIRC".into(),
+        term_fp(um(140.0), &["F.Cu", "F.Mask"]),
+    );
+    fps.insert("BOT_PAD".into(), term_fp(um(500.0), &["B.Cu", "B.Mask"]));
+
+    let spec_a = BoardSpec {
+        name: "narrow_rr_and_circle".into(),
+        outline: rect_pts(0.0, 0.0, 20.0, 16.0),
+        layers: vec![
+            layer_sig("F.Cu", Some(Side::Top)),
+            layer_sig("B.Cu", Some(Side::Bottom)),
+        ],
+        footprints: fps,
+        placements: vec![
+            place_1pin("U1", "NARROW_RR", (5.0, 5.0), Side::Top, "SIG_RR"),
+            place_1pin("U2", "BOT_PAD", (15.0, 5.0), Side::Top, "SIG_RR"),
+            place_1pin("C1", "NARROW_CIRC", (5.0, 11.0), Side::Top, "SIG_CIRC"),
+            place_1pin("C2", "BOT_PAD", (15.0, 11.0), Side::Top, "SIG_CIRC"),
+        ],
+        keepouts: vec![
+            Keepout {
+                kind: KeepoutKind::Track,
+                layers: vec!["F.Cu".into()],
+                poly: rect_pts(7.0, 0.0, 13.0, 16.0),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::Via,
+                layers: vec!["F.Cu".into(), "B.Cu".into()],
+                poly: rect_pts(14.0, 4.0, 16.0, 12.0),
+                max_height_nm: None,
+            },
+        ],
+        rules: DesignRules {
+            track_width_nm: um(100.0),
+            clearance_nm: um(100.0),
+            via_dia_nm: um(250.0),
+            via_drill_nm: um(150.0),
+            min_annular_ring_nm: um(50.0),
+            hole_to_hole_nm: um(150.0),
+            edge_clearance_nm: um(300.0),
+            via_at_smd: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut board_a = BoardIr::from_spec(&spec_a).unwrap();
+    let sum_a = route_board_ir(
+        &mut board_a,
+        &RouteOptions {
+            via_at_smd: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(sum_a.unconnected_pairs, 0);
+    let drc_a = check_board_drc(&board_a);
+    assert!(
+        drc_a.passed,
+        "narrow RoundRect/Circle dogbone route failed DRC: {:?}",
+        drc_a.violations
+    );
+
+    // Part B: mixed-via board (BIG 500/250 via + SMALL 200/100 via) does not over-block SMALL near BIG's narrow pad.
+    let tight_fp = |w_um: f64, h_um: f64, shape: PadShape| FootprintSpec::Custom {
+        pads: vec![PadDef {
+            name: "1".into(),
+            kind: PadKind::Smd,
+            shape,
+            pos: Pt::new(0, 0),
+            rot_deg: 0.0,
+            drill_nm: None,
+            drill_size_nm: None,
+            layers: vec!["F.Cu".into(), "F.Mask".into()],
+            mask_margin_nm: None,
+            paste_margin_nm: None,
+        }],
+        courtyard: vec![
+            Pt::new(um(-w_um * 0.5 - 20.0), um(-h_um * 0.5 - 20.0)),
+            Pt::new(um(w_um * 0.5 + 20.0), um(-h_um * 0.5 - 20.0)),
+            Pt::new(um(w_um * 0.5 + 20.0), um(h_um * 0.5 + 20.0)),
+            Pt::new(um(-w_um * 0.5 - 20.0), um(h_um * 0.5 + 20.0)),
+        ],
+        graphics: Vec::new(),
+        keepouts: Vec::new(),
+        models: Vec::new(),
+        pin_types: Default::default(),
+        pin_names: BTreeMap::new(),
+        height_nm: None,
+    };
+    let mut fps_b = BTreeMap::new();
+    fps_b.insert(
+        "NARROW_RR".into(),
+        tight_fp(
+            140.0,
+            600.0,
+            PadShape::Rect {
+                width: um(140.0),
+                height: um(600.0),
+            },
+        ),
+    );
+    fps_b.insert(
+        "PAD240".into(),
+        tight_fp(
+            240.0,
+            240.0,
+            PadShape::Circle {
+                diameter: um(240.0),
+            },
+        ),
+    );
+    fps_b.insert("BOT".into(), term_fp(um(500.0), &["B.Cu", "B.Mask"]));
+    let spec_b = BoardSpec {
+        name: "mixed_via_no_overblock".into(),
+        outline: rect_pts(0.0, 0.0, 20.0, 14.0),
+        layers: vec![
+            layer_sig("F.Cu", Some(Side::Top)),
+            layer_sig("B.Cu", Some(Side::Bottom)),
+        ],
+        footprints: fps_b,
+        placements: vec![
+            place_1pin("U1", "NARROW_RR", (5.0, 7.0), Side::Top, "BIG"),
+            place_1pin("U2", "BOT", (15.0, 7.0), Side::Top, "BIG"),
+            place_1pin("S1", "PAD240", (5.35, 7.0), Side::Top, "SMALL"),
+            place_1pin("S2", "BOT", (15.0, 9.0), Side::Top, "SMALL"),
+        ],
+        keepouts: vec![
+            Keepout {
+                kind: KeepoutKind::Track,
+                layers: vec!["F.Cu".into()],
+                poly: rect_pts(7.0, 0.0, 13.0, 14.0),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::Track,
+                layers: vec!["F.Cu".into()],
+                poly: rect_pts(5.15, 6.2, 5.7, 7.8),
+                max_height_nm: None,
+            },
+        ],
+        net_classes: BTreeMap::from([(
+            "BigClass".into(),
+            NetClass {
+                name: "BigClass".into(),
+                track_width_nm: um(100.0),
+                clearance_nm: um(90.0),
+                via_dia_nm: um(500.0),
+                via_drill_nm: um(250.0),
+                diff_pair_width_nm: None,
+                diff_pair_gap_nm: None,
+                via_layers: None,
+                max_current_ma: None,
+                max_temp_rise_c: None,
+                voltage_v: None,
+                min_voltage_v: None,
+            },
+        )]),
+        nets: BTreeMap::from([(
+            "BIG".into(),
+            NetDef {
+                class: "BigClass".into(),
+                ..Default::default()
+            },
+        )]),
+        rules: DesignRules {
+            track_width_nm: um(100.0),
+            clearance_nm: um(90.0),
+            via_dia_nm: um(200.0),
+            via_drill_nm: um(100.0),
+            min_annular_ring_nm: um(50.0),
+            hole_to_hole_nm: um(150.0),
+            edge_clearance_nm: um(300.0),
+            via_at_smd: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut board_b = BoardIr::from_spec(&spec_b).unwrap();
+    let vb_b = to_viahop_board(&board_b, &HashSet::new(), Some(true)).unwrap();
+    assert!(
+        vb_b.keepouts
+            .iter()
+            .all(|k| k.kind != viahop::dsn::KeepoutKind::Via),
+        "mixed-via board must skip upfront global Via keepout"
+    );
+    let sum_b = route_board_ir(
+        &mut board_b,
+        &RouteOptions {
+            via_at_smd: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(sum_b.unconnected_pairs, 0);
+    let drc_b = check_board_drc(&board_b);
+    assert!(
+        drc_b.passed,
+        "mixed-via board failed DRC: {:?}",
+        drc_b.violations
+    );
+
+    // Part C: opposite-side blind via passes underneath a narrow F.Cu pad without being blocked.
+    let mut fps_c = BTreeMap::new();
+    fps_c.insert("NARROW_TOP".into(), rect_pad_fp(um(140.0), um(600.0)));
+    fps_c.insert("PAD_IN1".into(), term_fp(um(400.0), &["In1.Cu"]));
+    fps_c.insert("PAD_BOT".into(), term_fp(um(400.0), &["F.Cu", "F.Mask"]));
+    fps_c.insert("PAD_IN2".into(), term_fp(um(400.0), &["In2.Cu"]));
+    let spec_c = BoardSpec {
+        name: "opposite_blind_under_narrow".into(),
+        outline: rect_pts(0.0, 0.0, 20.0, 14.0),
+        layers: vec![
+            layer_sig("F.Cu", Some(Side::Top)),
+            layer_sig("In1.Cu", None),
+            layer_sig("In2.Cu", None),
+            layer_sig("B.Cu", Some(Side::Bottom)),
+        ],
+        footprints: fps_c,
+        placements: vec![
+            place_1pin("T1", "NARROW_TOP", (5.0, 7.0), Side::Top, "TOP_BLIND"),
+            place_1pin("T2", "PAD_IN1", (15.0, 7.0), Side::Top, "TOP_BLIND"),
+            place_1pin("B1", "PAD_BOT", (5.0, 7.0), Side::Bottom, "BOT_BLIND"),
+            place_1pin("B2", "PAD_IN2", (15.0, 9.0), Side::Bottom, "BOT_BLIND"),
+        ],
+        keepouts: vec![
+            Keepout {
+                kind: KeepoutKind::Track,
+                layers: vec!["F.Cu".into(), "B.Cu".into()],
+                poly: rect_pts(6.0, 0.0, 14.0, 14.0),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::Via,
+                layers: vec!["B.Cu".into(), "In2.Cu".into()],
+                poly: rect_pts(1.0, 1.0, 4.7, 13.0),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::Via,
+                layers: vec!["B.Cu".into(), "In2.Cu".into()],
+                poly: rect_pts(5.3, 1.0, 19.0, 13.0),
+                max_height_nm: None,
+            },
+        ],
+        net_classes: BTreeMap::from([
+            (
+                "TopBlind".into(),
+                NetClass {
+                    name: "TopBlind".into(),
+                    track_width_nm: um(100.0),
+                    clearance_nm: um(90.0),
+                    via_dia_nm: um(250.0),
+                    via_drill_nm: um(150.0),
+                    diff_pair_width_nm: None,
+                    diff_pair_gap_nm: None,
+                    via_layers: Some(("F.Cu".into(), "In1.Cu".into())),
+                    max_current_ma: None,
+                    max_temp_rise_c: None,
+                    voltage_v: None,
+                    min_voltage_v: None,
+                },
+            ),
+            (
+                "BotBlind".into(),
+                NetClass {
+                    name: "BotBlind".into(),
+                    track_width_nm: um(100.0),
+                    clearance_nm: um(90.0),
+                    via_dia_nm: um(250.0),
+                    via_drill_nm: um(150.0),
+                    diff_pair_width_nm: None,
+                    diff_pair_gap_nm: None,
+                    via_layers: Some(("In2.Cu".into(), "B.Cu".into())),
+                    max_current_ma: None,
+                    max_temp_rise_c: None,
+                    voltage_v: None,
+                    min_voltage_v: None,
+                },
+            ),
+        ]),
+        nets: BTreeMap::from([
+            (
+                "TOP_BLIND".into(),
+                NetDef {
+                    class: "TopBlind".into(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "BOT_BLIND".into(),
+                NetDef {
+                    class: "BotBlind".into(),
+                    ..Default::default()
+                },
+            ),
+        ]),
+        rules: DesignRules {
+            track_width_nm: um(100.0),
+            clearance_nm: um(90.0),
+            via_dia_nm: um(250.0),
+            via_drill_nm: um(150.0),
+            min_annular_ring_nm: um(50.0),
+            hole_to_hole_nm: um(150.0),
+            edge_clearance_nm: um(300.0),
+            via_at_smd: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut board_c = BoardIr::from_spec(&spec_c).unwrap();
+    let sum_c = route_board_ir(
+        &mut board_c,
+        &RouteOptions {
+            via_at_smd: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(sum_c.unconnected_pairs, 0);
+    let drc_c = check_board_drc(&board_c);
+    assert!(
+        drc_c.passed,
+        "opposite-side blind via under narrow pad failed DRC: {:?}",
+        drc_c.violations
+    );
+}

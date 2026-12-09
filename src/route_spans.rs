@@ -13,7 +13,7 @@ use crate::geom::{EPS_NM, GridQueryScratch, point_in_polygon, point_to_segment_d
 use crate::ir::{BoardIr, LayerKind, Nm, PadKind, Pt, ResolvedViaSpan, Via, same_named_net, um};
 use crate::poly_index::indexed_shape_edge_clearance;
 use crate::route_diff_geom::{via_clears_track, via_clears_via};
-use crate::shapes::ResolvedShape;
+use crate::shapes::{PofvFit, ResolvedShape, check_pofv_fit};
 
 pub(crate) struct SpanPhasePlan {
     pub groups: Vec<(Vec<usize>, Vec<String>)>,
@@ -296,6 +296,24 @@ fn span_clears_obstacles(
             continue;
         }
         if same_named_net(net, &pad.net) {
+            if pad.kind == PadKind::Smd
+                && let Some(layer) = pad
+                    .layers
+                    .iter()
+                    .find(|l| span_layers.iter().any(|cl| cl == *l))
+            {
+                let eff_margin = pad.effective_nsmd_margin(layer, board.rules.mask_expansion_nm);
+                match check_pofv_fit(&pad.shape, pos, dia, drill, eff_margin) {
+                    PofvFit::NotInPad => {}
+                    _ if !board.rules.via_at_smd && pad.min_dim_nm < 1_500_000 => return false,
+                    PofvFit::DrillBreakout { .. } => return false,
+                    PofvFit::NsmdOverhang {
+                        breaches_mask: true,
+                        ..
+                    } if board.rules.via_at_smd => return false,
+                    PofvFit::Contained | PofvFit::NsmdOverhang { .. } => {}
+                }
+            }
             continue;
         }
         let d_req = board.pair_clearance(net, &pad.net, None).max(hole_clr);

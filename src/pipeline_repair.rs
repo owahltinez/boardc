@@ -1228,8 +1228,12 @@ pub(crate) fn route_with_repair_and_zones(
         false
     };
     if tuned_tracks || !saved_filled_pours.is_empty() {
-        summary.drc_violations =
-            count_unlocked_routed_drc_errors(board, cfg.reroute_nets.as_ref(), &cfg.ignored_nets);
+        summary.drc_violations = count_unlocked_routed_drc_errors(
+            board,
+            cfg.reroute_nets.as_ref(),
+            &cfg.ignored_nets,
+            cfg.via_at_smd,
+        );
     }
 
     let precomputed_zones = if !tuned_tracks {

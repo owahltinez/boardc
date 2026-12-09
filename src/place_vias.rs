@@ -22,7 +22,7 @@ use crate::place::{PowerViaOptions, PowerViaReport, SolvedViaDrop, UnresolvedPow
 use crate::poly_index::{IndexedPour, indexed_shape_edge_clearance};
 use crate::route::to_viahop_board;
 use crate::route_diff_geom::{via_clears_track, via_clears_via};
-use crate::shapes::{ResolvedShape, transform_pad_local_pt};
+use crate::shapes::{PofvFit, ResolvedShape, check_pofv_fit, transform_pad_local_pt};
 use crate::spec_validate::validate_via_spans;
 use crate::zone_scene::match_pour_specs;
 use crate::zones::{ZoneReport, fill_zones};
@@ -1454,31 +1454,58 @@ impl<'a> PowerViaSolver<'a> {
         max_dia: Nm,
         batch_via_start: usize,
         batch_track_start: usize,
+        allow_nsmd_warning: bool,
     ) -> bool {
-        self.point_inside_target_plane(
-            &target.net,
-            &target.pad_layer,
-            chain,
-            target.center,
-            max_dia,
-            batch_via_start,
-            batch_track_start,
-        ) && chain.iter().all(|s| {
-            self.via_clears_board_and_objects(
+        let pad = &self.pads[target.pad_idx];
+        let pad_li = self.cu_layers.iter().position(|l| l == &target.pad_layer);
+        let eff_margin =
+            pad.effective_nsmd_margin(&target.pad_layer, self.board.rules.mask_expansion_nm);
+        let fits_pad = chain
+            .iter()
+            .filter(|s| pad_li.is_none_or(|li| li >= s.lo && li <= s.hi))
+            .all(|s| {
+                match check_pofv_fit(
+                    &pad.shape,
+                    target.center,
+                    s.via_dia_nm,
+                    s.via_drill_nm,
+                    eff_margin,
+                ) {
+                    PofvFit::Contained => true,
+                    PofvFit::NsmdOverhang {
+                        breaches_mask: false,
+                        ..
+                    } => allow_nsmd_warning,
+                    _ => false,
+                }
+            });
+        fits_pad
+            && self.point_inside_target_plane(
                 &target.net,
-                s,
+                &target.pad_layer,
+                chain,
                 target.center,
-                s.via_dia_nm,
-                s.via_drill_nm,
-                Some(target.pad_idx),
+                max_dia,
+                batch_via_start,
+                batch_track_start,
             )
-        }) && !self.seals_adjacent_dense_pad(
-            &target.net,
-            &target.pad_layer,
-            target.center,
-            max_dia,
-            None,
-        )
+            && chain.iter().all(|s| {
+                self.via_clears_board_and_objects(
+                    &target.net,
+                    s,
+                    target.center,
+                    s.via_dia_nm,
+                    s.via_drill_nm,
+                    Some(target.pad_idx),
+                )
+            })
+            && !self.seals_adjacent_dense_pad(
+                &target.net,
+                &target.pad_layer,
+                target.center,
+                max_dia,
+                None,
+            )
     }
 
     fn radial_candidate_ok(
@@ -1600,30 +1627,25 @@ impl<'a> PowerViaSolver<'a> {
         })
     }
 
-    fn place_single_plane_drop(
+    fn try_commit_pofv(
         &mut self,
         target: &SmdTarget,
-        pofv_enabled: bool,
+        chains: &[Vec<ResolvedViaSpan>],
+        allow_nsmd_warning: bool,
+        batch_start: (usize, usize),
         state: &mut PlaneDropState,
-    ) {
-        let pre_end = (state.pre_via_end, state.pre_track_end);
-        let batch_start = (self.board.vias.len(), self.board.tracks.len());
-        if self.pad_already_has_via(target, pre_end, batch_start) {
-            return;
-        }
+    ) -> bool {
         let (via_start, track_start) = batch_start;
-
-        let chains = self.candidate_spans_for_target(target);
-        let stub_w = self
-            .cfg
-            .stub_width_nm
-            .unwrap_or_else(|| self.board.net_track_width(&target.net));
-
-        for chain in &chains {
+        for chain in chains {
             let max_dia = chain.iter().map(|s| s.via_dia_nm).max().unwrap_or(0);
-            if pofv_enabled
-                && self.pofv_candidate_ok(target, chain, max_dia, via_start, track_start)
-            {
+            if self.pofv_candidate_ok(
+                target,
+                chain,
+                max_dia,
+                via_start,
+                track_start,
+                allow_nsmd_warning,
+            ) {
                 let added = chain.len();
                 let vias = Self::chain_vias(&target.net, target.center, chain);
                 if self.try_commit_vias(vias, None, true) {
@@ -1638,10 +1660,36 @@ impl<'a> PowerViaSolver<'a> {
                         stub_len_nm: 0,
                         layers: Self::chain_layers(chain),
                     });
-                    return;
+                    return true;
                 }
             }
+        }
+        false
+    }
 
+    fn place_single_plane_drop(
+        &mut self,
+        target: &SmdTarget,
+        pofv_enabled: bool,
+        state: &mut PlaneDropState,
+    ) {
+        let pre_end = (state.pre_via_end, state.pre_track_end);
+        let batch_start = (self.board.vias.len(), self.board.tracks.len());
+        if self.pad_already_has_via(target, pre_end, batch_start) {
+            return;
+        }
+
+        let chains = self.candidate_spans_for_target(target);
+        let stub_w = self
+            .cfg
+            .stub_width_nm
+            .unwrap_or_else(|| self.board.net_track_width(&target.net));
+
+        if pofv_enabled && self.try_commit_pofv(target, &chains, false, batch_start, state) {
+            return;
+        }
+        for chain in &chains {
+            let max_dia = chain.iter().map(|s| s.via_dia_nm).max().unwrap_or(0);
             let cands = radial_candidates(
                 &self.pads[target.pad_idx],
                 target.comp_center,
@@ -1658,12 +1706,92 @@ impl<'a> PowerViaSolver<'a> {
                 }
             }
         }
+        if pofv_enabled && self.try_commit_pofv(target, &chains, true, batch_start, state) {
+            return;
+        }
 
         state.unresolved.push(UnresolvedPowerPad {
             pad_label: target.label.clone(),
             net: target.net.clone(),
             reason: "no legal plane via candidate cleared obstacles and chokes".into(),
         });
+    }
+
+    fn find_optimistic_drop(
+        &mut self,
+        target: &SmdTarget,
+        chains: &[Vec<ResolvedViaSpan>],
+        pofv_enabled: bool,
+        stub_w: Nm,
+        (vias_len, tracks_len): (usize, usize),
+    ) -> Option<(Vec<Via>, Option<Track>, SolvedViaDrop)> {
+        let pofv_drop = |chain: &[ResolvedViaSpan]| {
+            let vias = Self::chain_vias(&target.net, target.center, chain);
+            let drop = SolvedViaDrop {
+                pad_label: target.label.clone(),
+                net: target.net.clone(),
+                pos: target.center,
+                is_thermal: false,
+                is_pofv: true,
+                stub_len_nm: 0,
+                layers: Self::chain_layers(chain),
+            };
+            (vias, None, drop)
+        };
+        if pofv_enabled {
+            for chain in chains {
+                let max_dia = chain.iter().map(|s| s.via_dia_nm).max().unwrap_or(0);
+                if self.pofv_candidate_ok(target, chain, max_dia, vias_len, tracks_len, false) {
+                    return Some(pofv_drop(chain));
+                }
+            }
+        }
+        for chain in chains {
+            let max_dia = chain.iter().map(|s| s.via_dia_nm).max().unwrap_or(0);
+            let cands = radial_candidates(
+                &self.pads[target.pad_idx],
+                target.comp_center,
+                max_dia,
+                self.cfg.max_stub_len_nm,
+            );
+            for cand in cands {
+                if self.radial_candidate_ok(
+                    target,
+                    chain,
+                    cand,
+                    (max_dia, stub_w),
+                    (vias_len, tracks_len),
+                ) {
+                    let vias = Self::chain_vias(&target.net, cand, chain);
+                    let stub = Self::make_stub(
+                        &target.net,
+                        &target.pad_layer,
+                        target.center,
+                        cand,
+                        stub_w,
+                    );
+                    let drop = SolvedViaDrop {
+                        pad_label: target.label.clone(),
+                        net: target.net.clone(),
+                        pos: cand,
+                        is_thermal: false,
+                        is_pofv: false,
+                        stub_len_nm: target.center.dist(cand).round() as Nm,
+                        layers: Self::chain_layers(chain),
+                    };
+                    return Some((vias, Some(stub), drop));
+                }
+            }
+        }
+        if pofv_enabled {
+            for chain in chains {
+                let max_dia = chain.iter().map(|s| s.via_dia_nm).max().unwrap_or(0);
+                if self.pofv_candidate_ok(target, chain, max_dia, vias_len, tracks_len, true) {
+                    return Some(pofv_drop(chain));
+                }
+            }
+        }
+        None
     }
 
     fn push_optimistic_drop(
@@ -1732,74 +1860,15 @@ impl<'a> PowerViaSolver<'a> {
                 .stub_width_nm
                 .unwrap_or_else(|| self.board.net_track_width(&target.net));
 
-            let mut found = false;
-            for chain in &chains {
-                let max_dia = chain.iter().map(|s| s.via_dia_nm).max().unwrap_or(0);
-                if pofv_enabled
-                    && self.pofv_candidate_ok(
-                        target,
-                        chain,
-                        max_dia,
-                        snap.vias_len,
-                        snap.tracks_len,
-                    )
-                {
-                    let vias = Self::chain_vias(&target.net, target.center, chain);
-                    let drop = SolvedViaDrop {
-                        pad_label: target.label.clone(),
-                        net: target.net.clone(),
-                        pos: target.center,
-                        is_thermal: false,
-                        is_pofv: true,
-                        stub_len_nm: 0,
-                        layers: Self::chain_layers(chain),
-                    };
-                    self.push_optimistic_drop(vias, None, drop, state);
-                    found = true;
-                    break;
-                }
-
-                let cands = radial_candidates(
-                    &self.pads[target.pad_idx],
-                    target.comp_center,
-                    max_dia,
-                    self.cfg.max_stub_len_nm,
-                );
-                for cand in cands {
-                    if self.radial_candidate_ok(
-                        target,
-                        chain,
-                        cand,
-                        (max_dia, stub_w),
-                        (snap.vias_len, snap.tracks_len),
-                    ) {
-                        let vias = Self::chain_vias(&target.net, cand, chain);
-                        let stub = Self::make_stub(
-                            &target.net,
-                            &target.pad_layer,
-                            target.center,
-                            cand,
-                            stub_w,
-                        );
-                        let drop = SolvedViaDrop {
-                            pad_label: target.label.clone(),
-                            net: target.net.clone(),
-                            pos: cand,
-                            is_thermal: false,
-                            is_pofv: false,
-                            stub_len_nm: target.center.dist(cand).round() as Nm,
-                            layers: Self::chain_layers(chain),
-                        };
-                        self.push_optimistic_drop(vias, Some(stub), drop, state);
-                        found = true;
-                        break;
-                    }
-                }
-                if found {
-                    break;
-                }
-            }
-            if !found {
+            if let Some((vias, stub, drop)) = self.find_optimistic_drop(
+                target,
+                &chains,
+                pofv_enabled,
+                stub_w,
+                (snap.vias_len, snap.tracks_len),
+            ) {
+                self.push_optimistic_drop(vias, stub, drop, state);
+            } else {
                 state.unresolved.push(UnresolvedPowerPad {
                     pad_label: target.label.clone(),
                     net: target.net.clone(),
@@ -1874,6 +1943,27 @@ impl<'a> PowerViaSolver<'a> {
                 )
             };
 
+            let eff_margin = self.pads[target.pad_idx]
+                .effective_nsmd_margin(&target.pad_layer, self.board.rules.mask_expansion_nm);
+            let mut contained_pts = Vec::new();
+            let mut overhang_pts = Vec::new();
+            for pt in grid_pts {
+                match check_pofv_fit(
+                    &self.pads[target.pad_idx].shape,
+                    pt,
+                    max_dia,
+                    max_drill,
+                    eff_margin,
+                ) {
+                    PofvFit::Contained => contained_pts.push(pt),
+                    PofvFit::NsmdOverhang {
+                        breaches_mask: false,
+                        ..
+                    } => overhang_pts.push(pt),
+                    _ => {}
+                }
+            }
+
             let prev_vias = self.board.vias.len();
             let prev_tracks = self.board.tracks.len();
             let prev_drops = drops.len();
@@ -1888,13 +1978,13 @@ impl<'a> PowerViaSolver<'a> {
                 (d, dr)
             };
 
-            let mut candidate_pts = Vec::new();
-            for pt in grid_pts {
-                if self.pads[target.pad_idx]
-                    .shape
-                    .dist_to_circle(pt, max_dia / 2)
-                    > EPS_NM
-                    || !self.point_inside_target_plane(
+            for tier_pts in [&contained_pts, &overhang_pts] {
+                if tier_pts.is_empty() {
+                    continue;
+                }
+                let mut candidate_pts = Vec::new();
+                for &pt in tier_pts {
+                    if !self.point_inside_target_plane(
                         &target.net,
                         &target.pad_layer,
                         chain,
@@ -1902,54 +1992,7 @@ impl<'a> PowerViaSolver<'a> {
                         max_dia,
                         prev_vias,
                         prev_tracks,
-                    )
-                    || !chain.iter().all(|s| {
-                        let (d, dr) = span_dims(s);
-                        self.via_clears_board_and_objects(
-                            &target.net,
-                            s,
-                            pt,
-                            d,
-                            dr,
-                            Some(target.pad_idx),
-                        )
-                    })
-                {
-                    continue;
-                }
-                for s in chain {
-                    let (d, dr) = span_dims(s);
-                    let via = Self::make_via(&target.net, pt, d, dr, s.layers.clone());
-                    let vi = self.board.vias.len();
-                    let vbb = BBoxNm::from_pt(via.pos, via.diameter / 2);
-                    self.board.vias.push(via);
-                    self.via_bboxes.push(vbb);
-                    self.via_grid.insert(vi, vbb);
-                    *thermal_vias_added += 1;
-                }
-                drops.push(SolvedViaDrop {
-                    pad_label: target.label.clone(),
-                    net: target.net.clone(),
-                    pos: pt,
-                    is_thermal: true,
-                    is_pofv: false,
-                    stub_len_nm: 0,
-                    layers: Self::chain_layers(chain),
-                });
-                candidate_pts.push(pt);
-            }
-
-            if self.board.vias.len() > prev_vias
-                && !self.verify_and_commit_probe(prev_vias, prev_tracks, false)
-            {
-                self.board.vias.truncate(prev_vias);
-                self.via_bboxes.truncate(prev_vias);
-                self.rebuild_via_grid();
-                drops.truncate(prev_drops);
-                *thermal_vias_added = span_prev_thermal;
-
-                for pt in candidate_pts {
-                    if !chain.iter().all(|s| {
+                    ) || !chain.iter().all(|s| {
                         let (d, dr) = span_dims(s);
                         self.via_clears_board_and_objects(
                             &target.net,
@@ -1962,26 +2005,76 @@ impl<'a> PowerViaSolver<'a> {
                     }) {
                         continue;
                     }
-                    let vias: Vec<Via> = chain
-                        .iter()
-                        .map(|s| {
-                            let (d, dr) = span_dims(s);
-                            Self::make_via(&target.net, pt, d, dr, s.layers.clone())
-                        })
-                        .collect();
-                    let added = vias.len();
-                    if self.try_commit_vias(vias, None, false) {
-                        *thermal_vias_added += added;
-                        drops.push(SolvedViaDrop {
-                            pad_label: target.label.clone(),
-                            net: target.net.clone(),
-                            pos: pt,
-                            is_thermal: true,
-                            is_pofv: false,
-                            stub_len_nm: 0,
-                            layers: Self::chain_layers(chain),
-                        });
+                    for s in chain {
+                        let (d, dr) = span_dims(s);
+                        let via = Self::make_via(&target.net, pt, d, dr, s.layers.clone());
+                        let vi = self.board.vias.len();
+                        let vbb = BBoxNm::from_pt(via.pos, via.diameter / 2);
+                        self.board.vias.push(via);
+                        self.via_bboxes.push(vbb);
+                        self.via_grid.insert(vi, vbb);
+                        *thermal_vias_added += 1;
                     }
+                    drops.push(SolvedViaDrop {
+                        pad_label: target.label.clone(),
+                        net: target.net.clone(),
+                        pos: pt,
+                        is_thermal: true,
+                        is_pofv: false,
+                        stub_len_nm: 0,
+                        layers: Self::chain_layers(chain),
+                    });
+                    candidate_pts.push(pt);
+                }
+
+                if self.board.vias.len() > prev_vias
+                    && !self.verify_and_commit_probe(prev_vias, prev_tracks, false)
+                {
+                    self.board.vias.truncate(prev_vias);
+                    self.via_bboxes.truncate(prev_vias);
+                    self.rebuild_via_grid();
+                    drops.truncate(prev_drops);
+                    *thermal_vias_added = span_prev_thermal;
+
+                    for pt in candidate_pts {
+                        if !chain.iter().all(|s| {
+                            let (d, dr) = span_dims(s);
+                            self.via_clears_board_and_objects(
+                                &target.net,
+                                s,
+                                pt,
+                                d,
+                                dr,
+                                Some(target.pad_idx),
+                            )
+                        }) {
+                            continue;
+                        }
+                        let vias: Vec<Via> = chain
+                            .iter()
+                            .map(|s| {
+                                let (d, dr) = span_dims(s);
+                                Self::make_via(&target.net, pt, d, dr, s.layers.clone())
+                            })
+                            .collect();
+                        let added = vias.len();
+                        if self.try_commit_vias(vias, None, false) {
+                            *thermal_vias_added += added;
+                            drops.push(SolvedViaDrop {
+                                pad_label: target.label.clone(),
+                                net: target.net.clone(),
+                                pos: pt,
+                                is_thermal: true,
+                                is_pofv: false,
+                                stub_len_nm: 0,
+                                layers: Self::chain_layers(chain),
+                            });
+                        }
+                    }
+                }
+
+                if *thermal_vias_added > span_prev_thermal {
+                    break;
                 }
             }
 

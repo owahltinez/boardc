@@ -14,13 +14,13 @@ use crate::electrical::{
     ipc2221_min_clearance_nm, is_outer_layer, net_min_current_width_nm, resolve_thermal_context,
 };
 use crate::geom::{
-    GridQueryScratch, SpatialGrid as NmSpatialGrid, ensure_ccw, local_to_board, pad_copper_layers,
-    pad_drill_world_shape, pad_to_world_shape, remap_layer_for_side,
+    EPS_NM, GridQueryScratch, SpatialGrid as NmSpatialGrid, ensure_ccw, local_to_board,
+    pad_copper_layers, pad_drill_world_shape, pad_to_world_shape, remap_layer_for_side,
 };
 use crate::ir::{BBoxNm, BoardIr, KeepoutKind, LayerKind, Nm, PadKind, Pt, nm_to_um, um};
 use crate::route_mask::collect_mask_guards;
 use crate::route_spans::{assign_net_span, net_can_switch};
-use crate::shapes::ResolvedShape;
+use crate::shapes::{PofvFit, ResolvedShape, max_inscribed_radius, pofv_fit_for_clearance};
 
 #[inline]
 pub(crate) fn pt_to_viahop(p: Pt) -> Point {
@@ -123,6 +123,17 @@ fn drill_to_viahop(shape: &ResolvedShape, extra_um: f64) -> Shape {
             radius: radius + extra_um,
         },
         other => other,
+    }
+}
+
+pub(crate) fn pad_via_keepout(pad_shape: &ResolvedShape, layers: Vec<usize>) -> ResolvedKeepout {
+    let shape = shape_to_viahop(pad_shape);
+    ResolvedKeepout {
+        kind: ViahopKeepoutKind::Via,
+        is_structure: false,
+        layers,
+        bbox: shape.bbox(),
+        shape,
     }
 }
 
@@ -515,6 +526,11 @@ pub(crate) fn to_viahop_board_with_layers(
 
     let mut min_routable_clr = board.rules.clearance_nm.max(0);
     let mut saw_active_net = false;
+    let mut min_active_via_smd = Nm::MAX;
+    let mut min_active_via_r = Nm::MAX;
+    let mut max_active_via_r = 0i64;
+    let mut active_span_lo_max = 0usize;
+    let mut active_span_hi_min = usize::MAX;
     let mut net_pad_clrs = Vec::with_capacity(net_names.len());
     for (id, name) in net_names.iter().enumerate() {
         let class_name = board.nets.get(name).map_or("Default", |d| d.class.as_str());
@@ -527,6 +543,8 @@ pub(crate) fn to_viahop_board_with_layers(
         if is_net_ignored(name) {
             continue;
         }
+        let (lo, hi, via_dia_nm, _) = net_bounds[id];
+        let via_r = via_dia_nm.max(0) / 2;
         let v_vv = v_floor(id, surf_via_via);
         let via_clr = match board.rules.via_to_via_nm {
             Some(ov) if class_name == "Default" => ov.max(0).max(v_vv),
@@ -539,6 +557,11 @@ pub(crate) fn to_viahop_board_with_layers(
             Some(ov) => ov.max(0).max(base_clr).max(v_vs),
             None => base_clr.max(v_vs),
         };
+        min_active_via_smd = min_active_via_smd.min(via_smd_clr);
+        min_active_via_r = min_active_via_r.min(via_r);
+        max_active_via_r = max_active_via_r.max(via_r);
+        active_span_lo_max = active_span_lo_max.max(lo);
+        active_span_hi_min = active_span_hi_min.min(hi);
         let net_min = clr.min(via_clr).min(via_smd_clr);
         min_routable_clr = if saw_active_net {
             min_routable_clr.min(net_min)
@@ -547,9 +570,12 @@ pub(crate) fn to_viahop_board_with_layers(
             net_min
         };
     }
+    let upfront_via_ko_safe =
+        saw_active_net && max_active_via_r - min_active_via_r + 10_000 <= min_active_via_smd;
     let hole_extra_um =
         nm_to_um((board.rules.effective_hole_clearance_nm().max(0) - min_routable_clr).max(0));
 
+    let eff_via_at_smd = via_at_smd.unwrap_or(board.rules.via_at_smd);
     let has_current_rules = board.has_current_rules();
     let mut pads = Vec::new();
     let mut pad_geom: Vec<(PadKind, ResolvedShape, BBoxNm)> = Vec::new();
@@ -666,6 +692,51 @@ pub(crate) fn to_viahop_board_with_layers(
                 continue;
             }
             let is_smd = pad.kind == PadKind::Smd && layer_shapes.len() == 1;
+            if eff_via_at_smd
+                && is_smd
+                && upfront_via_ko_safe
+                && let Some(nid) = net_id
+                && !is_net_ignored(&net_names[nid])
+            {
+                let pad_li = layer_shapes[0].0;
+                if active_span_lo_max <= pad_li && pad_li <= active_span_hi_min {
+                    let (_, _, net_dia, net_drill) = net_bounds[nid];
+                    let mask_name = match layer_names[pad_li].as_str() {
+                        "F.Cu" => Some("F.Mask"),
+                        "B.Cu" => Some("B.Mask"),
+                        _ => None,
+                    };
+                    let has_mask = mask_name.is_some_and(|mn| {
+                        pad.layers
+                            .iter()
+                            .any(|raw| raw == "*.Mask" || remap_layer_for_side(raw, pl.side) == mn)
+                    });
+                    let eff_margin = has_mask
+                        .then(|| pad.mask_margin_nm.unwrap_or(board.rules.mask_expansion_nm))
+                        .filter(|&m| m > 0);
+                    let fit = pofv_fit_for_clearance(
+                        max_inscribed_radius(&world_shape),
+                        net_dia,
+                        net_drill,
+                        eff_margin,
+                    );
+                    if matches!(
+                        fit,
+                        PofvFit::DrillBreakout { .. }
+                            | PofvFit::NsmdOverhang {
+                                breaches_mask: true,
+                                ..
+                            }
+                    ) && !board.vias.iter().any(|v| {
+                        (v.locked || v.net.is_empty() || is_net_ignored(&v.net))
+                            && (world_shape.dist_to_point(v.pos)
+                                <= (max_active_via_r + 10_000) as f64 + EPS_NM
+                                || world_shape.dist_to_circle(v.pos, v.diameter / 2) <= EPS_NM)
+                    }) {
+                        keepouts.push(pad_via_keepout(&world_shape, vec![pad_li]));
+                    }
+                }
+            }
             let is_through_hole =
                 pad.kind != PadKind::Smd || layer_shapes.len() >= num_layers.min(2);
             let bbox = bbox.unwrap();
@@ -1026,7 +1097,7 @@ pub(crate) fn to_viahop_board_with_layers(
         planes,
         nets,
         net_name_to_id,
-        via_at_smd: via_at_smd.unwrap_or(board.rules.via_at_smd),
+        via_at_smd: eff_via_at_smd,
         hole_to_hole_um,
         edge_clearance_um,
         max_net_clearance,

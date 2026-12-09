@@ -118,7 +118,9 @@ fn build_action_hint(
         ViolationKind::HeightClearance => {
             format!("Move {root_item} outside Z-height limit or use a lower-profile package")
         }
-        ViolationKind::ViaAtSmd => format!("Offset via {root_item}{net_suffix} outside SMD pad"),
+        ViolationKind::ViaAtSmd => {
+            format!("Center or offset via {root_item}{net_suffix} to satisfy SMD pad containment")
+        }
         ViolationKind::CourtyardOverlap | ViolationKind::BgaShadow => {
             format!("Separate {root_item} from overlapping placement")
         }

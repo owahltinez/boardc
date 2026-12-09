@@ -143,6 +143,21 @@ pub(crate) struct PadItem {
     pub clr: NetClearance,
 }
 
+impl PadItem {
+    /// Positive solder-mask expansion on `layer`'s side if the pad is NSMD there.
+    pub(crate) fn effective_nsmd_margin(&self, layer: &str, default_mask_exp: Nm) -> Option<Nm> {
+        let has_mask = match layer {
+            "F.Cu" => (self.mask_sides & 0b01) != 0,
+            "B.Cu" => (self.mask_sides & 0b10) != 0,
+            _ => false,
+        };
+        if !has_mask {
+            return None;
+        }
+        Some(self.mask_margin_nm.unwrap_or(default_mask_exp)).filter(|&m| m > 0)
+    }
+}
+
 pub(crate) struct TrackItem<'a> {
     pub label: String,
     pub net: &'a str,

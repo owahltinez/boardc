@@ -1498,7 +1498,7 @@ pub(crate) fn route_diff_pairs(
 
     {
         let cu_layers = board.copper_layer_names();
-        let mut scene = DiffScene::new(board, &cu_layers, base_tracks, base_vias);
+        let mut scene = DiffScene::new(board, &cu_layers, base_tracks, base_vias, cfg.via_at_smd);
         for rule in &pairs_to_route {
             if should_stop(stop_flag, deadline) {
                 out.stopped_early = true;

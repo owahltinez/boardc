@@ -1,12 +1,14 @@
+use std::collections::HashSet;
+
 use crate::drc::ViolationKind;
 use crate::drc_scene::PadItem;
 use crate::drc_voltage::VoltageCtx;
-use crate::geom::{
-    closest_pt_on_segment, point_in_polygon, point_to_polygon_dist, point_to_polygon_edge_dist,
-    point_to_segment_dist,
-};
+use crate::geom::{closest_pt_on_segment, point_to_segment_dist};
 use crate::ir::{BoardIr, Nm, PadKind, Pt, Track, Via, same_named_net};
-use crate::shapes::ResolvedShape;
+use crate::shapes::{
+    PofvFit, check_pofv_fit, max_inscribed_radius, pofv_fit_for_clearance, shape_edge_clearance,
+    shape_medial_segment,
+};
 
 pub(crate) enum ConflictTarget<'a> {
     Track {
@@ -19,39 +21,15 @@ pub(crate) enum ConflictTarget<'a> {
     },
 }
 
-fn shape_edge_clearance(shape: &ResolvedShape, p: Pt) -> f64 {
-    match shape {
-        ResolvedShape::Circle { center, radius } => *radius as f64 - p.dist(*center),
-        ResolvedShape::Capsule { a, b, radius } => {
-            *radius as f64 - point_to_segment_dist(p, *a, *b)
-        }
-        ResolvedShape::RoundRect {
-            corners, radius, ..
-        } => {
-            if point_in_polygon(p, corners) {
-                point_to_polygon_edge_dist(p, corners) + *radius as f64
-            } else {
-                *radius as f64 - point_to_polygon_dist(p, corners)
-            }
-        }
-        ResolvedShape::Poly { verts, .. } => {
-            if point_in_polygon(p, verts) {
-                point_to_polygon_edge_dist(p, verts)
-            } else {
-                -point_to_polygon_dist(p, verts)
-            }
-        }
-    }
-}
-
 pub(crate) fn find_host_smd_pad<'a>(
     board: &BoardIr,
     pads: &'a [PadItem],
     via_idx: usize,
+    preferred_label: Option<&str>,
 ) -> Option<&'a PadItem> {
     let via = board.vias.get(via_idx)?;
     let drill_r = via.drill / 2;
-    pads.iter().find(|pad| {
+    let matches_via = |pad: &&PadItem| {
         pad.kind == PadKind::Smd
             && same_named_net(&pad.net, &via.net)
             && pad
@@ -59,16 +37,108 @@ pub(crate) fn find_host_smd_pad<'a>(
                 .iter()
                 .any(|l| via.touches_layer(l, &board.layers))
             && (pad.shape.contains_pt(via.pos) || pad.shape.dist_to_circle(via.pos, drill_r) <= 1.0)
-    })
+    };
+    if let Some(lbl) = preferred_label
+        && let Some(pad) = pads.iter().find(|p| p.label == lbl && matches_via(p))
+    {
+        return Some(pad);
+    }
+    pads.iter().find(matches_via)
 }
 
 fn via_fits_in_pad(pad: &PadItem, cand: Pt, via_r: Nm, drill_r: Nm, orig_pos: Pt) -> bool {
     let cand_clr = shape_edge_clearance(&pad.shape, cand);
-    if cand_clr < drill_r as f64 - 1.0 {
+    if cand_clr < drill_r as f64 - 0.1 {
         return false;
     }
     let orig_clr = shape_edge_clearance(&pad.shape, orig_pos);
-    cand_clr >= (via_r as f64).min(orig_clr) - 1.0
+    cand_clr >= (via_r as f64).min(orig_clr) - 0.1
+}
+
+/// Generates interior safe POFV positions inside `pad` to fix drill breakout or mask breach.
+pub(crate) fn generate_pofv_containment_candidates(
+    board: &BoardIr,
+    pad: &PadItem,
+    via_idx: usize,
+    grid_step_nm: Nm,
+) -> Vec<Pt> {
+    let via = &board.vias[via_idx];
+    let orig = via.pos;
+    let eff_margin = pad
+        .layers
+        .iter()
+        .filter(|l| via.touches_layer(l, &board.layers))
+        .filter_map(|l| pad.effective_nsmd_margin(l, board.rules.mask_expansion_nm))
+        .max();
+    if !matches!(
+        pofv_fit_for_clearance(
+            max_inscribed_radius(&pad.shape),
+            via.diameter,
+            via.drill,
+            eff_margin,
+        ),
+        PofvFit::Contained
+            | PofvFit::NsmdOverhang {
+                breaches_mask: false,
+                ..
+            }
+    ) {
+        return Vec::new();
+    }
+    let mut seen: HashSet<Pt> = HashSet::new();
+    let mut ranked: Vec<(u8, u8, f64, Pt)> = Vec::new();
+    let mut push_cand = |p: Pt| {
+        if p == orig || !seen.insert(p) {
+            return;
+        }
+        let tier = match check_pofv_fit(&pad.shape, p, via.diameter, via.drill, eff_margin) {
+            PofvFit::Contained => 0u8,
+            PofvFit::NsmdOverhang {
+                breaches_mask: false,
+                ..
+            } => 1u8,
+            _ => return,
+        };
+        let not_center = u8::from(p != pad.center);
+        ranked.push((tier, not_center, p.dist(orig), p));
+    };
+
+    push_cand(pad.center);
+    if let Some((ma, mb)) = shape_medial_segment(&pad.shape) {
+        push_cand(closest_pt_on_segment(orig, ma, mb));
+        let len = ma.dist(mb);
+        let step = (grid_step_nm / 2).clamp(10_000, 25_000) as f64;
+        if len > 1.0 {
+            let n = (len / step).ceil().min(32.0) as usize;
+            for i in 1..n {
+                let t = i as f64 / n as f64;
+                push_cand(Pt::new(
+                    ma.x + ((mb.x - ma.x) as f64 * t).round() as Nm,
+                    ma.y + ((mb.y - ma.y) as f64 * t).round() as Nm,
+                ));
+            }
+        }
+    }
+    let bb = pad.shape.bbox();
+    let step = (grid_step_nm / 2)
+        .clamp(10_000, 50_000)
+        .max(bb.width().max(bb.height()) / 16)
+        .max(1);
+    let mut y = (bb.min_y / step) * step;
+    while y <= bb.max_y {
+        let mut x = (bb.min_x / step) * step;
+        while x <= bb.max_x {
+            push_cand(Pt::new(x, y));
+            x += step;
+        }
+        y += step;
+    }
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.total_cmp(&b.2))
+    });
+    ranked.into_iter().take(24).map(|(_, _, _, p)| p).collect()
 }
 
 fn conflict_geometry(

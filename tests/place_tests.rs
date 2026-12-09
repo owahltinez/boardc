@@ -1962,3 +1962,325 @@ fn outer_only_tht_pad_in_isolated_inner_pocket_does_not_skip_pads() {
     assert_eq!(rep.unresolved.len(), 1);
     assert_eq!(rep.unresolved[0].pad_label, "P1.1");
 }
+
+#[test]
+fn issue84_power_via_rejects_oversized_drill_and_nsmd_overhang_pofv() {
+    use boardc::ir::ViaSpanSpec;
+
+    let mut footprints = BTreeMap::new();
+    footprints.insert(
+        "NARROW_LEAD".into(),
+        FootprintSpec::Custom {
+            pads: vec![PadDef {
+                name: "1".into(),
+                kind: PadKind::Smd,
+                shape: PadShape::Rect {
+                    width: um(120.0),
+                    height: um(600.0),
+                },
+                pos: Pt::new(0, 0),
+                rot_deg: 0.0,
+                drill_nm: None,
+                drill_size_nm: None,
+                layers: vec!["F.Cu".into(), "F.Mask".into()],
+                mask_margin_nm: Some(0),
+                paste_margin_nm: None,
+            }],
+            courtyard: Vec::new(),
+            graphics: Vec::new(),
+            keepouts: Vec::new(),
+            models: Vec::new(),
+            pin_types: Default::default(),
+            pin_names: BTreeMap::new(),
+            height_nm: None,
+        },
+    );
+    footprints.insert(
+        "BGA_230".into(),
+        FootprintSpec::Bga {
+            rows: 3,
+            cols: 3,
+            pitch_nm: um(400.0),
+            ball_dia_nm: None,
+            pad_dia_nm: Some(um(230.0)),
+            mask_margin_nm: Some(30_000),
+            paste_margin_nm: None,
+            pin_types: Default::default(),
+            pin_names: BTreeMap::new(),
+            height_nm: None,
+        },
+    );
+
+    // Case A: 120 um pad with 150 um drill cannot fit POFV -> must fall back to radial via.
+    let mut narrow_board = BoardIr::from_spec(&BoardSpec {
+        name: "pv_narrow_drill".into(),
+        size_nm: Some([mm(20.0), mm(16.0)]),
+        layers: vec![
+            layer_sig("F.Cu", Some(Side::Top)),
+            layer_plane("In1.Cu"),
+            layer_sig("B.Cu", Some(Side::Bottom)),
+        ],
+        footprints: footprints.clone(),
+        placements: vec![Placement {
+            refdes: "U1".into(),
+            footprint: "NARROW_LEAD".into(),
+            pos: Pt::new(mm(10.0), mm(8.0)),
+            side: Side::Top,
+            locked: true,
+            pin_nets: BTreeMap::from([("1".into(), "GND".into())]),
+            ..Default::default()
+        }],
+        pours: vec![PourSpec {
+            name: "GND_IN1".into(),
+            net: "GND".into(),
+            layer: "In1.Cu".into(),
+            outline: rect_pts(0.0, 0.0, 20.0, 16.0),
+            min_width_nm: um(150.0),
+            ..Default::default()
+        }],
+        rules: DesignRules {
+            via_at_smd: true,
+            via_dia_nm: um(250.0),
+            via_drill_nm: um(150.0),
+            min_annular_ring_nm: um(50.0),
+            clearance_nm: um(100.0),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    narrow_board.placements[0].footprint = "NARROW_LEAD".into();
+    let rep_a = solve_power_vias(&mut narrow_board, &PowerViaOptions::default()).unwrap();
+    assert!(rep_a.ok, "radial fallback failed: {:?}", rep_a.unresolved);
+    assert_eq!(rep_a.pofv_count, 0, "must not place POFV on 120 um pad");
+    assert_eq!(rep_a.stubs_added, 1);
+    fill_zones(&mut narrow_board);
+    let drc_a = check_board_drc(&narrow_board);
+    assert!(drc_a.passed, "DRC failed: {:?}", drc_a.violations);
+
+    // Case B: outer BGA ball with radial room still chooses uVia Contained POFV even when THT is listed first.
+    let mut bga_board = BoardIr::from_spec(&BoardSpec {
+        name: "pv_bga_nsmd_span".into(),
+        size_nm: Some([mm(20.0), mm(16.0)]),
+        layers: vec![
+            layer_sig("F.Cu", Some(Side::Top)),
+            layer_plane("In1.Cu"),
+            layer_sig("B.Cu", Some(Side::Bottom)),
+        ],
+        footprints: footprints.clone(),
+        placements: vec![Placement {
+            refdes: "U1".into(),
+            footprint: "BGA_230".into(),
+            pos: Pt::new(mm(10.0), mm(8.0)),
+            side: Side::Top,
+            locked: true,
+            pin_nets: BTreeMap::from([("A1".into(), "GND".into())]),
+            ..Default::default()
+        }],
+        pours: vec![PourSpec {
+            name: "GND_IN1".into(),
+            net: "GND".into(),
+            layer: "In1.Cu".into(),
+            outline: rect_pts(0.0, 0.0, 20.0, 16.0),
+            min_width_nm: um(100.0),
+            ..Default::default()
+        }],
+        rules: DesignRules {
+            via_at_smd: true,
+            via_dia_nm: um(250.0),
+            via_drill_nm: um(125.0),
+            min_annular_ring_nm: um(50.0),
+            clearance_nm: um(90.0),
+            via_spans: vec![
+                ViaSpanSpec {
+                    name: "THT".into(),
+                    layers: ("F.Cu".into(), "B.Cu".into()),
+                    via_dia_nm: Some(um(250.0)),
+                    via_drill_nm: Some(um(125.0)),
+                    microvia: false,
+                },
+                ViaSpanSpec {
+                    name: "uVia".into(),
+                    layers: ("F.Cu".into(), "In1.Cu".into()),
+                    via_dia_nm: Some(um(200.0)),
+                    via_drill_nm: Some(um(100.0)),
+                    microvia: true,
+                },
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    let rep_b = solve_power_vias(&mut bga_board, &PowerViaOptions::default()).unwrap();
+    assert!(rep_b.ok, "BGA uVia POFV failed: {:?}", rep_b.unresolved);
+    assert_eq!(rep_b.pofv_count, 1);
+    assert_eq!(rep_b.stubs_added, 0);
+    assert_eq!(bga_board.vias[0].diameter, um(200.0));
+    fill_zones(&mut bga_board);
+    let drc_b = check_board_drc(&bga_board);
+    assert!(drc_b.passed, "DRC failed: {:?}", drc_b.violations);
+    assert!(
+        drc_b
+            .violations
+            .iter()
+            .all(|v| v.kind != ViolationKind::ViaAtSmd),
+        "unexpected ViaAtSmd on 200 um uVia in 230 um pad: {:?}",
+        drc_b.violations
+    );
+
+    // Case C: interior 0.4 mm NSMD BGA ball (230 um pad, 30 um mask margin, 250/125 THT only, no radial escape) succeeds with Warning-only POFV.
+    let mut interior_bga = BoardIr::from_spec(&BoardSpec {
+        name: "pv_bga_interior_nsmd_warn".into(),
+        size_nm: Some([mm(20.0), mm(16.0)]),
+        layers: vec![
+            layer_sig("F.Cu", Some(Side::Top)),
+            layer_plane("In1.Cu"),
+            layer_sig("B.Cu", Some(Side::Bottom)),
+        ],
+        footprints: footprints.clone(),
+        placements: vec![Placement {
+            refdes: "U1".into(),
+            footprint: "BGA_230".into(),
+            pos: Pt::new(mm(10.0), mm(8.0)),
+            side: Side::Top,
+            locked: true,
+            pin_nets: BTreeMap::from([
+                ("A1".into(), "SIG_1".into()),
+                ("A2".into(), "SIG_2".into()),
+                ("A3".into(), "SIG_3".into()),
+                ("B1".into(), "SIG_4".into()),
+                ("B2".into(), "GND".into()),
+                ("B3".into(), "SIG_5".into()),
+                ("C1".into(), "SIG_6".into()),
+                ("C2".into(), "SIG_7".into()),
+                ("C3".into(), "SIG_8".into()),
+            ]),
+            ..Default::default()
+        }],
+        pours: vec![PourSpec {
+            name: "GND_IN1".into(),
+            net: "GND".into(),
+            layer: "In1.Cu".into(),
+            outline: rect_pts(0.0, 0.0, 20.0, 16.0),
+            min_width_nm: um(100.0),
+            ..Default::default()
+        }],
+        rules: DesignRules {
+            via_at_smd: true,
+            via_dia_nm: um(250.0),
+            via_drill_nm: um(125.0),
+            min_annular_ring_nm: um(50.0),
+            clearance_nm: um(90.0),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    let rep_c = solve_power_vias(&mut interior_bga, &PowerViaOptions::default()).unwrap();
+    assert!(
+        rep_c.ok,
+        "interior NSMD BGA ball failed: {:?}",
+        rep_c.unresolved
+    );
+    assert_eq!(rep_c.pofv_count, 1);
+    fill_zones(&mut interior_bga);
+    let drc_c = check_board_drc(&interior_bga);
+    assert!(drc_c.passed, "DRC failed: {:?}", drc_c.violations);
+    assert!(
+        drc_c.warning_count >= 1,
+        "expected Warning-only ViaAtSmd on 250/125 NSMD POFV: {:?}",
+        drc_c.violations
+    );
+
+    // Case D: 2.5 mm circular thermal pad (0 corner drill breakouts) and 1.9 mm circular NSMD thermal pad (0 mask breaches).
+    let make_circ_thermal = |dia_mm: f64, mask_margin: Option<i64>| FootprintSpec::Custom {
+        pads: vec![PadDef {
+            name: "1".into(),
+            kind: PadKind::Smd,
+            shape: PadShape::Circle {
+                diameter: mm(dia_mm),
+            },
+            pos: Pt::new(0, 0),
+            rot_deg: 0.0,
+            drill_nm: None,
+            drill_size_nm: None,
+            layers: vec!["F.Cu".into(), "F.Mask".into()],
+            mask_margin_nm: mask_margin,
+            paste_margin_nm: None,
+        }],
+        courtyard: Vec::new(),
+        graphics: Vec::new(),
+        keepouts: Vec::new(),
+        models: Vec::new(),
+        pin_types: Default::default(),
+        pin_names: BTreeMap::new(),
+        height_nm: None,
+    };
+    let mut fps_d = footprints;
+    fps_d.insert("TH_25".into(), make_circ_thermal(2.5, Some(0)));
+    fps_d.insert("TH_19_NSMD".into(), make_circ_thermal(1.9, Some(50_000)));
+    for (fp_name, expect_zero_warnings) in [("TH_25", true), ("TH_19_NSMD", true)] {
+        let mut th_board = BoardIr::from_spec(&BoardSpec {
+            name: format!("circ_thermal_{fp_name}"),
+            size_nm: Some([mm(20.0), mm(16.0)]),
+            layers: vec![
+                layer_sig("F.Cu", Some(Side::Top)),
+                layer_plane("In1.Cu"),
+                layer_sig("B.Cu", Some(Side::Bottom)),
+            ],
+            footprints: fps_d.clone(),
+            placements: vec![Placement {
+                refdes: "U1".into(),
+                footprint: fp_name.into(),
+                pos: Pt::new(mm(10.0), mm(8.0)),
+                side: Side::Top,
+                locked: true,
+                pin_nets: BTreeMap::from([("1".into(), "GND".into())]),
+                ..Default::default()
+            }],
+            pours: vec![PourSpec {
+                name: "GND_IN1".into(),
+                net: "GND".into(),
+                layer: "In1.Cu".into(),
+                outline: rect_pts(0.0, 0.0, 20.0, 16.0),
+                min_width_nm: um(150.0),
+                ..Default::default()
+            }],
+            rules: DesignRules {
+                via_at_smd: true,
+                via_dia_nm: um(300.0),
+                via_drill_nm: um(150.0),
+                min_annular_ring_nm: um(75.0),
+                clearance_nm: um(100.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        let rep_th = solve_power_vias(&mut th_board, &PowerViaOptions::default()).unwrap();
+        assert!(
+            rep_th.ok,
+            "{fp_name} thermal failed: {:?}",
+            rep_th.unresolved
+        );
+        assert!(rep_th.thermal_vias_added >= 1);
+        fill_zones(&mut th_board);
+        let drc_th = check_board_drc(&th_board);
+        assert!(
+            drc_th.passed,
+            "{fp_name} DRC failed: {:?}",
+            drc_th.violations
+        );
+        if expect_zero_warnings {
+            assert!(
+                drc_th
+                    .violations
+                    .iter()
+                    .all(|v| v.kind != ViolationKind::ViaAtSmd),
+                "{fp_name} unexpected ViaAtSmd: {:?}",
+                drc_th.violations
+            );
+        }
+    }
+}

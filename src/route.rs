@@ -270,7 +270,7 @@ fn write_routes_to_board(board: &mut BoardIr, vboard: &ViahopBoard, routes: &[Ne
 
 const MAX_STUB_LEN_NM: Nm = 80_000;
 
-fn prune_dead_end_stubs(
+pub(crate) fn prune_dead_end_stubs(
     board: &mut BoardIr,
     vboard: &ViahopBoard,
     targets: Option<&HashSet<String>>,
@@ -882,7 +882,12 @@ pub(crate) fn route_board_ir_inner(
             cfg.reroute_nets.as_ref(),
             &cfg.ignored_nets,
         ),
-        _ => count_unlocked_routed_drc_errors(board, cfg.reroute_nets.as_ref(), &cfg.ignored_nets),
+        _ => count_unlocked_routed_drc_errors(
+            board,
+            cfg.reroute_nets.as_ref(),
+            &cfg.ignored_nets,
+            cfg.via_at_smd,
+        ),
     };
     Ok((summary, unconnected_nets))
 }

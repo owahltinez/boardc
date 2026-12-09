@@ -6,9 +6,9 @@ use boardc::drc::{
 };
 use boardc::ir::{
     BgaShadowRule, BoardIr, BoardSpec, CapProximityRule, Constraints, DesignRules, FilledPour,
-    FootprintSpec, Keepout, KeepoutKind, LayerDef, LayerKind, MatchGroupRule, MaxLengthRule,
-    MaxViasRule, MinViasRule, NetClass, NetDef, Nm, PadDef, PadKind, PadShape, Placement, PourPoly,
-    PourSpec, Pt, Side, Track, Via, mm, um,
+    FootprintDef, FootprintSpec, Keepout, KeepoutKind, LayerDef, LayerKind, MatchGroupRule,
+    MaxLengthRule, MaxViasRule, MinViasRule, NetClass, NetDef, Nm, PadDef, PadKind, PadShape,
+    Placement, PourPoly, PourSpec, Pt, Side, Track, Via, mm, um,
 };
 use boardc::route::{RouteOptions, route_board_ir};
 use boardc::teardrops::generate_teardrops;
@@ -4832,5 +4832,238 @@ fn flyby_short_segments_meander_risers_and_teardrops_preserve_exact_length() {
             .all(|v| v.kind != ViolationKind::MatchGroup),
         "teardrops changed fly-by MatchGroup DRC: {:?}",
         after.violations
+    );
+}
+
+#[test]
+fn issue84_pofv_drill_breakout_and_dogbone_no_false_positive() {
+    let lead_fp = |w_um: f64, h_um: f64| FootprintDef {
+        name: "LEAD".into(),
+        pads: vec![PadDef {
+            name: "1".into(),
+            kind: PadKind::Smd,
+            shape: PadShape::RoundRect {
+                width: um(w_um),
+                height: um(h_um),
+                corner_radius: um(20.0),
+            },
+            pos: Pt::new(0, 0),
+            rot_deg: 0.0,
+            drill_nm: None,
+            drill_size_nm: None,
+            layers: vec!["F.Cu".into(), "F.Mask".into()],
+            mask_margin_nm: Some(0),
+            paste_margin_nm: None,
+        }],
+        courtyard: Vec::new(),
+        graphics: Vec::new(),
+        keepouts: Vec::new(),
+        models: Vec::new(),
+        height_nm: None,
+        pin_types: Default::default(),
+        pin_labels: Default::default(),
+    };
+    let make_case = |via_dx_um: f64, add_stub: bool| {
+        let mut board = base_board();
+        board.rules.via_at_smd = true;
+        board.rules.track_width_nm = um(100.0);
+        board.rules.via_dia_nm = um(250.0);
+        board.rules.via_drill_nm = um(150.0);
+        board.rules.min_annular_ring_nm = um(50.0);
+        board
+            .footprints
+            .insert("LEAD".into(), lead_fp(200.0, 600.0));
+        board
+            .placements
+            .push(place_pin1("U1", "LEAD", 10.0, 10.0, Side::Top, "SIG"));
+        let vpos = Pt::new(mm(10.0) + um(via_dx_um), mm(10.0));
+        board.vias.push(Via {
+            net: "SIG".into(),
+            pos: vpos,
+            diameter: um(250.0),
+            drill: um(150.0),
+            layers: ("F.Cu".into(), "B.Cu".into()),
+            locked: false,
+            tented: true,
+        });
+        if add_stub {
+            board.tracks.push(Track {
+                net: "SIG".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(10.0), mm(10.0)),
+                b: vpos,
+                width: um(120.0),
+                locked: false,
+            });
+        }
+        board.placements.push(place_pin1(
+            "J1",
+            "LEAD",
+            10.0 + via_dx_um / 1000.0,
+            15.0,
+            Side::Bottom,
+            "SIG",
+        ));
+        board.tracks.push(Track {
+            net: "SIG".into(),
+            layer: "B.Cu".into(),
+            a: vpos,
+            b: Pt::new(mm(10.0) + um(via_dx_um), mm(15.0)),
+            width: um(120.0),
+            locked: false,
+        });
+        check_board_drc(&board)
+    };
+
+    // 5 um drill breakout inside 200 um lead (center +30 um -> edge_clr 70 um < 75 um drill_r).
+    let rep_5um = make_case(30.0, false);
+    assert!(
+        rep_5um
+            .violations
+            .iter()
+            .any(|v| v.kind == ViolationKind::ViaAtSmd && v.severity == Severity::Error),
+        "expected Error ViaAtSmd for 5 um drill breakout: {:?}",
+        rep_5um.violations
+    );
+
+    // 105 um drill breakout with via center 30 um outside pad edge (45 um drill still inside pad).
+    let rep_105um = make_case(130.0, false);
+    assert!(
+        rep_105um
+            .violations
+            .iter()
+            .any(|v| v.kind == ViolationKind::ViaAtSmd && v.severity == Severity::Error),
+        "expected Error ViaAtSmd for 105 um drill breakout: {:?}",
+        rep_105um.violations
+    );
+
+    // Centered POFV via: 150 um drill fits inside 200 um lead (edge_clr 100 um >= 75 um).
+    let rep_ok = make_case(0.0, false);
+    assert!(
+        rep_ok
+            .violations
+            .iter()
+            .all(|v| v.kind != ViolationKind::ViaAtSmd),
+        "unexpected ViaAtSmd on centered POFV via: {:?}",
+        rep_ok.violations
+    );
+
+    // External dogbone via outside pad connected by stub: drill is completely outside pad.
+    let rep_dogbone = make_case(250.0, true);
+    assert!(
+        rep_dogbone
+            .violations
+            .iter()
+            .all(|v| v.kind != ViolationKind::ViaAtSmd),
+        "unexpected ViaAtSmd false positive on external dogbone via: {:?}",
+        rep_dogbone.violations
+    );
+}
+
+#[test]
+fn issue84_pofv_nsmd_pad_copper_overhang_flagged_and_smd_defined_exempt() {
+    let bga_case = |pad_dia_um: f64, mask_margin_nm: Option<Nm>| {
+        let mut board = base_board();
+        board.rules.via_at_smd = true;
+        board.rules.track_width_nm = um(100.0);
+        board.rules.via_dia_nm = um(250.0);
+        board.rules.via_drill_nm = um(125.0);
+        board.rules.min_annular_ring_nm = um(50.0);
+        board.rules.mask_expansion_nm = 30_000;
+        board.footprints.insert(
+            "BGA_PAD".into(),
+            FootprintDef {
+                name: "BGA_PAD".into(),
+                pads: vec![PadDef {
+                    name: "1".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Circle {
+                        diameter: um(pad_dia_um),
+                    },
+                    pos: Pt::new(0, 0),
+                    rot_deg: 0.0,
+                    drill_nm: None,
+                    drill_size_nm: None,
+                    layers: vec!["F.Cu".into(), "F.Mask".into()],
+                    mask_margin_nm,
+                    paste_margin_nm: None,
+                }],
+                courtyard: Vec::new(),
+                graphics: Vec::new(),
+                keepouts: Vec::new(),
+                models: Vec::new(),
+                height_nm: None,
+                pin_types: Default::default(),
+                pin_labels: Default::default(),
+            },
+        );
+        board
+            .placements
+            .push(place_pin1("U1", "BGA_PAD", 10.0, 10.0, Side::Top, "SIG"));
+        board
+            .placements
+            .push(place_pin1("U2", "BGA_PAD", 15.0, 10.0, Side::Bottom, "SIG"));
+        board.vias.push(Via {
+            net: "SIG".into(),
+            pos: Pt::new(mm(10.0), mm(10.0)),
+            diameter: um(250.0),
+            drill: um(125.0),
+            layers: ("F.Cu".into(), "B.Cu".into()),
+            locked: false,
+            tented: true,
+        });
+        board.tracks.push(Track {
+            net: "SIG".into(),
+            layer: "B.Cu".into(),
+            a: Pt::new(mm(10.0), mm(10.0)),
+            b: Pt::new(mm(15.0), mm(10.0)),
+            width: um(120.0),
+            locked: false,
+        });
+        check_board_drc(&board)
+    };
+
+    // 250 um POFV on 230 um NSMD BGA pad (30 um mask margin) encroaches by 10 um.
+    let rep_nsmd = bga_case(230.0, Some(30_000));
+    assert!(
+        rep_nsmd
+            .violations
+            .iter()
+            .any(|v| v.kind == ViolationKind::ViaAtSmd && v.severity == Severity::Warning),
+        "expected ViaAtSmd warning for 250 um via on 230 um NSMD pad: {:?}",
+        rep_nsmd.violations
+    );
+
+    // 250 um POFV on 230 um NSMD pad with 5 um margin breaches mask opening -> Error.
+    let rep_breach = bga_case(230.0, Some(5_000));
+    assert!(
+        rep_breach
+            .violations
+            .iter()
+            .any(|v| v.kind == ViolationKind::ViaAtSmd && v.severity == Severity::Error),
+        "expected ViaAtSmd error when overhang breaches mask opening: {:?}",
+        rep_breach.violations
+    );
+
+    // 250 um POFV on 250 um NSMD pad fits with 0 overhang.
+    let rep_fit = bga_case(250.0, Some(30_000));
+    assert!(
+        rep_fit
+            .violations
+            .iter()
+            .all(|v| v.kind != ViolationKind::ViaAtSmd),
+        "unexpected ViaAtSmd on 250 um pad: {:?}",
+        rep_fit.violations
+    );
+
+    // 250 um POFV on 230 um SMD-defined pad (mask_margin_nm = 0) does not enlarge wettable opening.
+    let rep_smd_def = bga_case(230.0, Some(0));
+    assert!(
+        rep_smd_def
+            .violations
+            .iter()
+            .all(|v| v.kind != ViolationKind::ViaAtSmd),
+        "unexpected ViaAtSmd on SMD-defined pad: {:?}",
+        rep_smd_def.violations
     );
 }

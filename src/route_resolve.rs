@@ -6,12 +6,14 @@ use std::time::{Duration, Instant};
 use viahop::{Board as ViahopBoard, LengthConstraints};
 
 use crate::drc::{RepairDrcStatic, Severity, Violation, ViolationKind, check_repair_drc};
+use crate::drc_scene::PadItem;
 use crate::drc_voltage::VoltageCtx;
 use crate::ir::{BoardIr, FilledPour, LayerKind, Nm, Pt};
-use crate::route::{PhaseAccum, RouteOptions, run_viahop_phase};
-use crate::route_bridge::to_viahop_board_with_layers;
+use crate::route::{PhaseAccum, RouteOptions, prune_dead_end_stubs, run_viahop_phase};
+use crate::route_bridge::{pad_via_keepout, to_viahop_board_with_layers};
 use crate::route_resolve_pofv::{
-    ConflictTarget, find_host_smd_pad, generate_pofv_relocation_candidates, shift_via_and_endpoints,
+    ConflictTarget, find_host_smd_pad, generate_pofv_containment_candidates,
+    generate_pofv_relocation_candidates, shift_via_and_endpoints,
 };
 use crate::route_spans::plan_span_phases;
 
@@ -147,10 +149,15 @@ pub(crate) fn count_unlocked_routed_drc_errors_in_viols(
 struct SignalPourGuard<'a> {
     board: &'a mut BoardIr,
     saved: Vec<FilledPour>,
+    orig_via_at_smd: bool,
 }
 
 impl<'a> SignalPourGuard<'a> {
-    fn strip(board: &'a mut BoardIr) -> Self {
+    fn strip(board: &'a mut BoardIr, via_at_smd_ov: Option<bool>) -> Self {
+        let orig_via_at_smd = board.rules.via_at_smd;
+        if let Some(v) = via_at_smd_ov {
+            board.rules.via_at_smd = v;
+        }
         let eff = board.effective_layers();
         let mut kept = Vec::with_capacity(board.filled_pours.len());
         let mut saved = Vec::new();
@@ -165,13 +172,18 @@ impl<'a> SignalPourGuard<'a> {
             }
         }
         board.filled_pours = kept;
-        Self { board, saved }
+        Self {
+            board,
+            saved,
+            orig_via_at_smd,
+        }
     }
 }
 
 impl Drop for SignalPourGuard<'_> {
     fn drop(&mut self) {
         self.board.filled_pours.append(&mut self.saved);
+        self.board.rules.via_at_smd = self.orig_via_at_smd;
     }
 }
 
@@ -179,8 +191,9 @@ pub(crate) fn count_unlocked_routed_drc_errors(
     board: &mut BoardIr,
     targets: Option<&HashSet<String>>,
     ignored: &HashSet<String>,
+    via_at_smd: Option<bool>,
 ) -> usize {
-    let guard = SignalPourGuard::strip(board);
+    let guard = SignalPourGuard::strip(board, via_at_smd);
     let static_ctx = RepairDrcStatic::new(guard.board);
     let viols = check_repair_drc(guard.board, &static_ctx);
     count_unlocked_routed_drc_errors_in_viols(guard.board, &viols, targets, ignored)
@@ -269,11 +282,16 @@ impl ResolveCtx<'_> {
     }
 }
 
+enum RerouteHint<'a> {
+    PinVia(&'a str, Pt),
+    BlockPadVia(&'a PadItem),
+}
+
 fn try_reroute_targets(
     ctx: &ResolveCtx<'_>,
     board: &mut BoardIr,
     targets: HashSet<String>,
-    pin_via: Option<(&str, Pt)>,
+    hint: Option<RerouteHint<'_>>,
     cur_score: &mut ConflictScore,
     cur_viols: &mut Vec<Violation>,
     acc: &mut PhaseAccum,
@@ -281,6 +299,14 @@ fn try_reroute_targets(
     if targets.is_empty() || ctx.stopped() {
         return Ok(false);
     }
+    let pin_via = match hint {
+        Some(RerouteHint::PinVia(n, p)) => Some((n, p)),
+        _ => None,
+    };
+    let block_pad = match hint {
+        Some(RerouteHint::BlockPadVia(p)) => Some(p),
+        _ => None,
+    };
     let snap_tracks = board.tracks.clone();
     let snap_vias = board.vias.clone();
     let mut pinned_sigs: Vec<(Nm, Nm, (String, String))> = Vec::new();
@@ -292,7 +318,8 @@ fn try_reroute_targets(
             }
         }
     }
-    let batches = partition_targets_by_span(board, ctx.vboard, targets);
+    let prune_pinned = pin_via.is_some_and(|(vnet, _)| targets.contains(vnet));
+    let batches = partition_targets_by_span(board, ctx.vboard, targets.clone());
     for (active_layers, sub_targets) in batches {
         if ctx.stopped() {
             break;
@@ -302,7 +329,7 @@ fn try_reroute_targets(
                 .as_secs()
                 .max(1)
         });
-        let (rebuilt, run_ignored) = if active_layers.is_some() || pin_via.is_some() {
+        let (mut rebuilt, run_ignored) = if active_layers.is_some() || hint.is_some() {
             let mut phase_ignored = ctx.eff_ignored.clone();
             for n in &ctx.vboard.nets {
                 if !sub_targets.contains(&n.name) {
@@ -325,6 +352,20 @@ fn try_reroute_targets(
         } else {
             (None, ctx.eff_ignored.clone())
         };
+        if let (Some(vb), Some(pad)) = (rebuilt.as_mut(), block_pad) {
+            let layers: Vec<usize> = pad
+                .layers
+                .iter()
+                .filter_map(|l| vb.layer_name_to_idx.get(l).copied())
+                .collect();
+            if !layers.is_empty() {
+                let ko = pad_via_keepout(&pad.shape, layers);
+                let bb = ko.bbox;
+                let kid = vb.keepouts.len();
+                vb.keepouts.push(ko);
+                vb.keepout_index.insert(kid, bb);
+            }
+        }
         let phase_vboard = rebuilt.as_ref().unwrap_or(ctx.vboard);
         run_viahop_phase(
             board,
@@ -334,7 +375,7 @@ fn try_reroute_targets(
             Some(sub_targets),
             ctx.length_constraints.clone(),
             phase_timeout,
-            true,
+            block_pad.is_none(),
             ctx.stop_flag.cloned(),
             acc,
         );
@@ -349,6 +390,9 @@ fn try_reroute_targets(
             }) {
                 v.locked = false;
             }
+        }
+        if prune_pinned {
+            prune_dead_end_stubs(board, ctx.vboard, Some(&targets));
         }
     }
     let (cand_score, cand_viols) = evaluate_conflicts(board, ctx.static_ctx);
@@ -380,6 +424,117 @@ fn has_error_on_net(viols: &[Violation], net: &str) -> bool {
             .any(|v| v.severity == Severity::Error && (v.net_a == net || v.net_b == net))
 }
 
+fn resolve_step0_pofv_conflicts(
+    ctx: &ResolveCtx<'_>,
+    board: &mut BoardIr,
+    grid_step_nm: Nm,
+    cur_score: &mut ConflictScore,
+    cur_viols: &mut Vec<Violation>,
+    acc: &mut PhaseAccum,
+) -> Result<(), String> {
+    let eff_via_at_smd = ctx.cfg.via_at_smd.unwrap_or(board.rules.via_at_smd);
+    let mut tried_pofv: HashSet<(String, Pt)> = HashSet::new();
+    while !ctx.stopped() {
+        let target = cur_viols.iter().find_map(|v| {
+            if v.severity != Severity::Error || v.kind != ViolationKind::ViaAtSmd {
+                return None;
+            }
+            let RoutedRef::Via(vi) = parse_routed_ref(&v.item_a)? else {
+                return None;
+            };
+            let via = board.vias.get(vi)?;
+            if via.locked
+                || tried_pofv.contains(&(via.net.clone(), via.pos))
+                || !net_is_eligible(board, ctx.eff_ignored, ctx.eff_reroute, &via.net)
+            {
+                return None;
+            }
+            let pad = find_host_smd_pad(board, &ctx.static_ctx.pads, vi, v.item_b.as_deref())?;
+            Some((vi, pad))
+        });
+        let Some((vi, pad)) = target else {
+            break;
+        };
+        let via_net = board.vias[vi].net.clone();
+        tried_pofv.insert((via_net.clone(), board.vias[vi].pos));
+        let mut resolved = false;
+        if eff_via_at_smd || pad.min_dim_nm >= 1_500_000 {
+            let via_label = format!("via#{vi}");
+            let cands = generate_pofv_containment_candidates(board, pad, vi, grid_step_nm);
+            for cand_pos in cands {
+                if ctx.stopped() {
+                    break;
+                }
+                let snap_tracks = board.tracks.clone();
+                let snap_vias = board.vias.clone();
+                shift_via_and_endpoints(board, vi, cand_pos);
+                let (mut cand_score, mut cand_viols) = evaluate_conflicts(board, ctx.static_ctx);
+                let still_bad = cand_viols.iter().any(|v| {
+                    v.severity == Severity::Error
+                        && v.kind == ViolationKind::ViaAtSmd
+                        && v.item_a == via_label
+                });
+                if !still_bad && cand_score >= *cur_score {
+                    let mut reroute_nets: HashSet<String> = HashSet::new();
+                    let mut has_via_net_other_err = false;
+                    for v in &cand_viols {
+                        if v.severity != Severity::Error {
+                            continue;
+                        }
+                        let touches_via = v.item_a == via_label
+                            || v.item_b.as_deref() == Some(via_label.as_str());
+                        let touches_via_net = v.net_a == via_net || v.net_b == via_net;
+                        if touches_via_net && !touches_via {
+                            has_via_net_other_err = true;
+                        }
+                        if touches_via || touches_via_net {
+                            for n in [&v.net_a, &v.net_b] {
+                                if net_is_eligible(board, ctx.eff_ignored, ctx.eff_reroute, n) {
+                                    reroute_nets.insert(n.clone());
+                                }
+                            }
+                        }
+                    }
+                    if !has_via_net_other_err {
+                        reroute_nets.remove(&via_net);
+                    }
+                    if !reroute_nets.is_empty() {
+                        try_reroute_targets(
+                            ctx,
+                            board,
+                            reroute_nets,
+                            Some(RerouteHint::PinVia(via_net.as_str(), cand_pos)),
+                            &mut cand_score,
+                            &mut cand_viols,
+                            acc,
+                        )?;
+                    }
+                }
+                if cand_score < *cur_score {
+                    *cur_score = cand_score;
+                    *cur_viols = cand_viols;
+                    resolved = true;
+                    break;
+                }
+                board.tracks = snap_tracks;
+                board.vias = snap_vias;
+            }
+        }
+        if !resolved && !ctx.stopped() {
+            let _ = try_reroute_targets(
+                ctx,
+                board,
+                HashSet::from([via_net]),
+                Some(RerouteHint::BlockPadVia(pad)),
+                cur_score,
+                cur_viols,
+                acc,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_post_route_conflicts(
     board: &mut BoardIr,
@@ -392,7 +547,7 @@ pub(crate) fn resolve_post_route_conflicts(
     stop_flag: Option<&Arc<AtomicBool>>,
     acc: &mut PhaseAccum,
 ) -> Result<Vec<Violation>, String> {
-    let guard = SignalPourGuard::strip(board);
+    let guard = SignalPourGuard::strip(board, cfg.via_at_smd);
     let board = &mut *guard.board;
     let static_ctx = RepairDrcStatic::new(board);
     let ctx = ResolveCtx {
@@ -406,7 +561,24 @@ pub(crate) fn resolve_post_route_conflicts(
         static_ctx: &static_ctx,
     };
     let (mut cur_score, mut cur_viols) = evaluate_conflicts(board, ctx.static_ctx);
-    if ctx.stopped() || !has_actionable_conflict(&ctx, board, &cur_viols) {
+    if ctx.stopped() || cur_score.copper_errors == 0 {
+        return Ok(cur_viols);
+    }
+
+    // Step 0: recenter off-center POFV vias inside host SMD pads, or reroute outside pad.
+    let grid_step_nm = (acc.grid_step_um.max(50.0) * 1000.0).round() as Nm;
+    resolve_step0_pofv_conflicts(
+        &ctx,
+        board,
+        grid_step_nm,
+        &mut cur_score,
+        &mut cur_viols,
+        acc,
+    )?;
+    if cur_score.copper_errors == 0
+        || !has_actionable_conflict(&ctx, board, &cur_viols)
+        || ctx.stopped()
+    {
         return Ok(cur_viols);
     }
 
@@ -551,7 +723,6 @@ pub(crate) fn resolve_post_route_conflicts(
     let cu_layers = &static_ctx.cu_layers;
     let pads = &static_ctx.pads;
     let vctx = VoltageCtx::new(board, cu_layers);
-    let grid_step_nm = (acc.grid_step_um.max(50.0) * 1000.0).round() as Nm;
     let mut tried_vias: HashSet<(String, Pt)> = HashSet::new();
 
     for _ in 0..8 {
@@ -574,7 +745,7 @@ pub(crate) fn resolve_post_route_conflicts(
                     && !via.locked
                     && !tried_vias.contains(&(via.net.clone(), via.pos))
                     && net_is_eligible(board, eff_ignored, eff_reroute, &via.net)
-                    && let Some(pad) = find_host_smd_pad(board, pads, vi)
+                    && let Some(pad) = find_host_smd_pad(board, pads, vi, None)
                 {
                     let other_net = if via.net == v.net_a {
                         &v.net_b
@@ -641,7 +812,7 @@ pub(crate) fn resolve_post_route_conflicts(
                     &ctx,
                     board,
                     HashSet::from([via_net.clone()]),
-                    Some((via_net.as_str(), cand_pos)),
+                    Some(RerouteHint::PinVia(via_net.as_str(), cand_pos)),
                     &mut cand_score,
                     &mut cand_viols,
                     acc,
@@ -837,6 +1008,269 @@ mod tests {
             drc.passed,
             "conflict-rerouted board must pass DRC: {:?}",
             drc.violations
+        );
+    }
+
+    #[test]
+    fn step0_recenters_offcenter_pofv_drill_breakout_and_reroutes_narrow_pad() {
+        let lt = |name: &str, kind: LayerKind, side: Option<Side>| LayerDef {
+            name: name.into(),
+            kind,
+            side,
+            thickness_nm: None,
+        };
+        let fp = |w_um: f64, h_um: f64| FootprintSpec::Custom {
+            pads: vec![PadDef {
+                name: "1".into(),
+                kind: PadKind::Smd,
+                shape: PadShape::RoundRect {
+                    width: um(w_um),
+                    height: um(h_um),
+                    corner_radius: um(20.0),
+                },
+                pos: Pt::new(0, 0),
+                rot_deg: 0.0,
+                drill_nm: None,
+                drill_size_nm: None,
+                layers: vec!["F.Cu".into(), "F.Mask".into()],
+                mask_margin_nm: Some(0),
+                paste_margin_nm: None,
+            }],
+            courtyard: Vec::new(),
+            graphics: Vec::new(),
+            keepouts: Vec::new(),
+            models: Vec::new(),
+            pin_types: Default::default(),
+            pin_names: BTreeMap::new(),
+            height_nm: None,
+        };
+        let place = |refdes: &str, fp_name: &str, x: Nm, y: Nm, side: Side| Placement {
+            refdes: refdes.into(),
+            footprint: fp_name.into(),
+            pos: Pt::new(x, y),
+            side,
+            locked: true,
+            pin_nets: BTreeMap::from([("1".into(), "SIG".into())]),
+            ..Default::default()
+        };
+
+        // Case 1: 200 um x 600 um lead with off-center 150 um drill breaking 105 um outside edge.
+        let spec = BoardSpec {
+            name: "step0_recenter".into(),
+            outline: vec![
+                Pt::new(0, 0),
+                Pt::new(mm(20.0), 0),
+                Pt::new(mm(20.0), mm(14.0)),
+                Pt::new(0, mm(14.0)),
+            ],
+            layers: vec![
+                lt("F.Cu", LayerKind::Signal, Some(Side::Top)),
+                lt("B.Cu", LayerKind::Signal, Some(Side::Bottom)),
+            ],
+            footprints: BTreeMap::from([
+                ("LEAD200".into(), fp(200.0, 600.0)),
+                ("BOT".into(), fp(600.0, 600.0)),
+            ]),
+            placements: vec![
+                place("U1", "LEAD200", mm(5.0) + um(37.0), mm(7.0), Side::Top),
+                place("U2", "BOT", mm(15.0), mm(7.0), Side::Bottom),
+            ],
+            rules: DesignRules {
+                track_width_nm: um(100.0),
+                clearance_nm: um(90.0),
+                via_dia_nm: um(250.0),
+                via_drill_nm: um(150.0),
+                min_annular_ring_nm: um(50.0),
+                hole_to_hole_nm: um(150.0),
+                edge_clearance_nm: um(300.0),
+                via_at_smd: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut board = BoardIr::from_spec(&spec).unwrap();
+        let pad_center = Pt::new(mm(5.0) + um(37.0), mm(7.0));
+        let breakout_pos = Pt::new(pad_center.x + um(130.0), pad_center.y);
+        board.vias.push(crate::ir::Via {
+            net: "SIG".into(),
+            pos: breakout_pos,
+            diameter: um(250.0),
+            drill: um(150.0),
+            layers: ("F.Cu".into(), "B.Cu".into()),
+            locked: false,
+            tented: true,
+        });
+        board.tracks.push(Track {
+            net: "SIG".into(),
+            layer: "B.Cu".into(),
+            a: breakout_pos,
+            b: Pt::new(mm(15.0), mm(7.0)),
+            width: um(100.0),
+            locked: false,
+        });
+        assert!(
+            check_board_drc(&board)
+                .violations
+                .iter()
+                .any(|v| v.kind == ViolationKind::ViaAtSmd && v.severity == Severity::Error)
+        );
+
+        let vboard = to_viahop_board(&board, &HashSet::new(), Some(true)).unwrap();
+        let mut acc = PhaseAccum::default();
+        resolve_post_route_conflicts(
+            &mut board,
+            &vboard,
+            &RouteOptions {
+                via_at_smd: Some(true),
+                ..Default::default()
+            },
+            &HashSet::new(),
+            None,
+            &LengthConstraints::default(),
+            None,
+            None,
+            &mut acc,
+        )
+        .unwrap();
+        let drc = check_board_drc(&board);
+        assert!(
+            drc.passed,
+            "Step 0 recenter failed DRC: {:?}",
+            drc.violations
+        );
+        assert_eq!(board.vias[0].pos, pad_center);
+
+        // Case 1b: recentering stretches B.Cu track across a keepout -> Step 0 reroutes SIG to pinned center.
+        let mut board_1b = BoardIr::from_spec(&spec).unwrap();
+        let breakout_1b = Pt::new(pad_center.x, pad_center.y + um(280.0));
+        board_1b.keepouts.push(Keepout {
+            kind: KeepoutKind::Track,
+            layers: vec!["F.Cu".into()],
+            poly: vec![
+                Pt::new(mm(6.5), 0),
+                Pt::new(mm(13.5), 0),
+                Pt::new(mm(13.5), mm(14.0)),
+                Pt::new(mm(6.5), mm(14.0)),
+            ],
+            max_height_nm: None,
+        });
+        board_1b.keepouts.push(Keepout {
+            kind: KeepoutKind::Via,
+            layers: vec!["F.Cu".into(), "B.Cu".into()],
+            poly: vec![
+                Pt::new(mm(14.0), mm(6.0)),
+                Pt::new(mm(16.0), mm(6.0)),
+                Pt::new(mm(16.0), mm(8.0)),
+                Pt::new(mm(14.0), mm(8.0)),
+            ],
+            max_height_nm: None,
+        });
+        board_1b.keepouts.push(Keepout {
+            kind: KeepoutKind::Track,
+            layers: vec!["B.Cu".into()],
+            poly: vec![
+                Pt::new(mm(5.2), mm(6.95)),
+                Pt::new(mm(5.4), mm(6.95)),
+                Pt::new(mm(5.4), mm(7.05)),
+                Pt::new(mm(5.2), mm(7.05)),
+            ],
+            max_height_nm: None,
+        });
+        board_1b.vias.push(crate::ir::Via {
+            net: "SIG".into(),
+            pos: breakout_1b,
+            diameter: um(250.0),
+            drill: um(150.0),
+            layers: ("F.Cu".into(), "B.Cu".into()),
+            locked: false,
+            tented: true,
+        });
+        board_1b.tracks.push(Track {
+            net: "SIG".into(),
+            layer: "B.Cu".into(),
+            a: breakout_1b,
+            b: Pt::new(mm(15.0), mm(7.0)),
+            width: um(100.0),
+            locked: false,
+        });
+        let vb_1b = to_viahop_board(&board_1b, &HashSet::new(), Some(true)).unwrap();
+        resolve_post_route_conflicts(
+            &mut board_1b,
+            &vb_1b,
+            &RouteOptions {
+                via_at_smd: Some(true),
+                ..Default::default()
+            },
+            &HashSet::new(),
+            None,
+            &LengthConstraints::default(),
+            None,
+            None,
+            &mut acc,
+        )
+        .unwrap();
+        let drc_1b = check_board_drc(&board_1b);
+        assert!(
+            drc_1b.passed,
+            "Step 0 stretched-track reroute failed DRC: {:?}",
+            drc_1b.violations
+        );
+        assert!(!board_1b.tracks.is_empty() && !board_1b.vias.is_empty());
+
+        // Case 2: narrow 120 um pad cannot contain 150 um drill -> Step 0 BlockPadVia reroutes outside pad.
+        let mut narrow_spec = spec;
+        narrow_spec.name = "step0_narrow_block".into();
+        narrow_spec
+            .footprints
+            .insert("LEAD120".into(), fp(120.0, 600.0));
+        narrow_spec.placements[0].footprint = "LEAD120".into();
+        let mut board_2 = BoardIr::from_spec(&narrow_spec).unwrap();
+        board_2.vias.push(crate::ir::Via {
+            net: "SIG".into(),
+            pos: pad_center,
+            diameter: um(250.0),
+            drill: um(150.0),
+            layers: ("F.Cu".into(), "B.Cu".into()),
+            locked: false,
+            tented: true,
+        });
+        board_2.tracks.push(Track {
+            net: "SIG".into(),
+            layer: "B.Cu".into(),
+            a: pad_center,
+            b: Pt::new(mm(15.0), mm(7.0)),
+            width: um(100.0),
+            locked: false,
+        });
+        let vb_2 = to_viahop_board(&board_2, &HashSet::new(), Some(true)).unwrap();
+        resolve_post_route_conflicts(
+            &mut board_2,
+            &vb_2,
+            &RouteOptions {
+                via_at_smd: Some(true),
+                ..Default::default()
+            },
+            &HashSet::new(),
+            None,
+            &LengthConstraints::default(),
+            None,
+            None,
+            &mut acc,
+        )
+        .unwrap();
+        let drc_2 = check_board_drc(&board_2);
+        assert!(
+            drc_2.passed,
+            "Step 0 narrow-pad BlockPadVia failed DRC: {:?}",
+            drc_2.violations
+        );
+        assert!(
+            board_2
+                .vias
+                .iter()
+                .all(|v| v.pos.dist(pad_center) >= um(135.0) as f64),
+            "Step 0 left via inside 120 um pad: {:?}",
+            board_2.vias
         );
     }
 }

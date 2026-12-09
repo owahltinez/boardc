@@ -251,6 +251,217 @@ impl ResolvedShape {
     }
 }
 
+/// Signed distance from `p` to `shape` boundary (positive inside, negative outside).
+pub(crate) fn shape_edge_clearance(shape: &ResolvedShape, p: Pt) -> f64 {
+    match shape {
+        ResolvedShape::Circle { center, radius } => *radius as f64 - p.dist(*center),
+        ResolvedShape::Capsule { a, b, radius } => {
+            *radius as f64 - point_to_segment_dist(p, *a, *b)
+        }
+        ResolvedShape::RoundRect {
+            corners, radius, ..
+        } => {
+            let edge_d = point_to_polygon_edge_dist(p, corners);
+            if point_in_polygon(p, corners) {
+                edge_d + *radius as f64
+            } else {
+                *radius as f64 - edge_d
+            }
+        }
+        ResolvedShape::Poly { verts, .. } => {
+            let edge_d = point_to_polygon_edge_dist(p, verts);
+            if point_in_polygon(p, verts) {
+                edge_d
+            } else {
+                -edge_d
+            }
+        }
+    }
+}
+
+fn rect_corners(verts: &[Pt]) -> Option<[Pt; 4]> {
+    if verts.len() != 4 {
+        return None;
+    }
+    let c = [verts[0], verts[1], verts[2], verts[3]];
+    if c[0].dist(c[1]) <= EPS_NM || c[1].dist(c[2]) <= EPS_NM {
+        return None;
+    }
+    let opp_sum_x = (c[1].x - c[0].x) + (c[3].x - c[2].x);
+    let opp_sum_y = (c[1].y - c[0].y) + (c[3].y - c[2].y);
+    let diag_diff = (c[0].dist(c[2]) - c[1].dist(c[3])).abs();
+    (opp_sum_x.abs() <= 4 && opp_sum_y.abs() <= 4 && diag_diff <= 4.0).then_some(c)
+}
+
+fn rect_medial_segment(corners: &[Pt; 4]) -> (Pt, Pt) {
+    let d01 = corners[0].dist(corners[1]);
+    let d12 = corners[1].dist(corners[2]);
+    let (p0, p1, short_len, long_len) = if d01 <= d12 {
+        (
+            corners[0].midpoint(corners[1]),
+            corners[2].midpoint(corners[3]),
+            d01,
+            d12,
+        )
+    } else {
+        (
+            corners[1].midpoint(corners[2]),
+            corners[3].midpoint(corners[0]),
+            d12,
+            d01,
+        )
+    };
+    if long_len <= short_len + 2.0 {
+        let c = p0.midpoint(p1);
+        return (c, c);
+    }
+    let ux = (p1.x - p0.x) as f64 / long_len;
+    let uy = (p1.y - p0.y) as f64 / long_len;
+    let inset = short_len * 0.5;
+    (
+        Pt::new(
+            p0.x + (ux * inset).round() as Nm,
+            p0.y + (uy * inset).round() as Nm,
+        ),
+        Pt::new(
+            p1.x - (ux * inset).round() as Nm,
+            p1.y - (uy * inset).round() as Nm,
+        ),
+    )
+}
+
+/// Returns the medial spine endpoints for a shape when well-defined.
+pub(crate) fn shape_medial_segment(shape: &ResolvedShape) -> Option<(Pt, Pt)> {
+    match shape {
+        ResolvedShape::Circle { center, .. } => Some((*center, *center)),
+        ResolvedShape::Capsule { a, b, .. } => Some((*a, *b)),
+        ResolvedShape::RoundRect { corners, .. } => Some(rect_medial_segment(corners)),
+        ResolvedShape::Poly { verts, .. } => rect_corners(verts).map(|c| rect_medial_segment(&c)),
+    }
+}
+
+/// Maximum inscribed disk radius inside `shape`.
+pub(crate) fn max_inscribed_radius(shape: &ResolvedShape) -> f64 {
+    match shape {
+        ResolvedShape::Circle { radius, .. } | ResolvedShape::Capsule { radius, .. } => {
+            (*radius).max(0) as f64
+        }
+        ResolvedShape::RoundRect {
+            corners, radius, ..
+        } => {
+            let short = corners[0].dist(corners[1]).min(corners[1].dist(corners[2]));
+            (short * 0.5 + *radius as f64).max(0.0)
+        }
+        ResolvedShape::Poly { verts, bbox } => {
+            if let Some((ma, _)) = shape_medial_segment(shape) {
+                return shape_edge_clearance(shape, ma).max(0.0);
+            }
+            let mut best = shape_edge_clearance(shape, bbox.center()).max(0.0);
+            for iy in 1..=8 {
+                let y = bbox.min_y + (bbox.height() * iy) / 9;
+                for ix in 1..=8 {
+                    let x = bbox.min_x + (bbox.width() * ix) / 9;
+                    best = best.max(shape_edge_clearance(shape, Pt::new(x, y)));
+                }
+            }
+            let min_dim = bbox.width().min(bbox.height()) as f64;
+            let n = verts.len();
+            for i in 0..n {
+                let a = verts[i];
+                let b = verts[(i + 1) % n];
+                let dx = (b.x - a.x) as f64;
+                let dy = (b.y - a.y) as f64;
+                let len = dx.hypot(dy);
+                if len <= EPS_NM {
+                    continue;
+                }
+                let mid = a.midpoint(b);
+                let (nx, ny) = (-dy / len, dx / len);
+                for d in [
+                    len * 0.5,
+                    min_dim * 0.05,
+                    min_dim * 0.1,
+                    min_dim * 0.2,
+                    min_dim * 0.35,
+                    min_dim * 0.5,
+                ] {
+                    let p = Pt::new(
+                        mid.x + (nx * d).round() as Nm,
+                        mid.y + (ny * d).round() as Nm,
+                    );
+                    best = best.max(shape_edge_clearance(shape, p));
+                }
+            }
+            best
+        }
+    }
+}
+
+/// Result of checking whether a same-net via fits cleanly as a POFV drop inside an SMD pad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PofvFit {
+    NotInPad,
+    Contained,
+    DrillBreakout {
+        edge_clr_nm: Nm,
+        breakout_nm: Nm,
+    },
+    NsmdOverhang {
+        edge_clr_nm: Nm,
+        overhang_nm: Nm,
+        mask_margin_nm: Nm,
+        breaches_mask: bool,
+    },
+}
+
+/// Classifies POFV fit from a precomputed signed edge clearance (`edge_clr` > 0 inside).
+pub(crate) fn pofv_fit_for_clearance(
+    edge_clr: f64,
+    via_dia: Nm,
+    via_drill: Nm,
+    eff_nsmd_margin: Option<Nm>,
+) -> PofvFit {
+    let drill_r = via_drill as f64 * 0.5;
+    if edge_clr <= -drill_r + EPS_NM {
+        return PofvFit::NotInPad;
+    }
+    if edge_clr < drill_r - EPS_NM {
+        return PofvFit::DrillBreakout {
+            edge_clr_nm: edge_clr.round() as Nm,
+            breakout_nm: (drill_r - edge_clr).round() as Nm,
+        };
+    }
+    if let Some(margin) = eff_nsmd_margin.filter(|&m| m > 0) {
+        let via_r = via_dia as f64 * 0.5;
+        if edge_clr < via_r - EPS_NM {
+            let overhang = via_r - edge_clr;
+            return PofvFit::NsmdOverhang {
+                edge_clr_nm: edge_clr.round() as Nm,
+                overhang_nm: overhang.round() as Nm,
+                mask_margin_nm: margin,
+                breaches_mask: overhang >= margin as f64 - EPS_NM,
+            };
+        }
+    }
+    PofvFit::Contained
+}
+
+/// Checks drill containment and NSMD mask-margin preservation for a via on a same-net SMD pad.
+pub(crate) fn check_pofv_fit(
+    pad_shape: &ResolvedShape,
+    via_pos: Pt,
+    via_dia: Nm,
+    via_drill: Nm,
+    eff_mask_margin: Option<Nm>,
+) -> PofvFit {
+    pofv_fit_for_clearance(
+        shape_edge_clearance(pad_shape, via_pos),
+        via_dia,
+        via_drill,
+        eff_mask_margin,
+    )
+}
+
 pub fn rect_poly(width: Nm, height: Nm) -> Vec<Pt> {
     if width <= 0 || height <= 0 {
         return Vec::new();
@@ -752,5 +963,69 @@ mod tests {
                     < 1_000.0
             );
         }
+    }
+
+    #[test]
+    fn medial_segment_and_inscribed_radius_handle_roundrect_rect_and_l_poly() {
+        let rr = shape_to_world_shape(
+            &PadShape::RoundRect {
+                width: 600_000,
+                height: 200_000,
+                corner_radius: 40_000,
+            },
+            Pt::new(0, 0),
+            0.0,
+            &Placement::default(),
+        );
+        let (ma, mb) = shape_medial_segment(&rr).unwrap();
+        assert_eq!(ma.y, 0);
+        assert_eq!(mb.y, 0);
+        assert_eq!(ma.x.min(mb.x), -200_000);
+        assert_eq!(ma.x.max(mb.x), 200_000);
+        assert!((shape_edge_clearance(&rr, ma) - 100_000.0).abs() < 1.0);
+        assert!((shape_edge_clearance(&rr, mb) - 100_000.0).abs() < 1.0);
+
+        let sq = shape_to_world_shape(
+            &PadShape::RoundRect {
+                width: 400_000,
+                height: 400_000,
+                corner_radius: 40_000,
+            },
+            Pt::new(0, 0),
+            0.0,
+            &Placement::default(),
+        );
+        assert_eq!(
+            shape_medial_segment(&sq),
+            Some((Pt::new(0, 0), Pt::new(0, 0)))
+        );
+
+        let rect_p = shape_to_world_shape(
+            &PadShape::Rect {
+                width: 170_000,
+                height: 600_000,
+            },
+            Pt::new(0, 0),
+            25.0,
+            &Placement::default(),
+        );
+        let (ra, rb) = shape_medial_segment(&rect_p).unwrap();
+        assert!((shape_edge_clearance(&rect_p, ra) - 85_000.0).abs() < 2.0);
+        assert!((shape_edge_clearance(&rect_p, rb) - 85_000.0).abs() < 2.0);
+        assert!((max_inscribed_radius(&rect_p) - 85_000.0).abs() < 2.0);
+
+        // L-shaped polygon with 200 um arms where a 4x4 bbox grid lands only on the corner/outside.
+        let l_poly = ResolvedShape::polygon(vec![
+            Pt::new(0, 0),
+            Pt::new(1_000_000, 0),
+            Pt::new(1_000_000, 200_000),
+            Pt::new(200_000, 200_000),
+            Pt::new(200_000, 1_000_000),
+            Pt::new(0, 1_000_000),
+        ]);
+        assert!(
+            max_inscribed_radius(&l_poly) >= 100_000.0 - 1.0
+                && max_inscribed_radius(&l_poly) <= 120_000.0
+        );
     }
 }
