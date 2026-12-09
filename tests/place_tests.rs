@@ -5,7 +5,7 @@ use boardc::drc::{ViolationKind, check_board_drc};
 use boardc::ir::{
     BgaShadowRule, BoardIr, BoardSpec, CapProximityRule, Constraints, DesignRules, FootprintSpec,
     Keepout, KeepoutKind, LayerDef, LayerKind, MinViasRule, PadDef, PadKind, PadShape, Placement,
-    PourSpec, Pt, Side, Via, mm, um,
+    PourSpec, Pt, Side, Track, Via, mm, um,
 };
 use boardc::place::{PlaceOptions, PowerViaOptions, legalize_placement, solve_power_vias};
 use boardc::preflight::run_preflight;
@@ -1118,4 +1118,847 @@ fn six_layer_04mm_bga_pofv_gnd_allows_advisory_narrow_neck_on_vddcore() {
         "expected 0 DRC errors, got {:?}",
         drc.violations
     );
+}
+
+fn bga_pad_center(board: &BoardIr, refdes: &str, pad_name: &str) -> Pt {
+    let pl = board
+        .placements
+        .iter()
+        .find(|p| p.refdes == refdes)
+        .unwrap();
+    let fp = board.footprints.get(&pl.footprint).unwrap();
+    let pad = fp.pads.iter().find(|p| p.name == pad_name).unwrap();
+    Pt::new(pl.pos.x + pad.pos.x, pl.pos.y + pad.pos.y)
+}
+
+#[test]
+fn bga_inner_pads_tied_via_multihop_locked_mesh_to_pofv_are_skipped() {
+    // 7x7 0.4mm BGA: inner GND balls tied via 2+ locked F.Cu hops to outer POFV GND vias.
+    let mut footprints = BTreeMap::new();
+    footprints.insert(
+        "BGA49_04MM".into(),
+        FootprintSpec::Bga {
+            rows: 7,
+            cols: 7,
+            pitch_nm: um(400.0),
+            ball_dia_nm: Some(um(200.0)),
+            pad_dia_nm: Some(um(200.0)),
+            mask_margin_nm: None,
+            paste_margin_nm: None,
+            pin_types: Default::default(),
+            pin_names: BTreeMap::new(),
+            height_nm: None,
+        },
+    );
+
+    let gnd_balls = ["B2", "B6", "F2", "C3", "C4", "D4", "E4", "D3", "D5"];
+    let mut u1_nets: BTreeMap<String, String> = gnd_balls
+        .iter()
+        .map(|&ball| (ball.into(), "GND".into()))
+        .collect();
+    // Surround inner GND balls with signal nets so radial drops cannot escape at 0.4mm pitch.
+    for row in ["B", "C", "D", "E", "F"] {
+        for col in 2..=6 {
+            let ball = format!("{row}{col}");
+            u1_nets
+                .entry(ball.clone())
+                .or_insert_with(|| format!("SIG_{ball}"));
+        }
+    }
+
+    let spec = BoardSpec {
+        name: "bga_multihop_mesh".into(),
+        size_nm: Some([mm(24.0), mm(20.0)]),
+        layers: vec![
+            layer_sig("F.Cu", Some(Side::Top)),
+            layer_plane("In1.Cu"),
+            layer_sig("In2.Cu", None),
+            layer_sig("B.Cu", Some(Side::Bottom)),
+        ],
+        footprints,
+        placements: vec![Placement {
+            refdes: "U1".into(),
+            footprint: "BGA49_04MM".into(),
+            pos: Pt::new(mm(12.0), mm(10.0)),
+            side: Side::Top,
+            locked: true,
+            pin_nets: u1_nets,
+            ..Default::default()
+        }],
+        // Block direct POFV on the inner 3x3 region (C3..E5) while leaving outer ring B2/B6/F2 open.
+        keepouts: vec![Keepout {
+            kind: KeepoutKind::Via,
+            layers: vec!["F.Cu".into()],
+            poly: rect_pts(11.45, 9.45, 12.55, 10.55),
+            max_height_nm: None,
+        }],
+        pours: vec![PourSpec {
+            name: "GND_IN1".into(),
+            net: "GND".into(),
+            layer: "In1.Cu".into(),
+            outline: rect_pts(0.0, 0.0, 24.0, 20.0),
+            min_width_nm: um(60.0),
+            thermal_relief: false,
+            ..Default::default()
+        }],
+        rules: DesignRules {
+            via_at_smd: true,
+            via_dia_nm: um(180.0),
+            via_drill_nm: um(90.0),
+            min_annular_ring_nm: um(45.0),
+            clearance_nm: um(60.0),
+            hole_clearance_nm: Some(um(60.0)),
+            hole_to_hole_nm: um(150.0),
+            track_width_nm: um(60.0),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut board = BoardIr::from_spec(&spec).unwrap();
+    let p_b2 = bga_pad_center(&board, "U1", "B2");
+    let p_b6 = bga_pad_center(&board, "U1", "B6");
+    let p_f2 = bga_pad_center(&board, "U1", "F2");
+    let p_c3 = bga_pad_center(&board, "U1", "C3");
+    let p_c4 = bga_pad_center(&board, "U1", "C4");
+    let p_d4 = bga_pad_center(&board, "U1", "D4");
+    let p_e4 = bga_pad_center(&board, "U1", "E4");
+    let p_d3 = bga_pad_center(&board, "U1", "D3");
+    let p_d5 = bga_pad_center(&board, "U1", "D5");
+
+    for pos in [p_b2, p_b6, p_f2] {
+        board.vias.push(Via {
+            net: "GND".into(),
+            pos,
+            diameter: um(180.0),
+            drill: um(90.0),
+            layers: ("F.Cu".into(), "B.Cu".into()),
+            locked: true,
+            tented: true,
+        });
+    }
+
+    let locked_seg = |a: Pt, b: Pt| Track {
+        net: "GND".into(),
+        layer: "F.Cu".into(),
+        a,
+        b,
+        width: um(60.0),
+        locked: true,
+    };
+    // Hop chain through intermediate pad C3: D4 -> C4 -> C3 -> B2 (3 pad hops).
+    board.tracks.push(locked_seg(p_d4, p_c4));
+    board.tracks.push(locked_seg(p_c4, p_c3));
+    board.tracks.push(locked_seg(p_c3, p_b2));
+    // Multi-segment polyline in open channel between C4/C5 and B5/B6, plus T-junction at mid_d4_c4.
+    let bend1 = Pt::new(p_d5.x - um(200.0), p_d5.y);
+    let bend2 = Pt::new(p_d5.x - um(200.0), p_b6.y - um(200.0));
+    let bend3 = Pt::new(p_b6.x, p_b6.y - um(200.0));
+    board.tracks.push(locked_seg(p_d5, bend1));
+    board.tracks.push(locked_seg(bend1, bend2));
+    board.tracks.push(locked_seg(bend2, bend3));
+    board.tracks.push(locked_seg(bend3, p_b6));
+    let mid_d4_c4 = p_d4.midpoint(p_c4);
+    board.tracks.push(locked_seg(p_d3, mid_d4_c4));
+    // Branch from D4 -> E4 -> F2 (2 hops across pads, routed cleanly in E/F channel).
+    let f_b1 = Pt::new(p_f2.x + um(200.0), p_f2.y + um(200.0));
+    let f_b2 = Pt::new(p_e4.x, p_f2.y + um(200.0));
+    board.tracks.push(locked_seg(p_e4, p_d4));
+    board.tracks.push(locked_seg(p_e4, f_b2));
+    board.tracks.push(locked_seg(f_b2, f_b1));
+    board.tracks.push(locked_seg(f_b1, p_f2));
+
+    let rep = solve_power_vias(&mut board, &PowerViaOptions::default()).unwrap();
+    assert!(
+        rep.ok,
+        "expected ok=true, got unresolved: {:?}",
+        rep.unresolved
+    );
+    assert!(rep.unresolved.is_empty(), "{:?}", rep.unresolved);
+    assert_eq!(
+        rep.plane_vias_added, 0,
+        "expected all inner balls skipped: {rep:?}"
+    );
+    fill_zones(&mut board);
+    let drc = check_board_drc(&board);
+    assert!(
+        drc.passed,
+        "expected clean DRC after skipping multi-hop inner pads: {:?}",
+        drc.violations
+    );
+}
+
+fn gnd_pad_fp() -> FootprintSpec {
+    FootprintSpec::Custom {
+        pads: vec![PadDef {
+            name: "1".into(),
+            kind: PadKind::Smd,
+            shape: PadShape::Rect {
+                width: um(400.0),
+                height: um(400.0),
+            },
+            pos: Pt::new(0, 0),
+            rot_deg: 0.0,
+            drill_nm: None,
+            drill_size_nm: None,
+            layers: vec!["F.Cu".into()],
+            mask_margin_nm: None,
+            paste_margin_nm: None,
+        }],
+        courtyard: rect_pts(-0.3, -0.3, 0.3, 0.3),
+        graphics: vec![],
+        keepouts: vec![],
+        models: vec![],
+        pin_types: Default::default(),
+        pin_names: BTreeMap::new(),
+        height_nm: None,
+    }
+}
+
+fn locked_pad(refdes: &str, x: f64, y: f64, net: &str) -> Placement {
+    Placement {
+        refdes: refdes.into(),
+        footprint: "PAD".into(),
+        pos: Pt::new(mm(x), mm(y)),
+        side: Side::Top,
+        locked: true,
+        pin_nets: BTreeMap::from([("1".into(), net.into())]),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn power_via_does_not_skip_island_with_no_via_or_non_plane_blind_via() {
+    let footprints = BTreeMap::from([("PAD".into(), gnd_pad_fp())]);
+
+    // Case 1: locked chain of pads/tracks with NO via and NO same-layer pour, all blocked from vias.
+    let mut no_via_board = BoardIr::from_spec(&BoardSpec {
+        name: "island_no_via".into(),
+        size_nm: Some([mm(20.0), mm(20.0)]),
+        layers: vec![
+            layer_sig("F.Cu", Some(Side::Top)),
+            layer_plane("In1.Cu"),
+            layer_sig("B.Cu", Some(Side::Bottom)),
+        ],
+        footprints: footprints.clone(),
+        placements: vec![
+            locked_pad("P1", 5.0, 10.0, "GND"),
+            locked_pad("P2", 7.0, 10.0, "GND"),
+            locked_pad("P3", 9.0, 10.0, "GND"),
+        ],
+        keepouts: vec![Keepout {
+            kind: KeepoutKind::Via,
+            layers: vec!["F.Cu".into()],
+            poly: rect_pts(0.0, 0.0, 20.0, 20.0),
+            max_height_nm: None,
+        }],
+        pours: vec![PourSpec {
+            name: "GND_IN1".into(),
+            net: "GND".into(),
+            layer: "In1.Cu".into(),
+            outline: rect_pts(0.0, 0.0, 20.0, 20.0),
+            min_width_nm: um(200.0),
+            ..Default::default()
+        }],
+        tracks: vec![
+            Track {
+                net: "GND".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(5.0), mm(10.0)),
+                b: Pt::new(mm(7.0), mm(10.0)),
+                width: um(200.0),
+                locked: true,
+            },
+            Track {
+                net: "GND".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(7.0), mm(10.0)),
+                b: Pt::new(mm(9.0), mm(10.0)),
+                width: um(200.0),
+                locked: true,
+            },
+        ],
+        rules: DesignRules {
+            via_at_smd: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    let rep1 = solve_power_vias(&mut no_via_board, &PowerViaOptions::default()).unwrap();
+    assert!(
+        !rep1.ok,
+        "island with no plane via must not be skipped: {rep1:?}"
+    );
+    assert_eq!(rep1.unresolved.len(), 3, "{rep1:?}");
+
+    // Case 2: locked chain connected to a blind via F.Cu..In1.Cu when GND pour is only on In2.Cu.
+    let mut blind_board = BoardIr::from_spec(&BoardSpec {
+        name: "island_blind_miss".into(),
+        size_nm: Some([mm(20.0), mm(20.0)]),
+        layers: vec![
+            layer_sig("F.Cu", Some(Side::Top)),
+            layer_sig("In1.Cu", None),
+            layer_plane("In2.Cu"),
+            layer_sig("B.Cu", Some(Side::Bottom)),
+        ],
+        footprints,
+        placements: vec![
+            locked_pad("P1", 5.0, 10.0, "GND"),
+            locked_pad("P2", 8.0, 10.0, "GND"),
+        ],
+        keepouts: vec![Keepout {
+            kind: KeepoutKind::Via,
+            layers: vec!["F.Cu".into()],
+            poly: rect_pts(0.0, 0.0, 20.0, 20.0),
+            max_height_nm: None,
+        }],
+        pours: vec![PourSpec {
+            name: "GND_IN2".into(),
+            net: "GND".into(),
+            layer: "In2.Cu".into(),
+            outline: rect_pts(0.0, 0.0, 20.0, 20.0),
+            min_width_nm: um(200.0),
+            ..Default::default()
+        }],
+        tracks: vec![Track {
+            net: "GND".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(5.0), mm(10.0)),
+            b: Pt::new(mm(8.0), mm(10.0)),
+            width: um(200.0),
+            locked: true,
+        }],
+        vias: vec![Via {
+            net: "GND".into(),
+            pos: Pt::new(mm(8.0), mm(10.0)),
+            diameter: um(300.0),
+            drill: um(150.0),
+            layers: ("F.Cu".into(), "In1.Cu".into()),
+            locked: true,
+            tented: true,
+        }],
+        rules: DesignRules {
+            via_at_smd: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    let rep2 = solve_power_vias(&mut blind_board, &PowerViaOptions::default()).unwrap();
+    assert!(
+        !rep2.ok,
+        "blind via missing target plane must not skip pads: {rep2:?}"
+    );
+    assert_eq!(rep2.unresolved.len(), 2, "{rep2:?}");
+}
+
+fn same_layer_pour_multihop_board(tie_f_to_in1: bool) -> BoardIr {
+    let footprints = BTreeMap::from([("PAD".into(), gnd_pad_fp())]);
+    let vias = if tie_f_to_in1 {
+        vec![Via {
+            net: "GND".into(),
+            pos: Pt::new(mm(15.0), mm(10.0)),
+            diameter: um(450.0),
+            drill: um(200.0),
+            layers: ("F.Cu".into(), "B.Cu".into()),
+            locked: true,
+            tented: true,
+        }]
+    } else {
+        Vec::new()
+    };
+    BoardIr::from_spec(&BoardSpec {
+        name: "same_layer_pour_multihop".into(),
+        size_nm: Some([mm(20.0), mm(20.0)]),
+        layers: vec![
+            layer_sig("F.Cu", Some(Side::Top)),
+            layer_plane("In1.Cu"),
+            layer_sig("B.Cu", Some(Side::Bottom)),
+        ],
+        footprints,
+        placements: vec![
+            locked_pad("P1", 3.0, 10.0, "GND"),
+            locked_pad("P2", 7.0, 10.0, "GND"),
+        ],
+        keepouts: vec![Keepout {
+            kind: KeepoutKind::Via,
+            layers: vec!["F.Cu".into()],
+            poly: rect_pts(0.0, 0.0, 10.5, 20.0),
+            max_height_nm: None,
+        }],
+        pours: vec![
+            PourSpec {
+                name: "GND_F".into(),
+                net: "GND".into(),
+                layer: "F.Cu".into(),
+                outline: rect_pts(11.0, 2.0, 19.0, 18.0),
+                min_width_nm: um(200.0),
+                remove_islands: false,
+                ..Default::default()
+            },
+            PourSpec {
+                name: "GND_IN1".into(),
+                net: "GND".into(),
+                layer: "In1.Cu".into(),
+                outline: rect_pts(0.0, 0.0, 20.0, 20.0),
+                min_width_nm: um(200.0),
+                ..Default::default()
+            },
+        ],
+        tracks: vec![
+            Track {
+                net: "GND".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(3.0), mm(10.0)),
+                b: Pt::new(mm(7.0), mm(10.0)),
+                width: um(200.0),
+                locked: true,
+            },
+            Track {
+                net: "GND".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(7.0), mm(10.0)),
+                b: Pt::new(mm(12.0), mm(10.0)),
+                width: um(200.0),
+                locked: true,
+            },
+        ],
+        vias,
+        rules: DesignRules {
+            via_at_smd: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+#[test]
+fn pads_tied_to_same_layer_pour_via_multihop_locked_tracks_are_skipped() {
+    let mut board = same_layer_pour_multihop_board(true);
+    let rep = solve_power_vias(&mut board, &PowerViaOptions::default()).unwrap();
+    assert!(
+        rep.ok,
+        "expected ok=true, got unresolved: {:?}",
+        rep.unresolved
+    );
+    assert!(rep.unresolved.is_empty(), "{:?}", rep.unresolved);
+    assert_eq!(rep.plane_vias_added, 0, "{rep:?}");
+    fill_zones(&mut board);
+    let drc = check_board_drc(&board);
+    assert!(
+        drc.passed,
+        "expected clean DRC after skipping same-layer-pour multi-hop pads: {:?}",
+        drc.violations
+    );
+}
+
+#[test]
+fn floating_same_layer_signal_pour_island_does_not_skip_pads() {
+    let mut board = same_layer_pour_multihop_board(false);
+    let rep = solve_power_vias(&mut board, &PowerViaOptions::default()).unwrap();
+    assert!(
+        !rep.ok,
+        "floating F.Cu signal pour must not skip pads: {rep:?}"
+    );
+    assert_eq!(rep.unresolved.len(), 2, "{rep:?}");
+}
+
+#[test]
+fn unlocked_track_and_via_do_not_falsely_skip_power_vias() {
+    let footprints = BTreeMap::from([("PAD".into(), gnd_pad_fp())]);
+    let mut board = BoardIr::from_spec(&BoardSpec {
+        name: "unlocked_copper_no_skip".into(),
+        size_nm: Some([mm(24.0), mm(20.0)]),
+        layers: vec![
+            layer_sig("F.Cu", Some(Side::Top)),
+            layer_plane("In1.Cu"),
+            layer_sig("B.Cu", Some(Side::Bottom)),
+        ],
+        footprints,
+        placements: vec![
+            locked_pad("P1", 5.0, 10.0, "GND"),
+            locked_pad("P2", 14.0, 10.0, "GND"),
+        ],
+        pours: vec![PourSpec {
+            name: "GND_IN1".into(),
+            net: "GND".into(),
+            layer: "In1.Cu".into(),
+            outline: rect_pts(0.0, 0.0, 24.0, 20.0),
+            min_width_nm: um(200.0),
+            ..Default::default()
+        }],
+        tracks: vec![Track {
+            net: "GND".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(5.0), mm(10.0)),
+            b: Pt::new(mm(8.0), mm(10.0)),
+            width: um(200.0),
+            locked: false,
+        }],
+        vias: vec![
+            Via {
+                net: "GND".into(),
+                pos: Pt::new(mm(8.0), mm(10.0)),
+                diameter: um(450.0),
+                drill: um(200.0),
+                layers: ("F.Cu".into(), "B.Cu".into()),
+                locked: true,
+                tented: true,
+            },
+            Via {
+                net: "GND".into(),
+                pos: Pt::new(mm(14.0), mm(10.0)),
+                diameter: um(450.0),
+                drill: um(200.0),
+                layers: ("F.Cu".into(), "B.Cu".into()),
+                locked: false,
+                tented: true,
+            },
+        ],
+        rules: DesignRules {
+            via_at_smd: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+
+    let rep = solve_power_vias(&mut board, &PowerViaOptions::default()).unwrap();
+    assert!(rep.ok, "unexpected unresolved: {:?}", rep.unresolved);
+    assert_eq!(rep.plane_vias_added, 2, "{rep:?}");
+}
+
+#[test]
+fn locked_mesh_without_previas_resolves_blocked_pad_and_avoids_starvation() {
+    let two_pad_fp = FootprintSpec::Custom {
+        pads: vec![
+            PadDef {
+                name: "C3".into(),
+                kind: PadKind::Smd,
+                shape: PadShape::Rect {
+                    width: um(400.0),
+                    height: um(400.0),
+                },
+                pos: Pt::new(mm(-2.0), 0),
+                rot_deg: 0.0,
+                drill_nm: None,
+                drill_size_nm: None,
+                layers: vec!["F.Cu".into()],
+                mask_margin_nm: None,
+                paste_margin_nm: None,
+            },
+            PadDef {
+                name: "F2".into(),
+                kind: PadKind::Smd,
+                shape: PadShape::Rect {
+                    width: um(400.0),
+                    height: um(400.0),
+                },
+                pos: Pt::new(mm(2.0), 0),
+                rot_deg: 0.0,
+                drill_nm: None,
+                drill_size_nm: None,
+                layers: vec!["F.Cu".into()],
+                mask_margin_nm: None,
+                paste_margin_nm: None,
+            },
+        ],
+        courtyard: rect_pts(-3.0, -1.0, 3.0, 1.0),
+        graphics: vec![],
+        keepouts: vec![],
+        models: vec![],
+        pin_types: Default::default(),
+        pin_names: BTreeMap::new(),
+        height_nm: None,
+    };
+
+    // Part A: C3 is alphabetically before F2 and blocked by keepout, tied via locked track to open F2.
+    let mut blocked_first = BoardIr::from_spec(&BoardSpec {
+        name: "blocked_before_open".into(),
+        size_nm: Some([mm(24.0), mm(20.0)]),
+        layers: vec![
+            layer_sig("F.Cu", Some(Side::Top)),
+            layer_plane("In1.Cu"),
+            layer_sig("B.Cu", Some(Side::Bottom)),
+        ],
+        footprints: BTreeMap::from([("U1FP".into(), two_pad_fp.clone())]),
+        placements: vec![Placement {
+            refdes: "U1".into(),
+            footprint: "U1FP".into(),
+            pos: Pt::new(mm(12.0), mm(10.0)),
+            side: Side::Top,
+            locked: true,
+            pin_nets: BTreeMap::from([("C3".into(), "GND".into()), ("F2".into(), "GND".into())]),
+            ..Default::default()
+        }],
+        keepouts: vec![Keepout {
+            kind: KeepoutKind::Via,
+            layers: vec!["F.Cu".into()],
+            poly: rect_pts(0.0, 0.0, 12.5, 20.0),
+            max_height_nm: None,
+        }],
+        pours: vec![PourSpec {
+            name: "GND_IN1".into(),
+            net: "GND".into(),
+            layer: "In1.Cu".into(),
+            outline: rect_pts(0.0, 0.0, 24.0, 20.0),
+            min_width_nm: um(200.0),
+            ..Default::default()
+        }],
+        tracks: vec![Track {
+            net: "GND".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(10.0), mm(10.0)),
+            b: Pt::new(mm(14.0), mm(10.0)),
+            width: um(200.0),
+            locked: true,
+        }],
+        rules: DesignRules {
+            via_at_smd: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    let rep_a = solve_power_vias(&mut blocked_first, &PowerViaOptions::default()).unwrap();
+    assert!(rep_a.ok, "C3 should resolve via F2: {:?}", rep_a.unresolved);
+    assert!(rep_a.unresolved.is_empty());
+    assert_eq!(rep_a.plane_vias_added, 1);
+    assert_eq!(blocked_first.vias[0].pos, Pt::new(mm(14.0), mm(10.0)));
+
+    // Part B: two open pads on a locked mesh with no pre-existing vias both get POFV vias.
+    let mut both_open = BoardIr::from_spec(&BoardSpec {
+        name: "open_mesh_no_starve".into(),
+        size_nm: Some([mm(24.0), mm(20.0)]),
+        layers: vec![
+            layer_sig("F.Cu", Some(Side::Top)),
+            layer_plane("In1.Cu"),
+            layer_sig("B.Cu", Some(Side::Bottom)),
+        ],
+        footprints: BTreeMap::from([("U1FP".into(), two_pad_fp)]),
+        placements: vec![Placement {
+            refdes: "U1".into(),
+            footprint: "U1FP".into(),
+            pos: Pt::new(mm(12.0), mm(10.0)),
+            side: Side::Top,
+            locked: true,
+            pin_nets: BTreeMap::from([("C3".into(), "GND".into()), ("F2".into(), "GND".into())]),
+            ..Default::default()
+        }],
+        pours: vec![PourSpec {
+            name: "GND_IN1".into(),
+            net: "GND".into(),
+            layer: "In1.Cu".into(),
+            outline: rect_pts(0.0, 0.0, 24.0, 20.0),
+            min_width_nm: um(200.0),
+            ..Default::default()
+        }],
+        tracks: vec![Track {
+            net: "GND".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(10.0), mm(10.0)),
+            b: Pt::new(mm(14.0), mm(10.0)),
+            width: um(200.0),
+            locked: true,
+        }],
+        rules: DesignRules {
+            via_at_smd: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    let rep_b = solve_power_vias(&mut both_open, &PowerViaOptions::default()).unwrap();
+    assert!(rep_b.ok, "{:?}", rep_b.unresolved);
+    assert_eq!(rep_b.plane_vias_added, 2, "{rep_b:?}");
+    assert_eq!(rep_b.pofv_count, 2, "{rep_b:?}");
+}
+
+#[test]
+fn via_inside_split_plane_void_or_keepout_cutout_does_not_skip_pads() {
+    let footprints = BTreeMap::from([("PAD".into(), gnd_pad_fp())]);
+    let mut board = BoardIr::from_spec(&BoardSpec {
+        name: "via_in_plane_cutout".into(),
+        size_nm: Some([mm(24.0), mm(20.0)]),
+        layers: vec![
+            layer_sig("F.Cu", Some(Side::Top)),
+            layer_plane("In1.Cu"),
+            layer_sig("B.Cu", Some(Side::Bottom)),
+        ],
+        footprints,
+        placements: vec![locked_pad("P1", 5.0, 10.0, "GND")],
+        keepouts: vec![
+            Keepout {
+                kind: KeepoutKind::Via,
+                layers: vec!["F.Cu".into()],
+                poly: rect_pts(0.0, 0.0, 8.0, 20.0),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::Copper,
+                layers: vec!["In1.Cu".into()],
+                poly: rect_pts(9.0, 8.0, 13.0, 12.0),
+                max_height_nm: None,
+            },
+        ],
+        pours: vec![PourSpec {
+            name: "GND_IN1".into(),
+            net: "GND".into(),
+            layer: "In1.Cu".into(),
+            outline: rect_pts(0.0, 0.0, 24.0, 20.0),
+            min_width_nm: um(200.0),
+            ..Default::default()
+        }],
+        tracks: vec![Track {
+            net: "GND".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(5.0), mm(10.0)),
+            b: Pt::new(mm(11.0), mm(10.0)),
+            width: um(200.0),
+            locked: true,
+        }],
+        vias: vec![Via {
+            net: "GND".into(),
+            pos: Pt::new(mm(11.0), mm(10.0)),
+            diameter: um(450.0),
+            drill: um(200.0),
+            layers: ("F.Cu".into(), "B.Cu".into()),
+            locked: true,
+            tented: true,
+        }],
+        rules: DesignRules {
+            via_at_smd: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+
+    let rep = solve_power_vias(&mut board, &PowerViaOptions::default()).unwrap();
+    assert!(
+        !rep.ok,
+        "via inside In1.Cu keepout void must not skip P1: {rep:?}"
+    );
+    assert_eq!(rep.unresolved.len(), 1);
+    assert_eq!(rep.unresolved[0].pad_label, "P1.1");
+}
+
+#[test]
+fn outer_only_tht_pad_in_isolated_inner_pocket_does_not_skip_pads() {
+    let mut footprints = BTreeMap::from([("PAD".into(), gnd_pad_fp())]);
+    footprints.insert(
+        "OUTER_THT".into(),
+        FootprintSpec::Custom {
+            pads: vec![PadDef {
+                name: "1".into(),
+                kind: PadKind::Tht,
+                shape: PadShape::Circle {
+                    diameter: um(800.0),
+                },
+                pos: Pt::new(0, 0),
+                rot_deg: 0.0,
+                drill_nm: Some(um(400.0)),
+                drill_size_nm: None,
+                layers: vec!["F.Cu".into(), "B.Cu".into()],
+                mask_margin_nm: None,
+                paste_margin_nm: None,
+            }],
+            courtyard: rect_pts(-0.5, -0.5, 0.5, 0.5),
+            graphics: vec![],
+            keepouts: vec![],
+            models: vec![],
+            pin_types: Default::default(),
+            pin_names: BTreeMap::new(),
+            height_nm: None,
+        },
+    );
+
+    let mut board = BoardIr::from_spec(&BoardSpec {
+        name: "outer_tht_dead_pocket".into(),
+        size_nm: Some([mm(24.0), mm(20.0)]),
+        layers: vec![
+            layer_sig("F.Cu", Some(Side::Top)),
+            layer_plane("In1.Cu"),
+            layer_sig("In2.Cu", None),
+            layer_sig("B.Cu", Some(Side::Bottom)),
+        ],
+        footprints,
+        placements: vec![
+            locked_pad("P1", 5.0, 10.0, "GND"),
+            Placement {
+                refdes: "J1".into(),
+                footprint: "OUTER_THT".into(),
+                pos: Pt::new(mm(11.0), mm(10.0)),
+                side: Side::Top,
+                locked: true,
+                pin_nets: BTreeMap::from([("1".into(), "GND".into())]),
+                ..Default::default()
+            },
+        ],
+        keepouts: vec![
+            Keepout {
+                kind: KeepoutKind::Via,
+                layers: vec!["F.Cu".into()],
+                poly: rect_pts(0.0, 0.0, 8.0, 20.0),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::Copper,
+                layers: vec!["In1.Cu".into()],
+                poly: rect_pts(9.0, 8.0, 10.0, 12.0),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::Copper,
+                layers: vec!["In1.Cu".into()],
+                poly: rect_pts(12.0, 8.0, 13.0, 12.0),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::Copper,
+                layers: vec!["In1.Cu".into()],
+                poly: rect_pts(9.0, 8.0, 13.0, 9.0),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::Copper,
+                layers: vec!["In1.Cu".into()],
+                poly: rect_pts(9.0, 11.0, 13.0, 12.0),
+                max_height_nm: None,
+            },
+        ],
+        pours: vec![PourSpec {
+            name: "GND_IN1".into(),
+            net: "GND".into(),
+            layer: "In1.Cu".into(),
+            outline: rect_pts(0.0, 0.0, 24.0, 20.0),
+            min_width_nm: um(200.0),
+            remove_islands: true,
+            ..Default::default()
+        }],
+        tracks: vec![Track {
+            net: "GND".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(5.0), mm(10.0)),
+            b: Pt::new(mm(11.0), mm(10.0)),
+            width: um(200.0),
+            locked: true,
+        }],
+        rules: DesignRules {
+            via_at_smd: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+
+    let rep = solve_power_vias(&mut board, &PowerViaOptions::default()).unwrap();
+    assert!(
+        !rep.ok,
+        "outer-only THT in isolated In1.Cu pocket must not skip P1: {rep:?}"
+    );
+    assert_eq!(rep.unresolved.len(), 1);
+    assert_eq!(rep.unresolved[0].pad_label, "P1.1");
 }

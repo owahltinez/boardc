@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::f64::consts::PI;
 use std::time::Instant;
 
@@ -12,7 +12,7 @@ use crate::drc_scene::{
 };
 use crate::geom::{
     EPS_NM, GridQueryScratch, SpatialGrid, closest_pt_on_segment, courtyard_world_polygon,
-    local_to_board, pad_copper_layers, pad_query_bbox, point_in_polygon, point_to_segment_dist,
+    local_to_board, pad_copper_layers, pad_query_bbox, point_in_polygon,
 };
 use crate::ir::{
     BBoxNm, BoardIr, LayerKind, Nm, PadDef, PadKind, PadShape, Placement, Pt, ResolvedViaSpan,
@@ -28,6 +28,31 @@ use crate::zone_scene::match_pour_specs;
 use crate::zones::{ZoneReport, fill_zones};
 
 const PLANE_DROP_BATCH_SIZE: usize = 16;
+const TOUCH_TOL_NM: f64 = 1.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum CopperNode {
+    Pad(usize),
+    Track(usize),
+    Via(usize),
+}
+
+fn pad_shape_on_layer<'a>(
+    pad: &'a PadItem,
+    cu_layers: &[String],
+    layer: &str,
+) -> Option<&'a ResolvedShape> {
+    if pad.kind == PadKind::Npth {
+        return None;
+    }
+    if pad.layers.iter().any(|l| l == layer) {
+        return Some(&pad.shape);
+    }
+    if pad.kind == PadKind::Tht && cu_layers.iter().any(|l| l == layer) {
+        return pad.drill_shape.as_ref();
+    }
+    None
+}
 
 struct SmdTarget {
     pl_idx: usize,
@@ -54,6 +79,8 @@ struct PlaneDropState {
     plane_vias_added: usize,
     stubs_added: usize,
     pofv_count: usize,
+    pre_via_end: usize,
+    pre_track_end: usize,
 }
 
 struct BatchSnapshot {
@@ -410,126 +437,107 @@ impl<'a> PowerViaSolver<'a> {
         chains
     }
 
-    fn via_reaches_target_plane(&self, net: &str, pad_layer: &str, start_via: &Via) -> bool {
-        let has_net_pours = self.board.pours.iter().any(|p| p.net == net);
-        let mut target_lis: Vec<usize> = Vec::new();
-        for p in &self.board.pours {
-            if p.net == net
-                && p.layer != pad_layer
-                && let Some(li) = self.cu_layers.iter().position(|l| l == &p.layer)
-                && !target_lis.contains(&li)
-            {
-                target_lis.push(li);
-            }
-        }
+    fn is_plane_layer(&self, layer: &str) -> bool {
+        self.board
+            .layers
+            .iter()
+            .any(|l| l.name == layer && l.kind == LayerKind::Plane)
+    }
+
+    fn via_reaches_target_plane(
+        &self,
+        net: &str,
+        pad_layer: &str,
+        start_via: &Via,
+        via_end: usize,
+        batch_start: (usize, usize),
+    ) -> bool {
         let start_span = via_ply_span(start_via, &self.cu_layers, &self.board.layers);
-        if !has_net_pours {
+        if !self
+            .indexed_pours
+            .iter()
+            .any(|p| same_named_net(&p.net, net))
+        {
             return start_span.1 > start_span.0;
         }
-        if target_lis.is_empty() {
+        if !self
+            .indexed_pours
+            .iter()
+            .any(|p| same_named_net(&p.net, net) && p.layer != pad_layer)
+        {
             return false;
         }
-        if target_lis
-            .iter()
-            .any(|&tli| start_span.0 <= tli && tli <= start_span.1)
-        {
+        let via_lands_in_target_pour = |v: &Via, span: (usize, usize)| -> bool {
+            let vshape = ResolvedShape::Circle {
+                center: v.pos,
+                radius: v.diameter / 2,
+            };
+            self.indexed_pours.iter().any(|pour| {
+                same_named_net(&pour.net, net)
+                    && pour.layer != pad_layer
+                    && self
+                        .cu_layers
+                        .iter()
+                        .position(|l| l == &pour.layer)
+                        .is_some_and(|li| span.0 <= li && li <= span.1)
+                    && pour
+                        .islands
+                        .iter()
+                        .any(|ip| self.shape_touches_island(pour, ip, &vshape, None, batch_start))
+            })
+        };
+        if via_lands_in_target_pour(start_via, start_span) {
             return true;
         }
+        let mut scratch = GridQueryScratch::default();
+        let mut cands = Vec::new();
+        let mut seen: HashSet<usize> = HashSet::new();
         let mut queue = vec![(start_via.pos, start_via.diameter, start_span)];
-        let mut seen: Vec<usize> = Vec::new();
         while let Some((cpos, cdia, cspan)) = queue.pop() {
-            for (vi, other) in self.board.vias.iter().enumerate() {
-                if seen.contains(&vi) || !same_named_net(net, &other.net) {
+            let q = BBoxNm::from_pt(cpos, cdia / 2).expand(2);
+            self.via_grid.query_with(q, &mut scratch, &mut cands);
+            for &vi in &cands {
+                if vi >= via_end || seen.contains(&vi) || !self.via_bboxes[vi].intersects(q) {
                     continue;
                 }
-                if cpos.dist(other.pos) > ((cdia + other.diameter) / 2) as f64 + 1_000.0 {
+                let other = &self.board.vias[vi];
+                if !other.locked || !same_named_net(net, &other.net) {
+                    continue;
+                }
+                if cpos.dist(other.pos) > ((cdia + other.diameter) / 2) as f64 + TOUCH_TOL_NM {
                     continue;
                 }
                 let ospan = via_ply_span(other, &self.cu_layers, &self.board.layers);
                 if !cu_spans_overlap(cspan, ospan) {
                     continue;
                 }
-                if target_lis
-                    .iter()
-                    .any(|&tli| ospan.0 <= tli && tli <= ospan.1)
-                {
+                seen.insert(vi);
+                if via_lands_in_target_pour(other, ospan) {
                     return true;
                 }
-                seen.push(vi);
                 queue.push((other.pos, other.diameter, ospan));
             }
         }
         false
     }
 
-    fn pad_already_has_via(&mut self, pad_idx: usize, max_stub_len: Nm) -> bool {
-        let pad = &self.pads[pad_idx];
-        let layer = pad.layers.first().map(String::as_str).unwrap_or("F.Cu");
-        let v_reach = max_stub_len + 10_000 + self.max_clr;
-        let vq = pad.bbox.expand(v_reach);
-        self.via_grid
-            .query_with(vq, &mut self.scratch, &mut self.cands);
-        let mut near_vias = Vec::new();
-        for &vi in &self.cands {
-            let v = &self.board.vias[vi];
-            if same_named_net(&pad.net, &v.net) && v.touches_layer(layer, &self.board.layers) {
-                if pad.shape.dist_to_circle(v.pos, v.diameter / 2) <= 10_000.0
-                    && self.via_reaches_target_plane(&pad.net, layer, v)
-                {
-                    return true;
-                }
-                if v.pos.dist(pad.center) <= max_stub_len as f64 + 10_000.0 {
-                    near_vias.push(vi);
-                }
-            }
-        }
-        if near_vias.is_empty() {
-            return false;
-        }
-        let tq = pad.bbox.expand(10_000);
-        self.track_grid
-            .query_with(tq, &mut self.scratch, &mut self.cands);
-        for &ti in &self.cands {
-            let t = &self.board.tracks[ti];
-            if t.layer != layer || !same_named_net(&t.net, &pad.net) {
-                continue;
-            }
-            if pad
-                .shape
-                .dist_to_point(closest_pt_on_segment(pad.center, t.a, t.b))
-                > 10_000.0
-            {
-                continue;
-            }
-            for &vi in &near_vias {
-                let v = &self.board.vias[vi];
-                if (t.a == v.pos
-                    || t.b == v.pos
-                    || point_to_segment_dist(v.pos, t.a, t.b) <= v.diameter as f64 / 2.0)
-                    && self.via_reaches_target_plane(&pad.net, layer, v)
-                {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    fn cleared_by_pending_obstacles(
+    fn shape_cleared_by_pending(
         &self,
         pour: &IndexedFilledPour,
-        pos: Pt,
+        shape: &ResolvedShape,
         margin_nm: Nm,
-        batch_via_start: usize,
-        batch_track_start: usize,
+        tol_nm: f64,
+        batch_start: (usize, usize),
     ) -> bool {
+        let (batch_via_start, batch_track_start) = batch_start;
+        let limit = margin_nm as f64 + tol_nm;
         for v in &self.board.vias[batch_via_start..] {
             if !same_named_net(&pour.net, &v.net)
                 && v.touches_layer(&pour.layer, &self.board.layers)
             {
                 let r_anti =
                     via_antipad_radius(self.board, &pour.net, pour.clearance_nm, &pour.layer, v);
-                if pos.dist(v.pos) < (r_anti + margin_nm) as f64 - EPS_NM {
+                if shape.dist_to_circle(v.pos, r_anti) < limit {
                     return false;
                 }
             }
@@ -537,7 +545,7 @@ impl<'a> PowerViaSolver<'a> {
         for st in &self.board.tracks[batch_track_start..] {
             if st.layer == pour.layer && !same_named_net(&pour.net, &st.net) {
                 let r_stub = stub_cleared_radius(self.board, &pour.net, pour.clearance_nm, st);
-                if point_to_segment_dist(pos, st.a, st.b) < (r_stub + margin_nm) as f64 - EPS_NM {
+                if shape.dist_to_capsule(st.a, st.b, r_stub) < limit {
                     return false;
                 }
             }
@@ -545,26 +553,374 @@ impl<'a> PowerViaSolver<'a> {
         true
     }
 
-    fn pad_on_same_layer_plane(
+    fn point_cleared_by_pending(
         &self,
+        pour: &IndexedFilledPour,
+        pt: Pt,
+        margin_nm: Nm,
+        batch_start: (usize, usize),
+    ) -> bool {
+        self.shape_cleared_by_pending(
+            pour,
+            &ResolvedShape::Circle {
+                center: pt,
+                radius: 0,
+            },
+            margin_nm,
+            -EPS_NM,
+            batch_start,
+        )
+    }
+
+    fn shape_touches_island(
+        &self,
+        pour: &IndexedFilledPour,
+        ip: &IndexedPour,
+        shape: &ResolvedShape,
+        seg: Option<(Pt, Pt)>,
+        batch_start: (usize, usize),
+    ) -> bool {
+        if ip.dist_to_shape_bounded(shape, 2) > TOUCH_TOL_NM {
+            return false;
+        }
+        if self.shape_cleared_by_pending(pour, shape, 0, EPS_NM, batch_start) {
+            return true;
+        }
+        let pt_ok = |pt: Pt| -> bool {
+            let ps = ResolvedShape::Circle {
+                center: pt,
+                radius: 0,
+            };
+            ip.dist_to_shape_bounded(&ps, 2) <= TOUCH_TOL_NM
+                && self.point_cleared_by_pending(pour, pt, 0, batch_start)
+        };
+        let center = shape.center();
+        if pt_ok(center) {
+            return true;
+        }
+        if let Some((a, b)) = seg {
+            let mut ts = vec![0.0, 1.0];
+            ip.collect_segment_boundary_ts(a, b, &mut ts);
+            ts.sort_by(f64::total_cmp);
+            let mut samples = Vec::with_capacity(ts.len() * 2);
+            for &t in &ts {
+                samples.push(t);
+            }
+            for w in ts.windows(2) {
+                if w[1] - w[0] > 1e-9 {
+                    samples.push(0.5 * (w[0] + w[1]));
+                }
+            }
+            let r = match *shape {
+                ResolvedShape::Capsule { radius, .. } => radius,
+                _ => 0,
+            };
+            let (dx, dy) = ((b.x - a.x) as f64, (b.y - a.y) as f64);
+            let len = dx.hypot(dy);
+            let (nx, ny) = if len > 0.0 {
+                (-dy / len, dx / len)
+            } else {
+                (0.0, 1.0)
+            };
+            for t in samples {
+                let pt = Pt::new(
+                    a.x + ((b.x - a.x) as f64 * t).round() as Nm,
+                    a.y + ((b.y - a.y) as f64 * t).round() as Nm,
+                );
+                if pt_ok(pt) {
+                    return true;
+                }
+                if r > 0 {
+                    for frac in [0.5, 1.0] {
+                        let ox = (nx * r as f64 * frac).round() as Nm;
+                        let oy = (ny * r as f64 * frac).round() as Nm;
+                        if pt_ok(Pt::new(pt.x + ox, pt.y + oy))
+                            || pt_ok(Pt::new(pt.x - ox, pt.y - oy))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        let sb = shape.bbox().expand(2);
+        for iy in 0..=4 {
+            let y = sb.min_y + (sb.height() * iy) / 4;
+            for ix in 0..=4 {
+                let pt = Pt::new(sb.min_x + (sb.width() * ix) / 4, y);
+                if shape.dist_to_point(pt) <= TOUCH_TOL_NM && pt_ok(pt) {
+                    return true;
+                }
+            }
+        }
+        for ring in
+            std::iter::once(&ip.outer).chain(ip.holes.iter().filter(|h| h.bbox.intersects(sb)))
+        {
+            if !ring.bbox.intersects(sb) || ring.pts.len() < 2 {
+                continue;
+            }
+            for i in 0..ring.pts.len() {
+                let e0 = ring.pts[i];
+                let e1 = ring.pts[(i + 1) % ring.pts.len()];
+                if e0.x.max(e1.x) < sb.min_x
+                    || e0.x.min(e1.x) > sb.max_x
+                    || e0.y.max(e1.y) < sb.min_y
+                    || e0.y.min(e1.y) > sb.max_y
+                {
+                    continue;
+                }
+                for pt in [e0, e0.midpoint(e1), closest_pt_on_segment(center, e0, e1)] {
+                    if shape.dist_to_point(pt) <= TOUCH_TOL_NM
+                        && self.point_cleared_by_pending(pour, pt, 0, batch_start)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn pour_island_reaches_plane(
+        &self,
+        pour: &IndexedFilledPour,
+        ip: &IndexedPour,
+        net: &str,
+        via_end: usize,
+        batch_start: (usize, usize),
+        require_via_unless_plane: bool,
+    ) -> bool {
+        if !require_via_unless_plane || self.is_plane_layer(&pour.layer) {
+            return true;
+        }
+        self.board.vias[..via_end].iter().any(|v| {
+            if !v.locked
+                || !same_named_net(&v.net, net)
+                || !v.touches_layer(&pour.layer, &self.board.layers)
+            {
+                return false;
+            }
+            let vshape = ResolvedShape::Circle {
+                center: v.pos,
+                radius: v.diameter / 2,
+            };
+            self.shape_touches_island(pour, ip, &vshape, None, batch_start)
+                && self.via_reaches_target_plane(net, &pour.layer, v, via_end, batch_start)
+        })
+    }
+
+    fn shape_touches_same_layer_pour(
+        &self,
+        (net, layer): (&str, &str),
+        shape: &ResolvedShape,
+        seg: Option<(Pt, Pt)>,
+        via_end: usize,
+        batch_start: (usize, usize),
+    ) -> bool {
+        let has_other_layer_pour = self
+            .indexed_pours
+            .iter()
+            .any(|p| same_named_net(&p.net, net) && p.layer != layer);
+        self.indexed_pours.iter().any(|pour| {
+            same_named_net(&pour.net, net)
+                && pour.layer == layer
+                && pour.islands.iter().any(|ip| {
+                    self.shape_touches_island(pour, ip, shape, seg, batch_start)
+                        && self.pour_island_reaches_plane(
+                            pour,
+                            ip,
+                            net,
+                            via_end,
+                            batch_start,
+                            has_other_layer_pour,
+                        )
+                })
+        })
+    }
+
+    fn tht_pad_reaches_other_layer_plane(
+        &self,
+        pad: &PadItem,
         net: &str,
         pad_layer: &str,
-        pos: Pt,
-        batch_via_start: usize,
-        batch_track_start: usize,
+        via_end: usize,
+        batch_start: (usize, usize),
     ) -> bool {
+        if !self
+            .indexed_pours
+            .iter()
+            .any(|p| same_named_net(&p.net, net))
+        {
+            return pad
+                .layers
+                .iter()
+                .any(|l| l != pad_layer && self.cu_layers.iter().any(|cl| cl == l));
+        }
+        let has_other_plane = self.indexed_pours.iter().any(|p| {
+            same_named_net(&p.net, net) && p.layer != pad_layer && self.is_plane_layer(&p.layer)
+        });
         self.indexed_pours.iter().any(|pour| {
-            pour.net == net
-                && pour.layer == pad_layer
-                && pour.islands.iter().any(|ip| ip.contains_pt(pos))
-                && self.cleared_by_pending_obstacles(
-                    pour,
-                    pos,
-                    0,
-                    batch_via_start,
-                    batch_track_start,
-                )
+            same_named_net(&pour.net, net)
+                && pour.layer != pad_layer
+                && pad.layers.iter().any(|l| l == &pour.layer)
+                && pour.islands.iter().any(|ip| {
+                    let require_via = has_other_plane && !self.is_plane_layer(&pour.layer);
+                    self.shape_touches_island(pour, ip, &pad.shape, None, batch_start)
+                        && self.pour_island_reaches_plane(
+                            pour,
+                            ip,
+                            net,
+                            via_end,
+                            batch_start,
+                            require_via,
+                        )
+                })
         })
+    }
+
+    fn pad_already_has_via(
+        &mut self,
+        target: &SmdTarget,
+        copper_end: (usize, usize),
+        batch_start: (usize, usize),
+    ) -> bool {
+        if target.net.is_empty() {
+            return false;
+        }
+        let (via_end, track_end) = copper_end;
+        let mut seen: HashSet<CopperNode> = HashSet::new();
+        let mut queue: VecDeque<CopperNode> = VecDeque::new();
+        let start = CopperNode::Pad(target.pad_idx);
+        seen.insert(start);
+        queue.push_back(start);
+
+        while let Some(node) = queue.pop_front() {
+            let tmp_shape;
+            let (node_shape, node_bbox, seg) = match node {
+                CopperNode::Pad(pi) => {
+                    let Some(pshape) =
+                        pad_shape_on_layer(&self.pads[pi], &self.cu_layers, &target.pad_layer)
+                    else {
+                        continue;
+                    };
+                    let pad = &self.pads[pi];
+                    if pad.kind == PadKind::Tht
+                        && self.tht_pad_reaches_other_layer_plane(
+                            pad,
+                            &target.net,
+                            &target.pad_layer,
+                            via_end,
+                            batch_start,
+                        )
+                    {
+                        return true;
+                    }
+                    (pshape, self.pad_bboxes[pi], None)
+                }
+                CopperNode::Track(ti) => {
+                    let t = &self.board.tracks[ti];
+                    tmp_shape = ResolvedShape::Capsule {
+                        a: t.a,
+                        b: t.b,
+                        radius: t.width / 2,
+                    };
+                    (&tmp_shape, self.track_bboxes[ti], Some((t.a, t.b)))
+                }
+                CopperNode::Via(vi) => {
+                    let v = &self.board.vias[vi];
+                    if self.via_reaches_target_plane(
+                        &target.net,
+                        &target.pad_layer,
+                        v,
+                        via_end,
+                        batch_start,
+                    ) {
+                        return true;
+                    }
+                    tmp_shape = ResolvedShape::Circle {
+                        center: v.pos,
+                        radius: v.diameter / 2,
+                    };
+                    (&tmp_shape, self.via_bboxes[vi], None)
+                }
+            };
+            if self.shape_touches_same_layer_pour(
+                (&target.net, &target.pad_layer),
+                node_shape,
+                seg,
+                via_end,
+                batch_start,
+            ) {
+                return true;
+            }
+
+            let q = node_bbox.expand(2);
+            self.via_grid
+                .query_with(q, &mut self.scratch, &mut self.cands);
+            for &vi in &self.cands {
+                if vi >= via_end
+                    || seen.contains(&CopperNode::Via(vi))
+                    || !self.via_bboxes[vi].intersects(q)
+                {
+                    continue;
+                }
+                let v = &self.board.vias[vi];
+                if !v.locked
+                    || !same_named_net(&v.net, &target.net)
+                    || !v.touches_layer(&target.pad_layer, &self.board.layers)
+                {
+                    continue;
+                }
+                if node_shape.dist_to_circle(v.pos, v.diameter / 2) <= TOUCH_TOL_NM {
+                    let next = CopperNode::Via(vi);
+                    seen.insert(next);
+                    queue.push_back(next);
+                }
+            }
+
+            self.track_grid
+                .query_with(q, &mut self.scratch, &mut self.cands);
+            for &ti in &self.cands {
+                if ti >= track_end
+                    || seen.contains(&CopperNode::Track(ti))
+                    || !self.track_bboxes[ti].intersects(q)
+                {
+                    continue;
+                }
+                let t = &self.board.tracks[ti];
+                if !t.locked || t.layer != target.pad_layer || !same_named_net(&t.net, &target.net)
+                {
+                    continue;
+                }
+                if node_shape.dist_to_capsule(t.a, t.b, t.width / 2) <= TOUCH_TOL_NM {
+                    let next = CopperNode::Track(ti);
+                    seen.insert(next);
+                    queue.push_back(next);
+                }
+            }
+
+            self.pad_grid
+                .query_with(q, &mut self.scratch, &mut self.cands);
+            for &pi in &self.cands {
+                if seen.contains(&CopperNode::Pad(pi)) || !self.pad_bboxes[pi].intersects(q) {
+                    continue;
+                }
+                let pad = &self.pads[pi];
+                if !same_named_net(&pad.net, &target.net) {
+                    continue;
+                }
+                let Some(pshape) = pad_shape_on_layer(pad, &self.cu_layers, &target.pad_layer)
+                else {
+                    continue;
+                };
+                if node_shape.dist_to_shape(pshape) <= TOUCH_TOL_NM {
+                    let next = CopperNode::Pad(pi);
+                    seen.insert(next);
+                    queue.push_back(next);
+                }
+            }
+        }
+        false
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -596,12 +952,11 @@ impl<'a> PowerViaSolver<'a> {
             }
             if pour.islands.iter().any(|ip| {
                 ip.contains_pt(pos) && ip.min_dist_to_boundary_bounded(pos, req_dist_nm) >= req_dist
-            }) && self.cleared_by_pending_obstacles(
+            }) && self.point_cleared_by_pending(
                 pour,
                 pos,
                 req_dist_nm,
-                batch_via_start,
-                batch_track_start,
+                (batch_via_start, batch_track_start),
             ) {
                 return true;
             }
@@ -1248,18 +1603,12 @@ impl<'a> PowerViaSolver<'a> {
         pofv_enabled: bool,
         state: &mut PlaneDropState,
     ) {
-        let via_start = self.board.vias.len();
-        let track_start = self.board.tracks.len();
-        if self.pad_on_same_layer_plane(
-            &target.net,
-            &target.pad_layer,
-            target.center,
-            via_start,
-            track_start,
-        ) || self.pad_already_has_via(target.pad_idx, self.cfg.max_stub_len_nm)
-        {
+        let pre_end = (state.pre_via_end, state.pre_track_end);
+        let batch_start = (self.board.vias.len(), self.board.tracks.len());
+        if self.pad_already_has_via(target, pre_end, batch_start) {
             return;
         }
+        let (via_start, track_start) = batch_start;
 
         let chains = self.candidate_spans_for_target(target);
         let stub_w = self
@@ -1368,15 +1717,10 @@ impl<'a> PowerViaSolver<'a> {
             pofv_count: state.pofv_count,
         };
 
+        let pre_end = (state.pre_via_end, state.pre_track_end);
+        let batch_start = (snap.vias_len, snap.tracks_len);
         for target in batch {
-            if self.pad_on_same_layer_plane(
-                &target.net,
-                &target.pad_layer,
-                target.center,
-                snap.vias_len,
-                snap.tracks_len,
-            ) || self.pad_already_has_via(target.pad_idx, self.cfg.max_stub_len_nm)
-            {
+            if self.pad_already_has_via(target, pre_end, batch_start) {
                 continue;
             }
             let chains = self.candidate_spans_for_target(target);
@@ -1643,13 +1987,21 @@ impl<'a> PowerViaSolver<'a> {
             }
         }
 
+        let total_end = (self.board.vias.len(), self.board.tracks.len());
         let added_here = *thermal_vias_added - prev_thermal;
         if added_here == 0
             && !self.board.vias.iter().any(|v| {
-                same_named_net(&v.net, &target.net)
+                v.locked
+                    && same_named_net(&v.net, &target.net)
                     && self.pads[target.pad_idx].shape.dist_to_point(v.pos) == 0.0
                     && v.touches_layer(&target.pad_layer, &self.board.layers)
-                    && self.via_reaches_target_plane(&target.net, &target.pad_layer, v)
+                    && self.via_reaches_target_plane(
+                        &target.net,
+                        &target.pad_layer,
+                        v,
+                        total_end.0,
+                        total_end,
+                    )
             })
         {
             unresolved.push(UnresolvedPowerPad {
@@ -1826,19 +2178,22 @@ pub(crate) fn solve_power_vias(
         solver.place_thermal_pad(target, &mut drops, &mut unresolved, &mut thermal_vias_added);
     }
 
+    let thermal_unresolved_len = unresolved.len();
     let mut plane_state = PlaneDropState {
         drops,
         unresolved,
         plane_vias_added: 0,
         stubs_added: 0,
         pofv_count: 0,
+        pre_via_end: solver.board.vias.len(),
+        pre_track_end: solver.board.tracks.len(),
     };
     for batch in targets[plane_start..].chunks(PLANE_DROP_BATCH_SIZE) {
         solver.solve_plane_drop_batch(batch, pofv_enabled, &mut plane_state);
     }
 
     let mut drops = plane_state.drops;
-    let unresolved = plane_state.unresolved;
+    let mut unresolved = plane_state.unresolved;
     let mut plane_vias_added = plane_state.plane_vias_added;
     let mut stubs_added = plane_state.stubs_added;
     let pofv_count = plane_state.pofv_count;
@@ -1909,6 +2264,18 @@ pub(crate) fn solve_power_vias(
                     }
                 }
             }
+        }
+    }
+
+    let total_end = (solver.board.vias.len(), solver.board.tracks.len());
+    let pending_plane_unresolved: Vec<_> = unresolved.drain(thermal_unresolved_len..).collect();
+    for u in pending_plane_unresolved {
+        let resolved_now = targets[plane_start..]
+            .iter()
+            .find(|t| t.label == u.pad_label && t.net == u.net)
+            .is_some_and(|t| solver.pad_already_has_via(t, total_end, total_end));
+        if !resolved_now {
+            unresolved.push(u);
         }
     }
 
@@ -2568,5 +2935,49 @@ via_drill_nm = 200000
         );
         assert!(!solver.try_commit_vias(vec![wipe_via], None, false));
         assert!(solver.board.vias.is_empty());
+    }
+
+    #[test]
+    fn shape_touches_island_accepts_grazed_pad_and_edge_overlapping_track() {
+        let mut board = make_smd_board("grazed_touch", 24.0, 14.0, &[]);
+        board.pours.push(PourSpec {
+            name: "GND_F".into(),
+            net: "GND".into(),
+            layer: "F.Cu".into(),
+            outline: vec![
+                Pt::new(mm(10.0), 0),
+                Pt::new(mm(24.0), 0),
+                Pt::new(mm(24.0), mm(14.0)),
+                Pt::new(mm(10.0), mm(14.0)),
+            ],
+            min_width_nm: 200_000,
+            remove_islands: false,
+            ..Default::default()
+        });
+        let cfg = PowerViaOptions::default();
+        let (solver, _) = make_test_solver(&mut board, &cfg);
+        let batch_start = (solver.board.vias.len(), solver.board.tracks.len());
+        // Pending opposite-net via grazes the left side of both shapes without clipping the right side inside GND_F.
+        solver.board.vias.push(test_via("VCC", 8.9, 7.0));
+        let pour = &solver.indexed_pours[0];
+        let ip = &pour.islands[0];
+        let pad_shape = ResolvedShape::RoundRect {
+            corners: [
+                Pt::new(mm(9.2), mm(6.5)),
+                Pt::new(mm(10.2), mm(6.5)),
+                Pt::new(mm(10.2), mm(7.5)),
+                Pt::new(mm(9.2), mm(7.5)),
+            ],
+            radius: 0,
+            bbox: BBoxNm::new(mm(9.2), mm(6.5), mm(10.2), mm(7.5)),
+        };
+        assert!(solver.shape_touches_island(pour, ip, &pad_shape, None, batch_start));
+        let track_seg = (Pt::new(mm(9.9), mm(3.0)), Pt::new(mm(9.9), mm(7.0)));
+        let track_shape = ResolvedShape::Capsule {
+            a: track_seg.0,
+            b: track_seg.1,
+            radius: 200_000,
+        };
+        assert!(solver.shape_touches_island(pour, ip, &track_shape, Some(track_seg), batch_start));
     }
 }
