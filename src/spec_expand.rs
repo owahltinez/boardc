@@ -11,8 +11,8 @@ use crate::ir::{
 use crate::spec::BoardSpec;
 use crate::spec_serde::deserialize_nets;
 use crate::spec_validate::{
-    validate_diff_pairs, validate_height_nm, validate_impedance_rules, validate_net_names,
-    validate_nets,
+    validate_diff_pairs, validate_height_nm, validate_impedance_rules, validate_match_groups,
+    validate_net_names, validate_nets,
 };
 
 const MAX_SUBCIRCUIT_DEPTH: usize = 32;
@@ -296,6 +296,7 @@ fn validate_subcircuits(spec: &BoardSpec) -> Result<(), String> {
         validate_nets(&sub.nets)?;
         validate_diff_pairs(&sub.constraints.diff_pairs)?;
         validate_impedance_rules(&sub.constraints.impedance)?;
+        validate_match_groups(&sub.constraints.match_groups, &sub.placements)?;
         let mut seen_ports = HashSet::with_capacity(sub.ports.len());
         for port in &sub.ports {
             if port.trim().is_empty() || port != port.trim() {
@@ -365,11 +366,23 @@ fn expand_constraints(
             return Err(format!("duplicate match_group name '{mg_name}'"));
         }
         let nets = ctx.nets.resolve_all(&r.nets, eff_prefix, scope_ports)?;
+        let from_refdes = r
+            .from_refdes
+            .as_deref()
+            .map(|rf| resolve_local_ref(sub_name, "match_groups", rf, local_to_final))
+            .transpose()?;
+        let to_refdes = r
+            .to_refdes
+            .iter()
+            .map(|rf| resolve_local_ref(sub_name, "match_groups", rf, local_to_final))
+            .collect::<Result<Vec<_>, _>>()?;
         ctx.out.constraints.match_groups.push(MatchGroupRule {
             name: mg_name,
             nets,
             tolerance_nm: r.tolerance_nm,
             target_nm: r.target_nm,
+            from_refdes,
+            to_refdes,
         });
     }
     for r in &sub_constraints.cap_proximity {

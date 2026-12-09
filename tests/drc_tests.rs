@@ -11,6 +11,7 @@ use boardc::ir::{
     PourSpec, Pt, Side, Track, Via, mm, um,
 };
 use boardc::route::{RouteOptions, route_board_ir};
+use boardc::teardrops::generate_teardrops;
 use boardc::zones::fill_zones;
 
 fn rect_pts(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<Pt> {
@@ -708,6 +709,7 @@ fn constraints_max_length_match_group_cap_proximity_min_vias_bga_shadow() {
                 nets: vec!["D0".into(), "D1".into()],
                 tolerance_nm: mm(1.0),
                 target_nm: None,
+                ..Default::default()
             }],
             cap_proximity: vec![CapProximityRule {
                 cap_refdes: "C1".into(),
@@ -4030,5 +4032,805 @@ max_vias = 0
         hotspots[0].action_hint.starts_with("Reduce vias on "),
         "unexpected action hint: {}",
         hotspots[0].action_hint
+    );
+}
+
+#[test]
+fn flyby_match_group_detects_intermediate_target_skew_despite_matched_totals() {
+    let mut footprints = BTreeMap::new();
+    footprints.insert(
+        "U3".into(),
+        FootprintSpec::Custom {
+            pads: vec![
+                PadDef {
+                    name: "1".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Circle { diameter: mm(0.5) },
+                    pos: Pt::new(0, 0),
+                    rot_deg: 0.0,
+                    drill_nm: None,
+                    drill_size_nm: None,
+                    layers: vec!["F.Cu".into()],
+                    mask_margin_nm: None,
+                    paste_margin_nm: None,
+                },
+                PadDef {
+                    name: "2".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Circle { diameter: mm(0.5) },
+                    pos: Pt::new(0, mm(2.0)),
+                    rot_deg: 0.0,
+                    drill_nm: None,
+                    drill_size_nm: None,
+                    layers: vec!["F.Cu".into()],
+                    mask_margin_nm: None,
+                    paste_margin_nm: None,
+                },
+            ],
+            courtyard: Vec::new(),
+            graphics: Vec::new(),
+            keepouts: Vec::new(),
+            models: Vec::new(),
+            pin_types: Default::default(),
+            pin_names: BTreeMap::new(),
+            height_nm: None,
+        },
+    );
+
+    let mut spec = BoardSpec {
+        name: "flyby_qspi".into(),
+        size_nm: Some([mm(40.0), mm(25.0)]),
+        footprints,
+        placements: vec![
+            Placement {
+                refdes: "U1".into(),
+                footprint: "U3".into(),
+                pos: Pt::new(mm(5.0), mm(10.0)),
+                pin_nets: BTreeMap::from([("1".into(), "D0".into()), ("2".into(), "D1".into())]),
+                ..Default::default()
+            },
+            Placement {
+                refdes: "U2".into(),
+                footprint: "U3".into(),
+                pos: Pt::new(mm(11.75), mm(10.0)),
+                pin_nets: BTreeMap::from([("1".into(), "D0".into()), ("2".into(), "D1".into())]),
+                ..Default::default()
+            },
+            Placement {
+                refdes: "U10".into(),
+                footprint: "U3".into(),
+                pos: Pt::new(mm(25.0), mm(10.0)),
+                pin_nets: BTreeMap::from([("1".into(), "D0".into()), ("2".into(), "D1".into())]),
+                ..Default::default()
+            },
+        ],
+        tracks: vec![
+            // D0 leg 1 passes continuously through U2(11.75,10), then detours to U10(25,10) so total = 27.24 mm.
+            Track {
+                net: "D0".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(5.0), mm(10.0)),
+                b: Pt::new(mm(13.0), mm(10.0)),
+                width: mm(0.15),
+                locked: false,
+            },
+            Track {
+                net: "D0".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(13.0), mm(10.0)),
+                b: Pt::new(mm(13.0), mm(6.38)),
+                width: mm(0.15),
+                locked: false,
+            },
+            Track {
+                net: "D0".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(13.0), mm(6.38)),
+                b: Pt::new(mm(25.0), mm(6.38)),
+                width: mm(0.15),
+                locked: false,
+            },
+            Track {
+                net: "D0".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(25.0), mm(6.38)),
+                b: Pt::new(mm(25.0), mm(10.0)),
+                width: mm(0.15),
+                locked: false,
+            },
+            // D1: U1->U2 = 13.99 mm, U2->U10 = 13.25 mm (total = 27.24 mm).
+            Track {
+                net: "D1".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(5.0), mm(12.0)),
+                b: Pt::new(mm(5.0), mm(15.62)),
+                width: mm(0.15),
+                locked: false,
+            },
+            Track {
+                net: "D1".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(5.0), mm(15.62)),
+                b: Pt::new(mm(11.75), mm(15.62)),
+                width: mm(0.15),
+                locked: false,
+            },
+            Track {
+                net: "D1".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(11.75), mm(15.62)),
+                b: Pt::new(mm(11.75), mm(12.0)),
+                width: mm(0.15),
+                locked: false,
+            },
+            Track {
+                net: "D1".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(11.75), mm(12.0)),
+                b: Pt::new(mm(25.0), mm(12.0)),
+                width: mm(0.15),
+                locked: false,
+            },
+        ],
+        constraints: Constraints {
+            match_groups: vec![MatchGroupRule {
+                name: "QSPI".into(),
+                nets: vec!["D0".into(), "D1".into()],
+                tolerance_nm: mm(4.0),
+                target_nm: None,
+                from_refdes: None,
+                to_refdes: Vec::new(),
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    // Backward-compatible mode (from_refdes = None): total net lengths both equal 27.24 mm -> passes.
+    let board_legacy = BoardIr::from_spec(&spec).unwrap();
+    let legacy_drc = check_board_drc(&board_legacy);
+    assert!(
+        legacy_drc
+            .violations
+            .iter()
+            .all(|v| v.kind != ViolationKind::MatchGroup),
+        "legacy total-length mode should pass: {:?}",
+        legacy_drc.violations
+    );
+
+    // Fly-by mode: U1 -> U2 has 7.24 mm skew (13.99 - 6.75) > 4.0 mm, while U1 -> U10 skew is 0.
+    spec.constraints.match_groups[0].from_refdes = Some("U1".into());
+    spec.constraints.match_groups[0].to_refdes = vec!["U2".into(), "U10".into()];
+    let board_flyby = BoardIr::from_spec(&spec).unwrap();
+    let flyby_drc = check_board_drc(&board_flyby);
+    let mg_viols: Vec<&Violation> = flyby_drc
+        .violations
+        .iter()
+        .filter(|v| v.kind == ViolationKind::MatchGroup)
+        .collect();
+    assert_eq!(
+        mg_viols.len(),
+        1,
+        "expected only U1->U2 violation: {mg_viols:?}"
+    );
+    assert!(mg_viols[0].item_a.contains("U1->U2"), "{:?}", mg_viols[0]);
+    assert!(
+        (mg_viols[0].measured_nm - um(7240.0)).abs() <= 5,
+        "expected ~7.24 mm skew, got {}",
+        mg_viols[0].measured_nm
+    );
+
+    // Fix U1->U2 skew by making D0 U1->U2 leg 11.75 mm (detour before U2) and removing U2->U10 detour.
+    let mut fixed = board_flyby;
+    fixed.tracks = vec![
+        Track {
+            net: "D0".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(5.0), mm(10.0)),
+            b: Pt::new(mm(5.0), mm(7.5)),
+            width: mm(0.15),
+            locked: false,
+        },
+        Track {
+            net: "D0".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(5.0), mm(7.5)),
+            b: Pt::new(mm(11.75), mm(7.5)),
+            width: mm(0.15),
+            locked: false,
+        },
+        Track {
+            net: "D0".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(11.75), mm(7.5)),
+            b: Pt::new(mm(11.75), mm(10.0)),
+            width: mm(0.15),
+            locked: false,
+        },
+        Track {
+            net: "D0".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(11.75), mm(10.0)),
+            b: Pt::new(mm(25.0), mm(10.0)),
+            width: mm(0.15),
+            locked: false,
+        },
+        Track {
+            net: "D1".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(5.0), mm(12.0)),
+            b: Pt::new(mm(5.0), mm(15.62)),
+            width: mm(0.15),
+            locked: false,
+        },
+        Track {
+            net: "D1".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(5.0), mm(15.62)),
+            b: Pt::new(mm(11.75), mm(15.62)),
+            width: mm(0.15),
+            locked: false,
+        },
+        Track {
+            net: "D1".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(11.75), mm(15.62)),
+            b: Pt::new(mm(11.75), mm(12.0)),
+            width: mm(0.15),
+            locked: false,
+        },
+        Track {
+            net: "D1".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(11.75), mm(12.0)),
+            b: Pt::new(mm(25.0), mm(12.0)),
+            width: mm(0.15),
+            locked: false,
+        },
+    ];
+    let pass_drc = check_board_drc(&fixed);
+    assert!(
+        pass_drc
+            .violations
+            .iter()
+            .all(|v| v.kind != ViolationKind::MatchGroup),
+        "expected no MatchGroup violations when U1->U2 and U1->U10 are in tolerance: {:?}",
+        pass_drc.violations
+    );
+}
+
+#[test]
+fn flyby_multilayer_vias_continuous_pad_tjunction_target_and_discovery() {
+    let mut footprints = BTreeMap::new();
+    footprints.insert(
+        "P".into(),
+        single_pad_fp(0.5, PadKind::Smd, vec!["F.Cu"], None),
+    );
+    let mut spec = BoardSpec {
+        name: "flyby_features".into(),
+        size_nm: Some([mm(40.0), mm(30.0)]),
+        footprints,
+        placements: vec![
+            place_pin1("U1", "P", 5.0, 10.0, Side::Top, "D0"),
+            place_pin1("U2", "P", 11.0, 10.0, Side::Top, "D0"),
+            place_pin1("U10", "P", 25.0, 10.0, Side::Top, "D0"),
+            place_pin1("R1", "P", 7.0, 13.0, Side::Top, "D0"),
+        ],
+        tracks: vec![
+            // Continuous D0 track through U2(11,10) plus T-junction stub to R1.
+            Track {
+                net: "D0".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(5.0), mm(10.0)),
+                b: Pt::new(mm(25.0), mm(10.0)),
+                width: mm(0.15),
+                locked: false,
+            },
+            Track {
+                net: "D0".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(7.0), mm(10.0)),
+                b: Pt::new(mm(7.0), mm(13.0)),
+                width: mm(0.15),
+                locked: false,
+            },
+        ],
+        ..Default::default()
+    };
+    // Use 2-pad footprint U2P so D1 shares U1/U2/U10 for auto-discovery.
+    spec.footprints.insert(
+        "U2P".into(),
+        FootprintSpec::Custom {
+            pads: vec![
+                PadDef {
+                    name: "1".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Circle { diameter: mm(0.5) },
+                    pos: Pt::new(0, 0),
+                    rot_deg: 0.0,
+                    drill_nm: None,
+                    drill_size_nm: None,
+                    layers: vec!["F.Cu".into()],
+                    mask_margin_nm: None,
+                    paste_margin_nm: None,
+                },
+                PadDef {
+                    name: "2".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Circle { diameter: mm(0.5) },
+                    pos: Pt::new(0, mm(10.0)),
+                    rot_deg: 0.0,
+                    drill_nm: None,
+                    drill_size_nm: None,
+                    layers: vec!["F.Cu".into()],
+                    mask_margin_nm: None,
+                    paste_margin_nm: None,
+                },
+            ],
+            courtyard: Vec::new(),
+            graphics: Vec::new(),
+            keepouts: Vec::new(),
+            models: Vec::new(),
+            pin_types: Default::default(),
+            pin_names: BTreeMap::new(),
+            height_nm: None,
+        },
+    );
+    spec.placements = vec![
+        Placement {
+            refdes: "U1".into(),
+            footprint: "U2P".into(),
+            pos: Pt::new(mm(5.0), mm(10.0)),
+            pin_nets: BTreeMap::from([("1".into(), "D0".into()), ("2".into(), "D1".into())]),
+            ..Default::default()
+        },
+        Placement {
+            refdes: "U2".into(),
+            footprint: "U2P".into(),
+            pos: Pt::new(mm(11.0), mm(10.0)),
+            pin_nets: BTreeMap::from([("1".into(), "D0".into()), ("2".into(), "D1".into())]),
+            ..Default::default()
+        },
+        Placement {
+            refdes: "U10".into(),
+            footprint: "U2P".into(),
+            pos: Pt::new(mm(25.0), mm(10.0)),
+            pin_nets: BTreeMap::from([("1".into(), "D0".into()), ("2".into(), "D1".into())]),
+            ..Default::default()
+        },
+        // R1 only connects to D0 (1 net), plus U_DISC disconnected on D1 to test graceful handling.
+        place_pin1("R1", "P", 7.0, 13.0, Side::Top, "D0"),
+        place_pin1("U_UNROUTED", "P", 35.0, 10.0, Side::Top, "D0"),
+    ];
+    // Multi-layer D1 via F.Cu -> B.Cu -> F.Cu: U1->U2 = 10 mm, U1->U10 = 24 mm.
+    spec.vias = vec![
+        Via {
+            net: "D1".into(),
+            pos: Pt::new(mm(8.0), mm(20.0)),
+            diameter: mm(0.5),
+            drill: mm(0.25),
+            layers: ("F.Cu".into(), "B.Cu".into()),
+            locked: false,
+            tented: true,
+        },
+        Via {
+            net: "D1".into(),
+            pos: Pt::new(mm(11.0), mm(20.0)),
+            diameter: mm(0.5),
+            drill: mm(0.25),
+            layers: ("F.Cu".into(), "B.Cu".into()),
+            locked: false,
+            tented: true,
+        },
+    ];
+    spec.tracks.extend([
+        Track {
+            net: "D1".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(5.0), mm(20.0)),
+            b: Pt::new(mm(8.0), mm(20.0)),
+            width: mm(0.15),
+            locked: false,
+        },
+        Track {
+            net: "D1".into(),
+            layer: "B.Cu".into(),
+            a: Pt::new(mm(8.0), mm(20.0)),
+            b: Pt::new(mm(8.0), mm(22.0)),
+            width: mm(0.15),
+            locked: false,
+        },
+        Track {
+            net: "D1".into(),
+            layer: "B.Cu".into(),
+            a: Pt::new(mm(8.0), mm(22.0)),
+            b: Pt::new(mm(11.0), mm(22.0)),
+            width: mm(0.15),
+            locked: false,
+        },
+        Track {
+            net: "D1".into(),
+            layer: "B.Cu".into(),
+            a: Pt::new(mm(11.0), mm(22.0)),
+            b: Pt::new(mm(11.0), mm(20.0)),
+            width: mm(0.15),
+            locked: false,
+        },
+        Track {
+            net: "D1".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(11.0), mm(20.0)),
+            b: Pt::new(mm(25.0), mm(20.0)),
+            width: mm(0.15),
+            locked: false,
+        },
+    ]);
+    // Auto-discover shared targets (U2 and U10 at 4 mm skew) while ignoring 1-net R1 and unrouted U_UNROUTED.
+    spec.constraints.match_groups = vec![MatchGroupRule {
+        name: "AUTO_REL".into(),
+        nets: vec!["D0".into(), "D1".into()],
+        tolerance_nm: mm(2.5),
+        target_nm: None,
+        from_refdes: Some("U1".into()),
+        to_refdes: Vec::new(),
+    }];
+    let board_rel = BoardIr::from_spec(&spec).unwrap();
+    let drc_rel = check_board_drc(&board_rel);
+    let rel_viols: Vec<&Violation> = drc_rel
+        .violations
+        .iter()
+        .filter(|v| v.kind == ViolationKind::MatchGroup)
+        .collect();
+    assert_eq!(
+        rel_viols.len(),
+        2,
+        "expected U2 & U10 violations: {rel_viols:?}"
+    );
+    for v in &rel_viols {
+        assert!((v.measured_nm - mm(4.0)).abs() <= 5, "{v:?}");
+    }
+
+    // With target_nm = Some(10 mm), auto-discovers all targets including 1-net R1 (5 mm via T-junction).
+    spec.constraints.match_groups = vec![MatchGroupRule {
+        name: "AUTO_TGT".into(),
+        nets: vec!["D0".into(), "D1".into()],
+        tolerance_nm: mm(1.0),
+        target_nm: Some(mm(10.0)),
+        from_refdes: Some("U1".into()),
+        to_refdes: Vec::new(),
+    }];
+    let board_tgt = BoardIr::from_spec(&spec).unwrap();
+    let drc_tgt = check_board_drc(&board_tgt);
+    let tgt_viols: Vec<&Violation> = drc_tgt
+        .violations
+        .iter()
+        .filter(|v| v.kind == ViolationKind::MatchGroup)
+        .collect();
+    assert!(
+        tgt_viols
+            .iter()
+            .any(|v| v.item_a.contains("U1->R1") && (v.measured_nm - mm(5.0)).abs() <= 5),
+        "expected R1 violation at 5mm via T-junction: {tgt_viols:?}"
+    );
+    assert!(
+        tgt_viols.iter().any(|v| v.item_a.contains("U1->U2")
+            && v.net_a == "D0"
+            && (v.measured_nm - mm(4.0)).abs() <= 5),
+        "expected D0 U1->U2 partial continuous track violation: {tgt_viols:?}"
+    );
+}
+
+#[test]
+fn flyby_match_group_validation_rejects_invalid_refdes() {
+    let mut footprints = BTreeMap::new();
+    footprints.insert(
+        "P".into(),
+        single_pad_fp(0.5, PadKind::Smd, vec!["F.Cu"], None),
+    );
+    let base = BoardSpec {
+        name: "flyby_val".into(),
+        size_nm: Some([mm(20.0), mm(20.0)]),
+        footprints,
+        placements: vec![
+            place_pin1("U1", "P", 5.0, 10.0, Side::Top, "D0"),
+            place_pin1("U2", "P", 15.0, 10.0, Side::Top, "D0"),
+        ],
+        ..Default::default()
+    };
+
+    let cases = [
+        MatchGroupRule {
+            name: "TO_WITHOUT_FROM".into(),
+            nets: vec!["D0".into()],
+            tolerance_nm: mm(1.0),
+            target_nm: None,
+            from_refdes: None,
+            to_refdes: vec!["U2".into()],
+        },
+        MatchGroupRule {
+            name: "EMPTY_FROM".into(),
+            nets: vec!["D0".into()],
+            tolerance_nm: mm(1.0),
+            target_nm: None,
+            from_refdes: Some(" ".into()),
+            to_refdes: Vec::new(),
+        },
+        MatchGroupRule {
+            name: "SELF_TARGET".into(),
+            nets: vec!["D0".into()],
+            tolerance_nm: mm(1.0),
+            target_nm: None,
+            from_refdes: Some("U1".into()),
+            to_refdes: vec!["U1".into()],
+        },
+        MatchGroupRule {
+            name: "UNKNOWN_FROM".into(),
+            nets: vec!["D0".into()],
+            tolerance_nm: mm(1.0),
+            target_nm: None,
+            from_refdes: Some("U99".into()),
+            to_refdes: vec!["U2".into()],
+        },
+        MatchGroupRule {
+            name: "UNKNOWN_TO".into(),
+            nets: vec!["D0".into()],
+            tolerance_nm: mm(1.0),
+            target_nm: None,
+            from_refdes: Some("U1".into()),
+            to_refdes: vec!["U99".into()],
+        },
+    ];
+    for rule in cases {
+        let mut s = base.clone();
+        s.constraints.match_groups = vec![rule];
+        assert!(
+            BoardIr::from_spec(&s).is_err(),
+            "expected validation failure"
+        );
+    }
+
+    // Empty placements with unknown from_refdes must also fail validation.
+    let mut empty_pls = base;
+    empty_pls.placements.clear();
+    empty_pls.constraints.match_groups = vec![MatchGroupRule {
+        name: "EMPTY_PLS".into(),
+        nets: vec!["D0".into()],
+        tolerance_nm: mm(1.0),
+        target_nm: None,
+        from_refdes: Some("U99".into()),
+        to_refdes: Vec::new(),
+    }];
+    assert!(BoardIr::from_spec(&empty_pls).is_err());
+}
+
+#[test]
+fn flyby_short_segments_meander_risers_and_teardrops_preserve_exact_length() {
+    let mut footprints = BTreeMap::new();
+    footprints.insert(
+        "U2P".into(),
+        FootprintSpec::Custom {
+            pads: vec![
+                PadDef {
+                    name: "1".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Circle { diameter: mm(0.8) },
+                    pos: Pt::new(0, 0),
+                    rot_deg: 0.0,
+                    drill_nm: None,
+                    drill_size_nm: None,
+                    layers: vec!["F.Cu".into()],
+                    mask_margin_nm: None,
+                    paste_margin_nm: None,
+                },
+                PadDef {
+                    name: "2".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Circle { diameter: mm(0.8) },
+                    pos: Pt::new(0, mm(4.0)),
+                    rot_deg: 0.0,
+                    drill_nm: None,
+                    drill_size_nm: None,
+                    layers: vec!["F.Cu".into()],
+                    mask_margin_nm: None,
+                    paste_margin_nm: None,
+                },
+            ],
+            courtyard: Vec::new(),
+            graphics: Vec::new(),
+            keepouts: Vec::new(),
+            models: Vec::new(),
+            pin_types: Default::default(),
+            pin_names: BTreeMap::new(),
+            height_nm: None,
+        },
+    );
+
+    // D0: four 150 um collinear segments with 200 um width (0.6 mm total); D1: 150 um meander riser (2.3 mm total).
+    let mut tracks = vec![
+        Track {
+            net: "D0".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(5.0), mm(10.0)),
+            b: Pt::new(mm(5.15), mm(10.0)),
+            width: um(200.0),
+            locked: false,
+        },
+        Track {
+            net: "D0".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(5.15), mm(10.0)),
+            b: Pt::new(mm(5.30), mm(10.0)),
+            width: um(200.0),
+            locked: false,
+        },
+        Track {
+            net: "D0".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(5.30), mm(10.0)),
+            b: Pt::new(mm(5.45), mm(10.0)),
+            width: um(200.0),
+            locked: false,
+        },
+        Track {
+            net: "D0".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(5.45), mm(10.0)),
+            b: Pt::new(mm(5.60), mm(10.0)),
+            width: um(200.0),
+            locked: false,
+        },
+    ];
+    let d1_pts = [
+        Pt::new(mm(5.0), mm(14.0)),
+        Pt::new(mm(5.5), mm(14.0)),
+        Pt::new(mm(5.5), mm(14.15)),
+        Pt::new(mm(6.5), mm(14.15)),
+        Pt::new(mm(6.5), mm(14.0)),
+        Pt::new(mm(7.0), mm(14.0)),
+    ];
+    for w in d1_pts.windows(2) {
+        tracks.push(Track {
+            net: "D1".into(),
+            layer: "F.Cu".into(),
+            a: w[0],
+            b: w[1],
+            width: um(200.0),
+            locked: false,
+        });
+    }
+
+    let spec = BoardSpec {
+        name: "short_seg_meander".into(),
+        size_nm: Some([mm(25.0), mm(25.0)]),
+        footprints: footprints.clone(),
+        placements: vec![
+            Placement {
+                refdes: "U1".into(),
+                footprint: "U2P".into(),
+                pos: Pt::new(mm(5.0), mm(10.0)),
+                pin_nets: BTreeMap::from([("1".into(), "D0".into()), ("2".into(), "D1".into())]),
+                ..Default::default()
+            },
+            Placement {
+                refdes: "U2".into(),
+                footprint: "U2P".into(),
+                pos: Pt::new(mm(5.6), mm(10.0)),
+                pin_nets: BTreeMap::from([("1".into(), "D0".into())]),
+                ..Default::default()
+            },
+            Placement {
+                refdes: "U3".into(),
+                footprint: "U2P".into(),
+                pos: Pt::new(mm(7.0), mm(10.0)),
+                pin_nets: BTreeMap::from([("2".into(), "D1".into())]),
+                ..Default::default()
+            },
+        ],
+        tracks,
+        constraints: Constraints {
+            match_groups: vec![
+                MatchGroupRule {
+                    name: "SHORT".into(),
+                    nets: vec!["D0".into()],
+                    tolerance_nm: um(50.0),
+                    target_nm: Some(mm(2.3)),
+                    from_refdes: Some("U1".into()),
+                    to_refdes: vec!["U2".into()],
+                },
+                MatchGroupRule {
+                    name: "RISER".into(),
+                    nets: vec!["D1".into()],
+                    tolerance_nm: um(50.0),
+                    target_nm: Some(mm(2.3)),
+                    from_refdes: Some("U1".into()),
+                    to_refdes: vec!["U3".into()],
+                },
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let board = BoardIr::from_spec(&spec).unwrap();
+    let drc = check_board_drc(&board);
+    let mg_viols: Vec<&Violation> = drc
+        .violations
+        .iter()
+        .filter(|v| v.kind == ViolationKind::MatchGroup)
+        .collect();
+    assert_eq!(mg_viols.len(), 1, "expected only D0 skew: {mg_viols:?}");
+    assert_eq!(mg_viols[0].net_a, "D0");
+    assert!((mg_viols[0].measured_nm - um(1700.0)).abs() <= 5);
+
+    // Teardrops must not create mid-track teleport shortcuts in fly-by MatchGroup DRC.
+    let mut td_spec = BoardSpec {
+        name: "flyby_teardrop".into(),
+        size_nm: Some([mm(30.0), mm(25.0)]),
+        footprints,
+        placements: vec![
+            Placement {
+                refdes: "U1".into(),
+                footprint: "U2P".into(),
+                pos: Pt::new(mm(5.0), mm(10.0)),
+                pin_nets: BTreeMap::from([("1".into(), "D0".into()), ("2".into(), "D1".into())]),
+                ..Default::default()
+            },
+            Placement {
+                refdes: "U2".into(),
+                footprint: "U2P".into(),
+                pos: Pt::new(mm(15.0), mm(10.0)),
+                pin_nets: BTreeMap::from([("1".into(), "D0".into()), ("2".into(), "D1".into())]),
+                ..Default::default()
+            },
+        ],
+        tracks: vec![
+            Track {
+                net: "D0".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(5.0), mm(10.0)),
+                b: Pt::new(mm(15.0), mm(10.0)),
+                width: um(150.0),
+                locked: false,
+            },
+            Track {
+                net: "D1".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(5.0), mm(14.0)),
+                b: Pt::new(mm(15.0), mm(14.0)),
+                width: um(150.0),
+                locked: false,
+            },
+        ],
+        constraints: Constraints {
+            match_groups: vec![MatchGroupRule {
+                name: "TD_FB".into(),
+                nets: vec!["D0".into(), "D1".into()],
+                tolerance_nm: um(50.0),
+                target_nm: Some(mm(10.0)),
+                from_refdes: Some("U1".into()),
+                to_refdes: vec!["U2".into()],
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    td_spec.teardrops.enabled = true;
+    let mut td_board = BoardIr::from_spec(&td_spec).unwrap();
+    let before = check_board_drc(&td_board);
+    assert!(
+        before
+            .violations
+            .iter()
+            .all(|v| v.kind != ViolationKind::MatchGroup)
+    );
+    generate_teardrops(&mut td_board).unwrap();
+    assert!(!td_board.filled_teardrops.is_empty());
+    let after = check_board_drc(&td_board);
+    assert!(
+        after
+            .violations
+            .iter()
+            .all(|v| v.kind != ViolationKind::MatchGroup),
+        "teardrops changed fly-by MatchGroup DRC: {:?}",
+        after.violations
     );
 }

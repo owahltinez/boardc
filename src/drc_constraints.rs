@@ -1,14 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::drc::{Severity, Violation, ViolationKind};
-use crate::drc_scene::PadItem;
+use crate::drc_flight::{
+    FlightSearchResult, NetFlightGraph, build_board_net_graphs, discover_flyby_targets,
+};
+use crate::drc_scene::{PadItem, collect_pads};
 use crate::drc_voltage::VoltageCtx;
 use crate::electrical::{TraceThermalContext, ipc2152_min_trace_width_nm, resolve_thermal_context};
 use crate::geom::{
     EPS_NM, courtyard_world_polygon, for_each_segment_sample, point_in_polygon,
     point_to_segment_dist, polygon_to_polygon_dist, polygon_violates_clearance,
 };
-use crate::ir::{BBoxNm, BoardIr, CapProximityRule, MinViasRule, Nm, Pt, Track};
+use crate::ir::{BBoxNm, BoardIr, CapProximityRule, MatchGroupRule, MinViasRule, Nm, Pt, Track};
 
 const NON_PASSIVE_DESIGNATORS: &[&str] = &[
     "D", "J", "Q", "U", "P", "S", "K", "F", "Y", "X", "M", "T", "H", "W", "Z", "SW", "TP", "BT",
@@ -224,8 +227,123 @@ pub(crate) fn collect_net_lengths(board: &BoardIr) -> BTreeMap<&str, f64> {
     net_lengths
 }
 
+fn emit_match_group_violations<'a>(
+    rule: &MatchGroupRule,
+    item_a: String,
+    tag: &str,
+    samples: impl Iterator<Item = (&'a str, f64, Pt)>,
+    out: &mut Vec<Violation>,
+) {
+    let mut seen = BTreeSet::new();
+    if let Some(target) = rule.target_nm {
+        for (net, len, pos) in samples {
+            if !seen.insert(net) {
+                continue;
+            }
+            let delta = (len - target as f64).abs();
+            if delta > rule.tolerance_nm as f64 + EPS_NM {
+                let meas = delta.round() as Nm;
+                out.push(Violation {
+                    kind: ViolationKind::MatchGroup,
+                    severity: Severity::Error,
+                    layer: String::new(),
+                    pos_nm: pos,
+                    measured_nm: meas,
+                    required_nm: rule.tolerance_nm,
+                    item_a: item_a.clone(),
+                    item_b: Some(format!("net:{net}")),
+                    net_a: net.to_string(),
+                    net_b: String::new(),
+                    message: format!(
+                        "match group {tag} net {net} skew {meas} nm > tol {} nm",
+                        rule.tolerance_nm
+                    ),
+                });
+            }
+        }
+    } else {
+        let mut min_e = ("", f64::INFINITY, Pt::default());
+        let mut max_e = ("", f64::NEG_INFINITY, Pt::default());
+        let mut count = 0usize;
+        for (net, len, pos) in samples {
+            if !seen.insert(net) {
+                continue;
+            }
+            count += 1;
+            if len < min_e.1 {
+                min_e = (net, len, pos);
+            }
+            if len > max_e.1 {
+                max_e = (net, len, pos);
+            }
+        }
+        if count >= 2 {
+            let skew = max_e.1 - min_e.1;
+            if skew > rule.tolerance_nm as f64 + EPS_NM {
+                let meas = skew.round() as Nm;
+                out.push(Violation {
+                    kind: ViolationKind::MatchGroup,
+                    severity: Severity::Error,
+                    layer: String::new(),
+                    pos_nm: max_e.2,
+                    measured_nm: meas,
+                    required_nm: rule.tolerance_nm,
+                    item_a,
+                    item_b: Some(format!("net:{}..net:{}", min_e.0, max_e.0)),
+                    net_a: max_e.0.to_string(),
+                    net_b: min_e.0.to_string(),
+                    message: format!(
+                        "match group {tag} skew {meas} nm > tol {} nm",
+                        rule.tolerance_nm
+                    ),
+                });
+            }
+        }
+    }
+}
+
+fn check_flyby_match_group<'a>(
+    board: &'a BoardIr,
+    pads: &[PadItem],
+    rule: &'a MatchGroupRule,
+    graphs: &'a HashMap<&'a str, NetFlightGraph>,
+    searches: &mut HashMap<(&'a str, &'a str), Option<FlightSearchResult<'a>>>,
+    out: &mut Vec<Violation>,
+) {
+    let Some(ref src) = rule.from_refdes else {
+        return;
+    };
+    let targets = discover_flyby_targets(board, pads, rule);
+    if targets.is_empty() {
+        return;
+    }
+    let mut query_flight = |net: &'a str, dst: &str| -> Option<(f64, Pt)> {
+        let g = graphs.get(net)?;
+        if !g.has_refdes(src) || !g.has_refdes(dst) {
+            return None;
+        }
+        let search = searches
+            .entry((net, src.as_str()))
+            .or_insert_with(|| g.shortest_paths_from(src));
+        search.as_ref()?.dist_and_pos(dst)
+    };
+
+    for dst in targets {
+        let mut samples = Vec::new();
+        for net in &rule.nets {
+            if let Some((len, pos)) = query_flight(net.as_str(), &dst) {
+                samples.push((net.as_str(), len, pos));
+            }
+        }
+        let item_a = format!("match_group:{}:{src}->{dst}", rule.name);
+        let tag = format!("{} ({src} -> {dst})", rule.name);
+        emit_match_group_violations(rule, item_a, &tag, samples.into_iter(), out);
+    }
+}
+
 fn check_length_constraints(
     board: &BoardIr,
+    pads: &[PadItem],
     net_lengths: &BTreeMap<&str, f64>,
     net_pos: &BTreeMap<&str, Pt>,
     out: &mut Vec<Violation>,
@@ -252,64 +370,35 @@ fn check_length_constraints(
         }
     }
 
+    let flyby_nets: BTreeSet<&str> = board
+        .constraints
+        .match_groups
+        .iter()
+        .filter(|r| r.from_refdes.is_some())
+        .flat_map(|r| r.nets.iter().map(String::as_str))
+        .filter(|n| !board.nets.get(*n).is_some_and(|nd| nd.ignore_route))
+        .collect();
+    let flyby_graphs = build_board_net_graphs(board, pads, &flyby_nets);
+    let mut flyby_searches: HashMap<(&str, &str), Option<FlightSearchResult<'_>>> = HashMap::new();
+
     for rule in &board.constraints.match_groups {
-        if let Some(target) = rule.target_nm {
-            for net in &rule.nets {
-                let len = net_lengths.get(net.as_str()).copied().unwrap_or(0.0);
-                let delta = (len - target as f64).abs();
-                if delta > rule.tolerance_nm as f64 + EPS_NM {
-                    let meas = delta.round() as Nm;
-                    out.push(Violation {
-                        kind: ViolationKind::MatchGroup,
-                        severity: Severity::Error,
-                        layer: String::new(),
-                        pos_nm: net_pos.get(net.as_str()).copied().unwrap_or_default(),
-                        measured_nm: meas,
-                        required_nm: rule.tolerance_nm,
-                        item_a: format!("match_group:{}", rule.name),
-                        item_b: Some(format!("net:{net}")),
-                        net_a: net.clone(),
-                        net_b: String::new(),
-                        message: format!(
-                            "match group {} net {net} skew {meas} nm > tol {} nm",
-                            rule.name, rule.tolerance_nm
-                        ),
-                    });
-                }
-            }
-        } else if rule.nets.len() >= 2 {
-            let mut min_e = ("", f64::INFINITY);
-            let mut max_e = ("", f64::NEG_INFINITY);
-            for net in &rule.nets {
-                let len = net_lengths.get(net.as_str()).copied().unwrap_or(0.0);
-                if len < min_e.1 {
-                    min_e = (net.as_str(), len);
-                }
-                if len > max_e.1 {
-                    max_e = (net.as_str(), len);
-                }
-            }
-            let skew = max_e.1 - min_e.1;
-            if skew > rule.tolerance_nm as f64 + EPS_NM {
-                let meas = skew.round() as Nm;
-                out.push(Violation {
-                    kind: ViolationKind::MatchGroup,
-                    severity: Severity::Error,
-                    layer: String::new(),
-                    pos_nm: net_pos.get(max_e.0).copied().unwrap_or_default(),
-                    measured_nm: meas,
-                    required_nm: rule.tolerance_nm,
-                    item_a: format!("match_group:{}", rule.name),
-                    item_b: Some(format!("net:{}..net:{}", min_e.0, max_e.0)),
-                    net_a: max_e.0.to_string(),
-                    net_b: min_e.0.to_string(),
-                    message: format!(
-                        "match group {} skew {meas} nm > tol {} nm",
-                        rule.name, rule.tolerance_nm
-                    ),
-                });
-            }
+        if rule.from_refdes.is_some() {
+            check_flyby_match_group(board, pads, rule, &flyby_graphs, &mut flyby_searches, out);
+            continue;
         }
+        emit_match_group_violations(
+            rule,
+            format!("match_group:{}", rule.name),
+            &rule.name,
+            rule.nets.iter().map(|net| {
+                (
+                    net.as_str(),
+                    net_lengths.get(net.as_str()).copied().unwrap_or(0.0),
+                    net_pos.get(net.as_str()).copied().unwrap_or_default(),
+                )
+            }),
+            out,
+        );
     }
 
     for rule in &board.constraints.diff_pairs {
@@ -514,8 +603,19 @@ fn check_diff_pair_gaps(board: &BoardIr, out: &mut Vec<Violation>) {
 pub(crate) fn count_length_violations(board: &BoardIr) -> usize {
     let net_lengths = collect_net_lengths(board);
     let net_pos = BTreeMap::new();
+    let pads = if board
+        .constraints
+        .match_groups
+        .iter()
+        .any(|r| r.from_refdes.is_some())
+    {
+        let cu_layers = board.copper_layer_names();
+        collect_pads(board, &cu_layers)
+    } else {
+        Vec::new()
+    };
     let mut out = Vec::new();
-    check_length_constraints(board, &net_lengths, &net_pos, &mut out);
+    check_length_constraints(board, &pads, &net_lengths, &net_pos, &mut out);
     out.len()
 }
 
@@ -579,7 +679,7 @@ pub(crate) fn check_repair_constraints(
     {
         let net_lengths = collect_net_lengths(board);
         let net_pos = collect_net_positions(board, pads);
-        check_length_constraints(board, &net_lengths, &net_pos, out);
+        check_length_constraints(board, pads, &net_lengths, &net_pos, out);
     }
     if !board.constraints.diff_pairs.is_empty() {
         check_diff_pair_gaps(board, out);
@@ -597,7 +697,7 @@ pub(crate) fn check_constraints(board: &BoardIr, pads: &[PadItem], out: &mut Vec
     let net_lengths = collect_net_lengths(board);
     let net_pos = collect_net_positions(board, pads);
 
-    check_length_constraints(board, &net_lengths, &net_pos, out);
+    check_length_constraints(board, pads, &net_lengths, &net_pos, out);
     if !board.constraints.diff_pairs.is_empty() {
         check_diff_pair_gaps(board, out);
     }

@@ -1244,7 +1244,7 @@ pub struct MaxLengthRule {
     pub max_nm: Nm,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MatchGroupRule {
     pub name: String,
@@ -1252,6 +1252,10 @@ pub struct MatchGroupRule {
     pub tolerance_nm: Nm,
     #[serde(default)]
     pub target_nm: Option<Nm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_refdes: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub to_refdes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

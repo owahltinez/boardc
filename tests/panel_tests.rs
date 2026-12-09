@@ -6,8 +6,8 @@ use std::process::Command;
 use boardc::drc::check_board_drc;
 use boardc::fab::{FabOptions, export_fab, render_ipc356};
 use boardc::ir::{
-    BoardIr, BoardSpec, FootprintSpec, ImpedanceRule, LayerDef, LayerKind, NetClass, Placement,
-    PourSpec, Pt, Side, Track, Via, mm,
+    BoardIr, BoardSpec, FootprintSpec, ImpedanceRule, LayerDef, LayerKind, MatchGroupRule,
+    NetClass, Placement, PourSpec, Pt, Side, Track, Via, mm,
 };
 use boardc::panel::{PanelConfig, PanelMode, PanelReport, RailSides, panelize_board};
 use boardc::step::{StepOptions, export_board_step};
@@ -561,4 +561,42 @@ fn panel_roast_regressions_cw_collinear_rails_mousebites_and_impedance() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn panelize_prefixes_flyby_match_group_refdes() {
+    let mut board = sample_routed_board(false, false);
+    board.constraints.match_groups.push(MatchGroupRule {
+        name: "FB".into(),
+        nets: vec!["SIG".into()],
+        tolerance_nm: mm(1.0),
+        target_nm: Some(mm(9.0)),
+        from_refdes: Some("R1".into()),
+        to_refdes: vec!["R2".into()],
+    });
+    let (panel, _) = panelize_board(
+        &board,
+        &PanelConfig {
+            rows: 1,
+            cols: 2,
+            mode: PanelMode::VScore,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(panel.constraints.match_groups.len(), 2);
+    assert_eq!(panel.constraints.match_groups[0].name, "P1_FB");
+    assert_eq!(
+        panel.constraints.match_groups[0].from_refdes.as_deref(),
+        Some("P1_R1")
+    );
+    assert_eq!(panel.constraints.match_groups[0].to_refdes, vec!["P1_R2"]);
+    assert_eq!(panel.constraints.match_groups[1].name, "P2_FB");
+    assert_eq!(
+        panel.constraints.match_groups[1].from_refdes.as_deref(),
+        Some("P2_R1")
+    );
+    assert_eq!(panel.constraints.match_groups[1].to_refdes, vec!["P2_R2"]);
+    let drc = check_board_drc(&panel);
+    assert!(drc.passed, "panel DRC failed: {:?}", drc.violations);
 }

@@ -334,6 +334,7 @@ fn json_and_toml_spec_roundtrip_and_board_ir_io() {
                 nets: vec!["VCC".into(), "GND".into()],
                 tolerance_nm: mm(0.5),
                 target_nm: Some(mm(12.0)),
+                ..Default::default()
             }],
             cap_proximity: vec![CapProximityRule {
                 cap_refdes: "R1".into(),

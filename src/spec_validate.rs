@@ -5,8 +5,8 @@ use std::path::Path;
 use crate::geom::polygon_signed_area_2;
 use crate::ir::{
     BoardIr, DesignRules, DiffPairRule, FootprintDef, Graphic, ImpedanceRule, Keepout, KeepoutKind,
-    Model3d, NetClass, NetDef, Nm, PadDef, PadKind, PinType, Placement, PourSpec, Pt, Stackup,
-    TeardropConfig, ViaStitchSpec,
+    MatchGroupRule, Model3d, NetClass, NetDef, Nm, PadDef, PadKind, PinType, Placement, PourSpec,
+    Pt, Stackup, TeardropConfig, ViaStitchSpec,
 };
 
 pub const MAX_HEIGHT_NM: Nm = 1_000_000_000;
@@ -522,6 +522,57 @@ pub(crate) fn validate_nets(nets: &BTreeMap<String, NetDef>) -> Result<(), Strin
     Ok(())
 }
 
+pub(crate) fn validate_match_groups(
+    rules: &[MatchGroupRule],
+    placements: &[Placement],
+) -> Result<(), String> {
+    let known_refs: HashSet<&str> = if rules.iter().any(|r| r.from_refdes.is_some()) {
+        placements.iter().map(|p| p.refdes.as_str()).collect()
+    } else {
+        HashSet::new()
+    };
+    for r in rules {
+        let Some(ref src) = r.from_refdes else {
+            if !r.to_refdes.is_empty() {
+                return Err(format!(
+                    "match_group '{}' cannot specify to_refdes without from_refdes",
+                    r.name
+                ));
+            }
+            continue;
+        };
+        let src_trimmed = src.trim();
+        if src_trimmed.is_empty() || src_trimmed != src {
+            return Err(format!(
+                "match_group '{}' from_refdes '{}' must be non-empty without leading/trailing whitespace",
+                r.name, src
+            ));
+        }
+        validate_trimmed_list(&format!("match_group '{}' to_refdes", r.name), &r.to_refdes)?;
+        if r.to_refdes.iter().any(|dst| dst == src) {
+            return Err(format!(
+                "match_group '{}' to_refdes cannot contain from_refdes '{}'",
+                r.name, src
+            ));
+        }
+        if !known_refs.contains(src.as_str()) {
+            return Err(format!(
+                "match_group '{}' from_refdes references unknown placement '{}'",
+                r.name, src
+            ));
+        }
+        for dst in &r.to_refdes {
+            if !known_refs.contains(dst.as_str()) {
+                return Err(format!(
+                    "match_group '{}' to_refdes references unknown placement '{}'",
+                    r.name, dst
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_diff_pairs(rules: &[DiffPairRule]) -> Result<(), String> {
     let mut seen_names: HashSet<&str> = HashSet::with_capacity(rules.len());
     let mut seen_nets: HashMap<&str, &str> = HashMap::with_capacity(rules.len() * 2);
@@ -967,6 +1018,8 @@ pub fn validate_board_ir_pins(ir: &BoardIr, path: &Path) -> Result<(), String> {
     validate_net_classes(&ir.net_classes)
         .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
     validate_diff_pairs(&ir.constraints.diff_pairs)
+        .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
+    validate_match_groups(&ir.constraints.match_groups, &ir.placements)
         .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
     validate_impedance_rules(&ir.constraints.impedance)
         .map_err(|e| format!("board IR '{}': {e}", path.display()))?;

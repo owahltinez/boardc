@@ -529,6 +529,7 @@ fn length_constraints_propagate_to_viahop() {
                     nets: vec!["CLK_A".into(), "CLK_B".into()],
                     tolerance_nm: mm(match_tol_mm),
                     target_nm: None,
+                    ..Default::default()
                 }],
                 ..Default::default()
             },
@@ -2727,6 +2728,7 @@ fn diff_pair_current_voltage_and_npth_tuning_match_drc() {
                 nets: vec!["MG_A".into(), "MG_B".into()],
                 tolerance_nm: um(200.0),
                 target_nm: None,
+                ..Default::default()
             }],
             ..Default::default()
         },

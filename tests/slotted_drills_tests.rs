@@ -1633,6 +1633,7 @@ fn diagonal_slot_kicad_precision_place_tune_and_auto_courtyard() {
             nets: vec!["D0".into(), "D1".into()],
             tolerance_nm: mm(0.5),
             target_nm: None,
+            ..Default::default()
         }],
         ..Default::default()
     };

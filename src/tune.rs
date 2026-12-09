@@ -4,9 +4,13 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::drc_constraints::{collect_net_lengths, measure_leg_uncoupled};
+use crate::drc_scene::collect_pads;
 use crate::geom::EPS_NM;
-use crate::ir::{BoardIr, MatchGroupRule, Nm, Track};
+use crate::ir::{BoardIr, MatchGroupRule, Nm, Pt, Track};
 use crate::tune_checks::{SpanContext, TuneScene};
+use crate::tune_flyby::{
+    FlyByState, FlyByTargetGroup, build_flyby_state, rebuild_scene_net_graph, tune_flyby_groups,
+};
 use crate::tune_geom::{find_best_meander_for_span, split_subspans};
 
 /// Options controlling `match_groups` trombone length-matching.
@@ -80,7 +84,7 @@ pub fn validate_tune_targets(board: &BoardIr, targets: &HashSet<String>) -> Resu
     Ok(())
 }
 
-fn net_allowed(board: &BoardIr, net: &str, cfg: &TuneOptions) -> bool {
+pub(crate) fn net_allowed(board: &BoardIr, net: &str, cfg: &TuneOptions) -> bool {
     if board.is_net_ignored(net, &cfg.ignored_nets) {
         return false;
     }
@@ -111,17 +115,15 @@ fn effective_match_groups(board: &BoardIr) -> Vec<MatchGroupRule> {
                 nets: vec![rule.pos_net.clone(), rule.neg_net.clone()],
                 tolerance_nm: tol,
                 target_nm: None,
+                from_refdes: None,
+                to_refdes: Vec::new(),
             });
         }
     }
     groups
 }
 
-fn compute_net_targets(
-    board: &BoardIr,
-    groups: &[MatchGroupRule],
-    lengths: &BTreeMap<String, f64>,
-) -> BTreeMap<String, NetTarget> {
+fn collect_upper_bounds(board: &BoardIr, groups: &[MatchGroupRule]) -> BTreeMap<String, f64> {
     let mut upper_bounds: BTreeMap<String, f64> = BTreeMap::new();
     for rule in &board.constraints.max_lengths {
         for net in &rule.nets {
@@ -142,7 +144,15 @@ fn compute_net_targets(
             }
         }
     }
+    upper_bounds
+}
 
+fn compute_net_targets(
+    groups: &[MatchGroupRule],
+    fixed_bounds: &BTreeMap<String, f64>,
+    lengths: &BTreeMap<String, f64>,
+) -> BTreeMap<String, NetTarget> {
+    let mut upper_bounds = fixed_bounds.clone();
     let mut min_reqs: BTreeMap<String, f64> = BTreeMap::new();
     let mut desireds: BTreeMap<String, f64> = BTreeMap::new();
     for _ in 0..=groups.len() {
@@ -218,16 +228,29 @@ fn compute_net_targets(
     targets
 }
 
-fn tune_single_net(
-    scene: &mut TuneScene<'_>,
-    net: &str,
-    cur_len: &mut f64,
-    target: NetTarget,
-) -> (usize, usize) {
-    let mut meanders_added = 0usize;
-    let mut segs_delta = 0usize;
-    let same_net_clr = scene.board.net_clearance(net).max(1);
-    let mut rem_uncoupled = scene.board.diff_pair_for_net(net).map(|rule| {
+fn ordered_total_targets(
+    board: &BoardIr,
+    cfg: &TuneOptions,
+    total_groups: &[MatchGroupRule],
+    fixed_bounds: &BTreeMap<String, f64>,
+    lengths: &BTreeMap<String, f64>,
+) -> Vec<(String, NetTarget, f64)> {
+    let mut ordered: Vec<(String, NetTarget, f64)> =
+        compute_net_targets(total_groups, fixed_bounds, lengths)
+            .into_iter()
+            .filter(|(net, _)| net_allowed(board, net, cfg))
+            .map(|(net, tgt)| {
+                let cur = lengths.get(&net).copied().unwrap_or(0.0);
+                let deficit = (tgt.desired_target - cur).max(0.0);
+                (net, tgt, deficit)
+            })
+            .collect();
+    ordered.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    ordered
+}
+
+pub(crate) fn diff_pair_uncoupled_budget(scene: &TuneScene<'_>, net: &str) -> Option<f64> {
+    scene.board.diff_pair_for_net(net).map(|rule| {
         let partner_net = if rule.pos_net == net {
             &rule.neg_net
         } else {
@@ -253,7 +276,208 @@ fn tune_single_net(
                 })
             });
         (rule.effective_max_uncoupled_nm() as f64 - used).max(0.0)
-    });
+    })
+}
+
+pub(crate) struct SpanTuneResult {
+    pub(crate) delta: f64,
+    pub(crate) base_span: f64,
+    pub(crate) added_segs: usize,
+}
+
+pub(crate) struct PreparedTrackSpans<'a> {
+    pub(crate) orig_idx: usize,
+    pub(crate) net: &'a str,
+    pub(crate) layer: String,
+    pub(crate) a: Pt,
+    pub(crate) b: Pt,
+    pub(crate) width: Nm,
+    pub(crate) same_net_clr: Nm,
+    pub(crate) step: f64,
+    pub(crate) subspans: Vec<(Pt, Pt, bool)>,
+}
+
+pub(crate) struct SpanTryReq {
+    pub(crate) si: usize,
+    pub(crate) min_needed: f64,
+    pub(crate) want: f64,
+    pub(crate) cap: f64,
+    pub(crate) rem_uncoupled: Option<f64>,
+}
+
+pub(crate) fn prepare_track_spans<'a>(
+    scene: &mut TuneScene<'_>,
+    orig_idx: usize,
+    net: &'a str,
+    same_net_clr: Nm,
+) -> Option<PreparedTrackSpans<'a>> {
+    let t = scene.tracks[orig_idx].as_ref()?;
+    let (layer, a, b, width) = (t.layer.clone(), t.a, t.b, t.width);
+    let step = (width + same_net_clr).max(10_000) as f64;
+    let protected = scene.protected_intervals(orig_idx, net, &layer, a, b, width);
+    let subspans = split_subspans(a, b, &protected);
+    Some(PreparedTrackSpans {
+        orig_idx,
+        net,
+        layer,
+        a,
+        b,
+        width,
+        same_net_clr,
+        step,
+        subspans,
+    })
+}
+
+pub(crate) fn try_meander_span(
+    scene: &mut TuneScene<'_>,
+    track: &PreparedTrackSpans<'_>,
+    req: &SpanTryReq,
+) -> Option<SpanTuneResult> {
+    let (span_a, span_b, meanderable) = track.subspans[req.si];
+    if !meanderable {
+        return None;
+    }
+    let span_len = span_a.dist(span_b);
+    if span_len < 3.0 * track.step {
+        return None;
+    }
+    let pad_lead_a = scene.endpoint_pad_clear_lead(
+        track.net,
+        &track.layer,
+        span_a,
+        track.width,
+        track.same_net_clr,
+        track.step,
+    );
+    let pad_lead_b = scene.endpoint_pad_clear_lead(
+        track.net,
+        &track.layer,
+        span_b,
+        track.width,
+        track.same_net_clr,
+        track.step,
+    );
+    let (lead_a, lead_b) = if pad_lead_a + pad_lead_b + track.step <= span_len {
+        (pad_lead_a, pad_lead_b)
+    } else {
+        (track.step, track.step)
+    };
+    let ctx = SpanContext {
+        orig_idx: track.orig_idx,
+        net: track.net,
+        layer: &track.layer,
+        width: track.width,
+        span_a,
+        span_b,
+        step: track.step,
+        max_uncoupled_budget: req.rem_uncoupled,
+    };
+    let cand = find_best_meander_for_span(
+        scene,
+        &ctx,
+        lead_a,
+        lead_b,
+        req.min_needed,
+        req.want,
+        req.cap,
+    )?;
+
+    let mut replacement = Vec::new();
+    let mut push_seg = |pa, pb| {
+        replacement.push(Track {
+            net: track.net.to_string(),
+            layer: track.layer.clone(),
+            a: pa,
+            b: pb,
+            width: track.width,
+            locked: false,
+        });
+    };
+    for &(pa, pb, _) in &track.subspans[..req.si] {
+        push_seg(pa, pb);
+    }
+    for w in cand.pts.windows(2) {
+        push_seg(w[0], w[1]);
+    }
+    for &(pa, pb, _) in &track.subspans[req.si + 1..] {
+        push_seg(pa, pb);
+    }
+
+    let delta = replacement.iter().map(|t| t.a.dist(t.b)).sum::<f64>() - track.a.dist(track.b);
+    if delta <= 0.0 || delta > req.cap + EPS_NM {
+        return None;
+    }
+    if let Some(rem) = req.rem_uncoupled
+        && cand.base_span + delta > rem + EPS_NM
+    {
+        return None;
+    }
+    let added_segs = replacement.len().saturating_sub(1);
+    scene.commit_replacement(track.orig_idx, replacement);
+    Some(SpanTuneResult {
+        delta,
+        base_span: cand.base_span,
+        added_segs,
+    })
+}
+
+pub(crate) fn sorted_net_track_candidates(scene: &TuneScene<'_>, net: &str) -> Vec<(usize, f64)> {
+    let mut candidates: Vec<(usize, f64)> = scene
+        .tracks_by_net
+        .get(net)
+        .into_iter()
+        .flat_map(|idxs| idxs.iter().copied())
+        .filter_map(|i| {
+            let t = scene.tracks[i].as_ref()?;
+            (!t.locked && t.a != t.b && t.width > 0).then(|| (i, t.a.dist(t.b)))
+        })
+        .collect();
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    candidates
+}
+
+fn try_meander_track(
+    scene: &mut TuneScene<'_>,
+    orig_idx: usize,
+    net: &str,
+    same_net_clr: Nm,
+    target: NetTarget,
+    cur_len: f64,
+    rem_uncoupled: Option<f64>,
+) -> Option<SpanTuneResult> {
+    let min_needed = (target.min_required - cur_len).max(0.0);
+    let want = (target.desired_target - cur_len).max(0.0);
+    let cap = (target.upper_bound - cur_len).max(0.0);
+    if cap <= 1_000.0 || want <= EPS_NM {
+        return None;
+    }
+    let track = prepare_track_spans(scene, orig_idx, net, same_net_clr)?;
+    for si in 0..track.subspans.len() {
+        let req = SpanTryReq {
+            si,
+            min_needed,
+            want,
+            cap,
+            rem_uncoupled,
+        };
+        if let Some(res) = try_meander_span(scene, &track, &req) {
+            return Some(res);
+        }
+    }
+    None
+}
+
+fn tune_single_net(
+    scene: &mut TuneScene<'_>,
+    net: &str,
+    cur_len: &mut f64,
+    target: NetTarget,
+) -> (usize, usize) {
+    let mut meanders_added = 0usize;
+    let mut segs_delta = 0usize;
+    let same_net_clr = scene.board.net_clearance(net).max(1);
+    let mut rem_uncoupled = diff_pair_uncoupled_budget(scene, net);
 
     for _pass in 0..3 {
         if *cur_len >= target.min_required - EPS_NM
@@ -261,18 +485,7 @@ fn tune_single_net(
         {
             break;
         }
-        let mut candidates: Vec<(usize, f64)> = scene
-            .tracks_by_net
-            .get(net)
-            .into_iter()
-            .flat_map(|idxs| idxs.iter().copied())
-            .filter_map(|i| {
-                let t = scene.tracks[i].as_ref()?;
-                (!t.locked && t.a != t.b && t.width > 0).then(|| (i, t.a.dist(t.b)))
-            })
-            .collect();
-        candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
+        let candidates = sorted_net_track_candidates(scene, net);
         let mut progress = 0.0_f64;
         for (orig_idx, _) in candidates {
             if *cur_len >= target.min_required - EPS_NM
@@ -280,95 +493,22 @@ fn tune_single_net(
             {
                 break;
             }
-            let min_needed = (target.min_required - *cur_len).max(0.0);
-            let want = (target.desired_target - *cur_len).max(0.0);
-            let cap = (target.upper_bound - *cur_len).max(0.0);
-            if cap <= 1_000.0 || want <= EPS_NM {
-                break;
-            }
-            let Some(t) = scene.tracks[orig_idx].as_ref() else {
-                continue;
-            };
-            let (layer, a, b, width) = (t.layer.clone(), t.a, t.b, t.width);
-            let step = (width + same_net_clr).max(10_000) as f64;
-            let protected = scene.protected_intervals(orig_idx, net, &layer, a, b, width);
-            let subspans = split_subspans(a, b, &protected);
-
-            for (si, &(span_a, span_b, meanderable)) in subspans.iter().enumerate() {
-                if !meanderable {
-                    continue;
-                }
-                let span_len = span_a.dist(span_b);
-                if span_len < 3.0 * step {
-                    continue;
-                }
-
-                let pad_lead_a =
-                    scene.endpoint_pad_clear_lead(net, &layer, span_a, width, same_net_clr, step);
-                let pad_lead_b =
-                    scene.endpoint_pad_clear_lead(net, &layer, span_b, width, same_net_clr, step);
-                let (lead_a, lead_b) = if pad_lead_a + pad_lead_b + step <= span_len {
-                    (pad_lead_a, pad_lead_b)
-                } else {
-                    (step, step)
-                };
-
-                let ctx = SpanContext {
-                    orig_idx,
-                    net,
-                    layer: &layer,
-                    width,
-                    span_a,
-                    span_b,
-                    step,
-                    max_uncoupled_budget: rem_uncoupled,
-                };
-                let Some(cand) =
-                    find_best_meander_for_span(scene, &ctx, lead_a, lead_b, min_needed, want, cap)
-                else {
-                    continue;
-                };
-
-                let mut replacement = Vec::new();
-                let mut push_seg = |pa, pb| {
-                    replacement.push(Track {
-                        net: net.to_string(),
-                        layer: layer.clone(),
-                        a: pa,
-                        b: pb,
-                        width,
-                        locked: false,
-                    });
-                };
-                for &(pa, pb, _) in &subspans[..si] {
-                    push_seg(pa, pb);
-                }
-                for w in cand.pts.windows(2) {
-                    push_seg(w[0], w[1]);
-                }
-                for &(pa, pb, _) in &subspans[si + 1..] {
-                    push_seg(pa, pb);
-                }
-
-                let delta = replacement.iter().map(|t| t.a.dist(t.b)).sum::<f64>() - a.dist(b);
-                if delta <= 0.0 || *cur_len + delta > target.upper_bound + EPS_NM {
-                    continue;
-                }
-                if let Some(rem) = rem_uncoupled
-                    && cand.base_span + delta > rem + EPS_NM
-                {
-                    continue;
-                }
-                let added_segs = replacement.len().saturating_sub(1);
-                scene.commit_replacement(orig_idx, replacement);
-                *cur_len += delta;
+            if let Some(res) = try_meander_track(
+                scene,
+                orig_idx,
+                net,
+                same_net_clr,
+                target,
+                *cur_len,
+                rem_uncoupled,
+            ) {
+                *cur_len += res.delta;
                 if let Some(ref mut rem) = rem_uncoupled {
-                    *rem = (*rem - (cand.base_span + delta)).max(0.0);
+                    *rem = (*rem - (res.base_span + res.delta)).max(0.0);
                 }
-                progress += delta;
+                progress += res.delta;
                 meanders_added += 1;
-                segs_delta += added_segs;
-                break;
+                segs_delta += res.added_segs;
             }
         }
         if progress <= 1_000.0 {
@@ -399,6 +539,110 @@ fn group_skew_nm(rule_nets: &[String], lengths: &BTreeMap<String, f64>, target: 
     }
 }
 
+struct GroupReportInput<'a> {
+    name: String,
+    nets: &'a [String],
+    target_nm: Option<Nm>,
+    tolerance_nm: Nm,
+    init_map: &'a BTreeMap<String, f64>,
+    final_map: &'a BTreeMap<String, f64>,
+    is_flyby: bool,
+}
+
+fn build_group_report(
+    input: GroupReportInput<'_>,
+    per_net_stats: &BTreeMap<String, (usize, usize)>,
+    all_unmet: &mut BTreeSet<String>,
+) -> TuneGroupReport {
+    let filter_keys = |map: &BTreeMap<String, f64>| -> Vec<String> {
+        if input.is_flyby {
+            input
+                .nets
+                .iter()
+                .filter(|n| map.contains_key(*n))
+                .cloned()
+                .collect()
+        } else {
+            input.nets.to_vec()
+        }
+    };
+    let init_nets = filter_keys(input.init_map);
+    let final_nets = filter_keys(input.final_map);
+    let skew_before = group_skew_nm(&init_nets, input.init_map, input.target_nm);
+    let skew_after = group_skew_nm(&final_nets, input.final_map, input.target_nm);
+    let target_nm = input.target_nm.unwrap_or_else(|| {
+        final_nets
+            .iter()
+            .filter_map(|n| input.final_map.get(n).copied().filter(|&l| l > EPS_NM))
+            .reduce(f64::max)
+            .unwrap_or(0.0)
+            .round() as Nm
+    });
+    let tol = input.tolerance_nm as f64 + EPS_NM;
+    let mut net_reports = Vec::with_capacity(input.nets.len());
+    let mut group_unmet = Vec::new();
+    for net in input.nets {
+        let before = input.init_map.get(net).copied().unwrap_or(0.0);
+        let after_opt = input.final_map.get(net).copied();
+        let after = after_opt.unwrap_or(0.0);
+        let met = if input.is_flyby && after_opt.is_none() {
+            input.target_nm.is_none() && input.nets.len() < 2
+        } else if let Some(t) = input.target_nm {
+            (after - t as f64).abs() <= tol
+        } else if input.nets.len() >= 2 {
+            let positive = input.is_flyby || after > EPS_NM;
+            positive && (target_nm as f64 - after) <= tol
+        } else {
+            true
+        };
+        if !met {
+            group_unmet.push(net.clone());
+            all_unmet.insert(net.clone());
+        }
+        let (added_meanders, added_segments) = per_net_stats.get(net).copied().unwrap_or((0, 0));
+        net_reports.push(TuneNetReport {
+            net: net.clone(),
+            before_nm: before.round() as Nm,
+            after_nm: after.round() as Nm,
+            target_nm,
+            added_meanders,
+            added_segments,
+            met,
+        });
+    }
+    let met = skew_after as f64 <= tol && group_unmet.is_empty();
+    TuneGroupReport {
+        name: input.name,
+        target_nm,
+        tolerance_nm: input.tolerance_nm,
+        skew_before_nm: skew_before,
+        skew_after_nm: skew_after,
+        nets: net_reports,
+        unmet_nets: group_unmet,
+        met,
+    }
+}
+
+fn run_total_pass(
+    scene: &mut TuneScene<'_>,
+    ordered: Vec<(String, NetTarget, f64)>,
+    cur_lengths: &mut BTreeMap<String, f64>,
+    per_net_stats: &mut BTreeMap<String, (usize, usize)>,
+    mut on_tuned: impl FnMut(&TuneScene<'_>, &str),
+) {
+    for (net, tgt, _) in ordered {
+        let mut len = cur_lengths.get(&net).copied().unwrap_or(0.0);
+        let (m, s) = tune_single_net(scene, &net, &mut len, tgt);
+        cur_lengths.insert(net.clone(), len);
+        if m > 0 {
+            let e = per_net_stats.entry(net.clone()).or_insert((0, 0));
+            e.0 += m;
+            e.1 += s;
+            on_tuned(scene, &net);
+        }
+    }
+}
+
 /// Lengthens short nets in `constraints.match_groups` using DRC-clean trombone meanders.
 pub fn tune_match_groups(board: &mut BoardIr, cfg: &TuneOptions) -> TuneReport {
     let t0 = Instant::now();
@@ -407,30 +651,87 @@ pub fn tune_match_groups(board: &mut BoardIr, cfg: &TuneOptions) -> TuneReport {
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
         .collect();
-    let mut ordered: Vec<(String, NetTarget, f64)> =
-        compute_net_targets(board, &effective_groups, &initial_lengths)
-            .into_iter()
-            .filter(|(net, _)| net_allowed(board, net, cfg))
-            .map(|(net, tgt)| {
-                let cur = initial_lengths.get(&net).copied().unwrap_or(0.0);
-                let deficit = (tgt.desired_target - cur).max(0.0);
-                (net, tgt, deficit)
-            })
-            .collect();
-    ordered.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-
+    let total_groups: Vec<MatchGroupRule> = effective_groups
+        .iter()
+        .filter(|r| r.from_refdes.is_none())
+        .cloned()
+        .collect();
+    let has_flyby = effective_groups.iter().any(|r| r.from_refdes.is_some());
+    let max_bounds = collect_upper_bounds(board, &effective_groups);
+    let ordered_total =
+        ordered_total_targets(board, cfg, &total_groups, &max_bounds, &initial_lengths);
     let mut per_net_stats: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-    if !ordered.is_empty() {
-        let cu_layers = board.copper_layer_names();
+    let cu_layers = board.copper_layer_names();
+    let pads = has_flyby.then(|| collect_pads(board, &cu_layers));
+    let mut flyby = pads
+        .as_deref()
+        .map(|p| build_flyby_state(board, p, &effective_groups, cfg));
+    let mut final_flyby_maps: BTreeMap<usize, BTreeMap<String, f64>> = BTreeMap::new();
+
+    let mut new_tracks = None;
+    if !ordered_total.is_empty() || flyby.as_ref().is_some_and(|f| !f.groups.is_empty()) {
+        let mut cur_lengths = initial_lengths.clone();
         let mut scene = TuneScene::new(board, &cu_layers);
-        for (net, tgt, _) in ordered {
-            let mut len = initial_lengths.get(&net).copied().unwrap_or(0.0);
-            let (m, s) = tune_single_net(&mut scene, &net, &mut len, tgt);
-            if m > 0 {
-                per_net_stats.insert(net, (m, s));
+        let sync_flyby = |sc: &TuneScene<'_>, net: &str, fb: &mut Option<FlyByState<'_>>| {
+            if let Some(f) = fb.as_mut()
+                && f.flyby_nets.contains(net)
+            {
+                f.graphs
+                    .insert(net.to_string(), rebuild_scene_net_graph(sc, &f.inputs, net));
+            }
+        };
+        run_total_pass(
+            &mut scene,
+            ordered_total,
+            &mut cur_lengths,
+            &mut per_net_stats,
+            |sc, net| sync_flyby(sc, net, &mut flyby),
+        );
+        if let Some(f) = flyby.as_mut()
+            && !f.groups.is_empty()
+        {
+            tune_flyby_groups(
+                &mut scene,
+                f,
+                cfg,
+                &max_bounds,
+                &mut cur_lengths,
+                &mut per_net_stats,
+            );
+            // Re-run total/diff_pair pass so partner nets catch up after fly-by lengthening.
+            let post = ordered_total_targets(board, cfg, &total_groups, &max_bounds, &cur_lengths);
+            run_total_pass(
+                &mut scene,
+                post,
+                &mut cur_lengths,
+                &mut per_net_stats,
+                |sc, net| {
+                    if f.flyby_nets.contains(net) {
+                        f.graphs
+                            .insert(net.to_string(), rebuild_scene_net_graph(sc, &f.inputs, net));
+                    }
+                },
+            );
+            for (gi, g) in f.groups.iter().enumerate() {
+                let mut f_map = BTreeMap::new();
+                for net in &g.nets {
+                    if let Some(d) = f
+                        .graphs
+                        .get(net.as_str())
+                        .and_then(|gr| gr.shortest_paths_from(&g.src))
+                        .and_then(|sr| sr.dist_to(&g.dst))
+                    {
+                        f_map.insert(net.clone(), d);
+                    }
+                }
+                final_flyby_maps.insert(gi, f_map);
             }
         }
-        board.tracks = scene.into_tracks();
+        new_tracks = Some(scene.into_tracks());
+    }
+    let flyby_groups = flyby.map_or_else(Vec::new, |f| f.groups);
+    if let Some(tracks) = new_tracks {
+        board.tracks = tracks;
     }
 
     let final_lengths: BTreeMap<String, f64> = collect_net_lengths(board)
@@ -438,67 +739,51 @@ pub fn tune_match_groups(board: &mut BoardIr, cfg: &TuneOptions) -> TuneReport {
         .map(|(k, v)| (k.to_string(), v))
         .collect();
 
-    let mut groups = Vec::with_capacity(effective_groups.len());
+    let mut groups = Vec::new();
     let mut all_unmet: BTreeSet<String> = BTreeSet::new();
     let mut all_ok = true;
-
-    for rule in &effective_groups {
-        let skew_before = group_skew_nm(&rule.nets, &initial_lengths, rule.target_nm);
-        let skew_after = group_skew_nm(&rule.nets, &final_lengths, rule.target_nm);
-        let target_nm = if let Some(t) = rule.target_nm {
-            t
+    for (ri, rule) in effective_groups.iter().enumerate() {
+        if rule.from_refdes.is_none() {
+            let rep = build_group_report(
+                GroupReportInput {
+                    name: rule.name.clone(),
+                    nets: &rule.nets,
+                    target_nm: rule.target_nm,
+                    tolerance_nm: rule.tolerance_nm,
+                    init_map: &initial_lengths,
+                    final_map: &final_lengths,
+                    is_flyby: false,
+                },
+                &per_net_stats,
+                &mut all_unmet,
+            );
+            all_ok &= rep.met;
+            groups.push(rep);
         } else {
-            rule.nets
+            let mut matching: Vec<(usize, &FlyByTargetGroup)> = flyby_groups
                 .iter()
-                .filter_map(|n| final_lengths.get(n).copied().filter(|&l| l > EPS_NM))
-                .reduce(f64::max)
-                .unwrap_or(0.0)
-                .round() as Nm
-        };
-
-        let mut net_reports = Vec::with_capacity(rule.nets.len());
-        let mut group_unmet = Vec::new();
-        for net in &rule.nets {
-            let before = initial_lengths.get(net).copied().unwrap_or(0.0);
-            let after = final_lengths.get(net).copied().unwrap_or(0.0);
-            let met = if let Some(t) = rule.target_nm {
-                (after - t as f64).abs() <= rule.tolerance_nm as f64 + EPS_NM
-            } else if rule.nets.len() >= 2 {
-                after > EPS_NM && (target_nm as f64 - after) <= rule.tolerance_nm as f64 + EPS_NM
-            } else {
-                true
-            };
-            if !met {
-                group_unmet.push(net.clone());
-                all_unmet.insert(net.clone());
+                .enumerate()
+                .filter(|(_, g)| g.rule_idx == ri)
+                .collect();
+            matching.sort_by(|a, b| a.1.label.cmp(&b.1.label));
+            for (gi, g) in matching {
+                let rep = build_group_report(
+                    GroupReportInput {
+                        name: g.label.clone(),
+                        nets: &g.nets,
+                        target_nm: g.target_nm,
+                        tolerance_nm: g.tolerance_nm,
+                        init_map: &g.init_lens,
+                        final_map: &final_flyby_maps[&gi],
+                        is_flyby: true,
+                    },
+                    &per_net_stats,
+                    &mut all_unmet,
+                );
+                all_ok &= rep.met;
+                groups.push(rep);
             }
-            let (added_meanders, added_segments) =
-                per_net_stats.get(net).copied().unwrap_or((0, 0));
-            net_reports.push(TuneNetReport {
-                net: net.clone(),
-                before_nm: before.round() as Nm,
-                after_nm: after.round() as Nm,
-                target_nm,
-                added_meanders,
-                added_segments,
-                met,
-            });
         }
-        let group_met =
-            skew_after as f64 <= rule.tolerance_nm as f64 + EPS_NM && group_unmet.is_empty();
-        if !group_met {
-            all_ok = false;
-        }
-        groups.push(TuneGroupReport {
-            name: rule.name.clone(),
-            target_nm,
-            tolerance_nm: rule.tolerance_nm,
-            skew_before_nm: skew_before,
-            skew_after_nm: skew_after,
-            nets: net_reports,
-            unmet_nets: group_unmet,
-            met: group_met,
-        });
     }
 
     TuneReport {

@@ -19,7 +19,7 @@ use crate::spec_validate::{
     check_subcircuit_pin_net_conflicts, finalize_footprint_pins, lower_nets_pin_aliases,
     lower_pin_types, lower_placement_pin_nets, validate_courtyard, validate_diff_pairs,
     validate_graphics, validate_height_nm, validate_impedance_board_refs, validate_impedance_rules,
-    validate_keepouts, validate_models, validate_net_classes, validate_nets,
+    validate_keepouts, validate_match_groups, validate_models, validate_net_classes, validate_nets,
     validate_optional_rule_clearances, validate_pads, validate_pin_types_for_footprint,
     validate_pours, validate_stackup, validate_teardrops, validate_via_spans,
     validate_via_stitching,
@@ -595,6 +595,7 @@ impl BoardIr {
         }
         let mut placements = expanded.placements;
         let mut nets = expanded.nets;
+        validate_match_groups(&expanded.constraints.match_groups, &placements)?;
 
         for p in &mut placements {
             if p.locked && p.unplaced {

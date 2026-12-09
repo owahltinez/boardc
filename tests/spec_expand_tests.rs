@@ -1136,6 +1136,7 @@ SW = ["R1.1"]
         nets: vec!["A".into(), "B".into()],
         tolerance_nm: mm(1.0),
         target_nm: None,
+        ..Default::default()
     });
     mg_top.subcircuits.insert(
         "WithMg".into(),
@@ -1146,6 +1147,7 @@ SW = ["R1.1"]
                     nets: vec!["A".into(), "B".into()],
                     tolerance_nm: mm(1.0),
                     target_nm: None,
+                    ..Default::default()
                 }],
                 ..Default::default()
             },
@@ -1169,6 +1171,7 @@ SW = ["R1.1"]
                     nets: vec!["A".into(), "B".into()],
                     tolerance_nm: mm(1.0),
                     target_nm: None,
+                    ..Default::default()
                 }],
                 ..Default::default()
             },
@@ -1184,6 +1187,7 @@ SW = ["R1.1"]
                     nets: vec!["A".into(), "B".into()],
                     tolerance_nm: mm(1.0),
                     target_nm: None,
+                    ..Default::default()
                 }],
                 ..Default::default()
             },
@@ -1697,6 +1701,63 @@ pos = { x = 20000000, y = 15000000 }
         drc_after.violations
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn subcircuit_expands_flyby_match_group_refdes() {
+    let spec: BoardSpec = toml::from_str(
+        r#"
+name = "flyby_sub"
+size_nm = [40000000, 30000000]
+
+[footprints.PAD]
+kind = "custom"
+pads = [{ name = "1", kind = "smd", shape = { shape = "circle", diameter = 500000 }, pos = { x = 0, y = 0 }, layers = ["F.Cu"] }]
+
+[subcircuits.Bus]
+ports = ["A", "B"]
+
+[[subcircuits.Bus.placements]]
+refdes = "U1"
+footprint = "PAD"
+pos = { x = 0, y = 0 }
+pin_nets = { "1" = "A" }
+
+[[subcircuits.Bus.placements]]
+refdes = "U2"
+footprint = "PAD"
+pos = { x = 5000000, y = 0 }
+pin_nets = { "1" = "A" }
+
+[[subcircuits.Bus.placements]]
+refdes = "U3"
+footprint = "PAD"
+pos = { x = 10000000, y = 0 }
+pin_nets = { "1" = "A" }
+
+[[subcircuits.Bus.constraints.match_groups]]
+name = "FB"
+nets = ["A", "B"]
+tolerance_nm = 500000
+from_refdes = "U1"
+to_refdes = ["U2", "U3"]
+
+[[instances]]
+subcircuit = "Bus"
+prefix = "CH1"
+pos = { x = 5000000, y = 5000000 }
+refdes_map = { U1 = "MCU1" }
+ports = { A = "NET_A", B = "NET_B" }
+"#,
+    )
+    .unwrap();
+    let ir = BoardIr::from_spec(&spec).unwrap();
+    assert_eq!(ir.constraints.match_groups.len(), 1);
+    let mg = &ir.constraints.match_groups[0];
+    assert_eq!(mg.name, "CH1_FB");
+    assert_eq!(mg.nets, vec!["NET_A", "NET_B"]);
+    assert_eq!(mg.from_refdes.as_deref(), Some("MCU1"));
+    assert_eq!(mg.to_refdes, vec!["CH1_U2", "CH1_U3"]);
 }
 
 #[test]

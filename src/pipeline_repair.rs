@@ -1891,6 +1891,7 @@ mask_to_copper_nm = 200000
             nets: vec!["SIG_A".into(), "SIG_B".into()],
             tolerance_nm: mm(0.1),
             target_nm: None,
+            ..Default::default()
         });
         board.constraints.max_vias.push(MaxViasRule {
             nets: vec!["SIG_A".into()],
@@ -2157,6 +2158,7 @@ track_width_nm = 200000
             nets: vec!["SIG_A".into(), "SIG_B".into()],
             tolerance_nm: mm(0.1),
             target_nm: None,
+            ..Default::default()
         });
         let tune_cfg = RouteOptions {
             tune_match_groups: true,

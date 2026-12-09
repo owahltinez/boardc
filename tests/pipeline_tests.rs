@@ -800,6 +800,7 @@ fn repair_defers_match_group_tuning_ignores_plane_opens_and_stops_bounded() {
         nets: vec!["SIG_A".into(), "SIG_B".into()],
         tolerance_nm: mm(0.5),
         target_nm: None,
+        ..Default::default()
     }];
     add_cage_tracks(&mut board, false);
     board.tracks.push(Track {
@@ -1253,6 +1254,7 @@ edge_clearance_nm = 300000
         nets: vec!["SIG_N1".into(), "SIG_P".into()],
         tolerance_nm: mm(0.5),
         target_nm: None,
+        ..Default::default()
     }];
     board.tracks.push(Track {
         net: "SIG_P".into(),
@@ -1743,6 +1745,7 @@ fn repair_max_length_reroutes_corridor_neighbors_to_pass() {
         nets: vec!["SIG_N1".into(), "SIG_P".into()],
         tolerance_nm: mm(0.5),
         target_nm: None,
+        ..Default::default()
     }];
 
     let mut cfg0 = boxed_cfg(0, true);

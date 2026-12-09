@@ -166,6 +166,7 @@ fn qspi_board() -> BoardIr {
                 nets: qspi_nets.iter().map(|s| (*s).into()).collect(),
                 tolerance_nm: 3_000_000,
                 target_nm: None,
+                ..Default::default()
             }],
             ..Default::default()
         },
@@ -240,6 +241,7 @@ fn explicit_target_nm_lengthens_short_net_and_preserves_in_tolerance_net() {
                 nets: vec!["SIG_SHORT".into(), "SIG_OK".into()],
                 tolerance_nm: mm(1.0),
                 target_nm: Some(mm(25.0)),
+                ..Default::default()
             }],
             ..Default::default()
         },
@@ -388,6 +390,7 @@ fn tight_obstacles_flip_side_and_shrink_amplitude_without_drc_violation() {
                 nets: vec!["SIG_A".into(), "SIG_B".into(), "SIG_REF".into()],
                 tolerance_nm: mm(0.5),
                 target_nm: None,
+                ..Default::default()
             }],
             ..Default::default()
         },
@@ -473,12 +476,14 @@ fn max_length_rule_caps_tuning_and_respects_multiple_match_groups() {
                     nets: vec!["NET_CAPPED".into(), "NET_MULTI".into(), "NET_LONG".into()],
                     tolerance_nm: mm(1.0),
                     target_nm: None,
+                    ..Default::default()
                 },
                 MatchGroupRule {
                     name: "G_TIGHT".into(),
                     nets: vec!["NET_MULTI".into()],
                     tolerance_nm: mm(1.0),
                     target_nm: Some(mm(18.0)),
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -549,6 +554,7 @@ fn locked_tracks_preserved_cli_tune_and_full_build_pipeline() {
                 nets: vec!["SIG_LOCKED".into(), "SIG_FREE".into(), "SIG_REF".into()],
                 tolerance_nm: mm(1.0),
                 target_nm: None,
+                ..Default::default()
             }],
             ..Default::default()
         },
@@ -788,6 +794,7 @@ fn interior_contacts_preserve_connectivity_and_zero_open_net() {
                 ],
                 tolerance_nm: mm(1.0),
                 target_nm: None,
+                ..Default::default()
             }],
             ..Default::default()
         },
@@ -863,6 +870,7 @@ fn small_deficit_mid_obstacle_and_short_span_monotone() {
                 nets: vec!["SIG".into(), "REF".into()],
                 tolerance_nm: mm(0.2),
                 target_nm: None,
+                ..Default::default()
             }],
             ..Default::default()
         },
@@ -892,6 +900,7 @@ fn small_deficit_mid_obstacle_and_short_span_monotone() {
                     nets: vec!["SIG".into()],
                     tolerance_nm: tol_nm,
                     target_nm: Some(mm(target_mm)),
+                    ..Default::default()
                 }],
                 ..Default::default()
             },
@@ -942,6 +951,7 @@ fn odd_nm_diagonal_relative_group_stays_one_lobe() {
                 nets: vec!["DIAG".into(), "REF".into()],
                 tolerance_nm: mm(0.5),
                 target_nm: None,
+                ..Default::default()
             }],
             ..Default::default()
         },
@@ -1075,6 +1085,7 @@ fn net_class_filters_and_ignore_route_respected() {
                 ],
                 tolerance_nm: mm(0.5),
                 target_nm: None,
+                ..Default::default()
             }],
             ..Default::default()
         },
@@ -1142,6 +1153,7 @@ fn overlapping_match_groups_converge_cleanly() {
             nets: vec!["A".into(), "B".into()],
             tolerance_nm: mm(0.5),
             target_nm: None,
+            ..Default::default()
         }];
         if with_target {
             groups.push(MatchGroupRule {
@@ -1149,6 +1161,7 @@ fn overlapping_match_groups_converge_cleanly() {
                 nets: vec!["B".into()],
                 tolerance_nm: mm(0.5),
                 target_nm: Some(mm(25.0)),
+                ..Default::default()
             });
         } else {
             add_h_net(&mut placements, &mut tracks, "C", "C", 4.0, 29.0, 6.0, true);
@@ -1157,6 +1170,7 @@ fn overlapping_match_groups_converge_cleanly() {
                 nets: vec!["B".into(), "C".into()],
                 tolerance_nm: mm(0.5),
                 target_nm: None,
+                ..Default::default()
             });
         }
 
@@ -1207,6 +1221,7 @@ fn validation_cutouts_and_prefilled_pours() {
                 nets: vec!["SIG_A".into(), "NO_SUCH_NET".into()],
                 tolerance_nm: mm(0.5),
                 target_nm: None,
+                ..Default::default()
             }],
             ..Default::default()
         },
@@ -1236,6 +1251,7 @@ fn validation_cutouts_and_prefilled_pours() {
                 nets: vec!["SIG_A".into()],
                 tolerance_nm: mm(0.5),
                 target_nm: Some(mm(22.0)),
+                ..Default::default()
             }],
             ..Default::default()
         },
@@ -1363,6 +1379,7 @@ fn tune_match_groups_respects_mask_to_copper() {
                 nets: vec!["CLK_A".into(), "CLK_B".into()],
                 tolerance_nm: mm(0.2),
                 target_nm: None,
+                ..Default::default()
             }],
             ..Default::default()
         },
@@ -1389,4 +1406,480 @@ fn tune_match_groups_respects_mask_to_copper() {
         "routed+tuned board with mask_to_copper_nm must pass DRC: {:?}",
         rdrc.violations
     );
+}
+
+#[test]
+fn tune_flyby_match_group_respects_intermediate_and_downstream_legs() {
+    let mut footprints = BTreeMap::new();
+    footprints.insert(
+        "U2P".into(),
+        FootprintSpec::Custom {
+            pads: vec![
+                PadDef {
+                    name: "1".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Circle { diameter: mm(0.5) },
+                    pos: Pt::new(0, 0),
+                    rot_deg: 0.0,
+                    drill_nm: None,
+                    drill_size_nm: None,
+                    layers: vec!["F.Cu".into()],
+                    mask_margin_nm: None,
+                    paste_margin_nm: None,
+                },
+                PadDef {
+                    name: "2".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Circle { diameter: mm(0.5) },
+                    pos: Pt::new(0, mm(6.0)),
+                    rot_deg: 0.0,
+                    drill_nm: None,
+                    drill_size_nm: None,
+                    layers: vec!["F.Cu".into()],
+                    mask_margin_nm: None,
+                    paste_margin_nm: None,
+                },
+            ],
+            courtyard: Vec::new(),
+            graphics: Vec::new(),
+            keepouts: Vec::new(),
+            models: Vec::new(),
+            pin_types: Default::default(),
+            pin_names: BTreeMap::new(),
+            height_nm: None,
+        },
+    );
+
+    // Case A: U1 -> U2 already matches (10 mm) while U1 -> U10 has skew (D0=16 mm vs D1=22 mm).
+    let mut board_a = BoardIr::from_spec(&BoardSpec {
+        name: "flyby_tune_downstream".into(),
+        size_nm: Some([mm(40.0), mm(30.0)]),
+        footprints: footprints.clone(),
+        placements: vec![
+            Placement {
+                refdes: "U1".into(),
+                footprint: "U2P".into(),
+                pos: Pt::new(mm(4.0), mm(10.0)),
+                locked: true,
+                pin_nets: BTreeMap::from([("1".into(), "D0".into()), ("2".into(), "D1".into())]),
+                ..Default::default()
+            },
+            Placement {
+                refdes: "U2".into(),
+                footprint: "U2P".into(),
+                pos: Pt::new(mm(14.0), mm(10.0)),
+                locked: true,
+                pin_nets: BTreeMap::from([("1".into(), "D0".into()), ("2".into(), "D1".into())]),
+                ..Default::default()
+            },
+            Placement {
+                refdes: "U10".into(),
+                footprint: "U2P".into(),
+                pos: Pt::new(mm(20.0), mm(10.0)),
+                locked: true,
+                pin_nets: BTreeMap::from([("1".into(), "D0".into()), ("2".into(), "D1".into())]),
+                ..Default::default()
+            },
+        ],
+        tracks: vec![
+            Track {
+                net: "D0".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(4.0), mm(10.0)),
+                b: Pt::new(mm(20.0), mm(10.0)),
+                width: mm(0.15),
+                locked: false,
+            },
+            Track {
+                net: "D1".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(4.0), mm(16.0)),
+                b: Pt::new(mm(14.0), mm(16.0)),
+                width: mm(0.15),
+                locked: false,
+            },
+            Track {
+                net: "D1".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(14.0), mm(16.0)),
+                b: Pt::new(mm(14.0), mm(19.0)),
+                width: mm(0.15),
+                locked: false,
+            },
+            Track {
+                net: "D1".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(14.0), mm(19.0)),
+                b: Pt::new(mm(20.0), mm(19.0)),
+                width: mm(0.15),
+                locked: false,
+            },
+            Track {
+                net: "D1".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(20.0), mm(19.0)),
+                b: Pt::new(mm(20.0), mm(16.0)),
+                width: mm(0.15),
+                locked: false,
+            },
+        ],
+        constraints: Constraints {
+            match_groups: vec![MatchGroupRule {
+                name: "QSPI".into(),
+                nets: vec!["D0".into(), "D1".into()],
+                tolerance_nm: mm(0.5),
+                target_nm: None,
+                from_refdes: Some("U1".into()),
+                to_refdes: vec!["U2".into(), "U10".into()],
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+
+    let rep_a = tune_match_groups(&mut board_a, &TuneOptions::default());
+    assert!(rep_a.ok, "expected flyby downstream tune ok: {rep_a:?}");
+    let drc_a = check_board_drc(&board_a);
+    assert!(
+        drc_a.passed,
+        "expected clean DRC after flyby downstream tune: {:?}",
+        drc_a.violations
+    );
+
+    // Case B: U1 -> U2 has skew (D0=6 mm vs D1=12 mm) while U1 -> U10 initially matches (20 mm vs 20 mm).
+    let mut board_b = BoardIr::from_spec(&BoardSpec {
+        name: "flyby_tune_upstream".into(),
+        size_nm: Some([mm(40.0), mm(30.0)]),
+        footprints: footprints.clone(),
+        placements: vec![
+            Placement {
+                refdes: "U1".into(),
+                footprint: "U2P".into(),
+                pos: Pt::new(mm(4.0), mm(10.0)),
+                locked: true,
+                pin_nets: BTreeMap::from([("1".into(), "D0".into()), ("2".into(), "D1".into())]),
+                ..Default::default()
+            },
+            Placement {
+                refdes: "U2".into(),
+                footprint: "U2P".into(),
+                pos: Pt::new(mm(10.0), mm(10.0)),
+                locked: true,
+                pin_nets: BTreeMap::from([("1".into(), "D0".into()), ("2".into(), "D1".into())]),
+                ..Default::default()
+            },
+            Placement {
+                refdes: "U10".into(),
+                footprint: "U2P".into(),
+                pos: Pt::new(mm(18.0), mm(10.0)),
+                locked: true,
+                pin_nets: BTreeMap::from([("1".into(), "D0".into()), ("2".into(), "D1".into())]),
+                ..Default::default()
+            },
+        ],
+        tracks: vec![
+            Track {
+                net: "D0".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(4.0), mm(10.0)),
+                b: Pt::new(mm(10.0), mm(10.0)),
+                width: mm(0.15),
+                locked: false,
+            },
+            Track {
+                net: "D0".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(10.0), mm(10.0)),
+                b: Pt::new(mm(10.0), mm(7.0)),
+                width: mm(0.15),
+                locked: false,
+            },
+            Track {
+                net: "D0".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(10.0), mm(7.0)),
+                b: Pt::new(mm(18.0), mm(7.0)),
+                width: mm(0.15),
+                locked: false,
+            },
+            Track {
+                net: "D0".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(18.0), mm(7.0)),
+                b: Pt::new(mm(18.0), mm(10.0)),
+                width: mm(0.15),
+                locked: false,
+            },
+            Track {
+                net: "D1".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(4.0), mm(16.0)),
+                b: Pt::new(mm(4.0), mm(19.0)),
+                width: mm(0.15),
+                locked: false,
+            },
+            Track {
+                net: "D1".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(4.0), mm(19.0)),
+                b: Pt::new(mm(10.0), mm(19.0)),
+                width: mm(0.15),
+                locked: false,
+            },
+            Track {
+                net: "D1".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(10.0), mm(19.0)),
+                b: Pt::new(mm(10.0), mm(16.0)),
+                width: mm(0.15),
+                locked: false,
+            },
+            Track {
+                net: "D1".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(10.0), mm(16.0)),
+                b: Pt::new(mm(18.0), mm(16.0)),
+                width: mm(0.15),
+                locked: false,
+            },
+        ],
+        constraints: Constraints {
+            match_groups: vec![MatchGroupRule {
+                name: "QSPI".into(),
+                nets: vec!["D0".into(), "D1".into()],
+                tolerance_nm: mm(0.5),
+                target_nm: None,
+                from_refdes: Some("U1".into()),
+                to_refdes: vec!["U2".into(), "U10".into()],
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+
+    let rep_b = tune_match_groups(&mut board_b, &TuneOptions::default());
+    assert!(
+        rep_b.ok,
+        "expected flyby upstream+downstream tune ok: {rep_b:?}"
+    );
+    let d0_meanders: usize = rep_b
+        .groups
+        .iter()
+        .flat_map(|g| &g.nets)
+        .filter(|n| n.net == "D0")
+        .map(|n| n.added_meanders)
+        .max()
+        .unwrap_or(0);
+    let d1_meanders: usize = rep_b
+        .groups
+        .iter()
+        .flat_map(|g| &g.nets)
+        .filter(|n| n.net == "D1")
+        .map(|n| n.added_meanders)
+        .max()
+        .unwrap_or(0);
+    assert!(d0_meanders > 0 && d1_meanders > 0, "{rep_b:?}");
+    let drc_b = check_board_drc(&board_b);
+    assert!(
+        drc_b.passed,
+        "expected clean DRC after flyby upstream+downstream tune: {:?}",
+        drc_b.violations
+    );
+}
+
+#[test]
+fn flyby_overlapping_relative_groups_and_ignore_route_consistent() {
+    let mut footprints = BTreeMap::new();
+    footprints.insert(
+        "U4P".into(),
+        FootprintSpec::Custom {
+            pads: vec![
+                PadDef {
+                    name: "1".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Circle { diameter: mm(0.5) },
+                    pos: Pt::new(0, 0),
+                    rot_deg: 0.0,
+                    drill_nm: None,
+                    drill_size_nm: None,
+                    layers: vec!["F.Cu".into()],
+                    mask_margin_nm: None,
+                    paste_margin_nm: None,
+                },
+                PadDef {
+                    name: "2".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Circle { diameter: mm(0.5) },
+                    pos: Pt::new(0, mm(6.0)),
+                    rot_deg: 0.0,
+                    drill_nm: None,
+                    drill_size_nm: None,
+                    layers: vec!["F.Cu".into()],
+                    mask_margin_nm: None,
+                    paste_margin_nm: None,
+                },
+                PadDef {
+                    name: "3".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Circle { diameter: mm(0.5) },
+                    pos: Pt::new(0, mm(12.0)),
+                    rot_deg: 0.0,
+                    drill_nm: None,
+                    drill_size_nm: None,
+                    layers: vec!["F.Cu".into()],
+                    mask_margin_nm: None,
+                    paste_margin_nm: None,
+                },
+                PadDef {
+                    name: "4".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Circle { diameter: mm(0.5) },
+                    pos: Pt::new(0, mm(18.0)),
+                    rot_deg: 0.0,
+                    drill_nm: None,
+                    drill_size_nm: None,
+                    layers: vec!["F.Cu".into()],
+                    mask_margin_nm: None,
+                    paste_margin_nm: None,
+                },
+            ],
+            courtyard: Vec::new(),
+            graphics: Vec::new(),
+            keepouts: Vec::new(),
+            models: Vec::new(),
+            pin_types: Default::default(),
+            pin_names: BTreeMap::new(),
+            height_nm: None,
+        },
+    );
+
+    let mut board = BoardIr::from_spec(&BoardSpec {
+        name: "flyby_overlap_ign".into(),
+        size_nm: Some([mm(40.0), mm(30.0)]),
+        footprints,
+        placements: vec![
+            Placement {
+                refdes: "U1".into(),
+                footprint: "U4P".into(),
+                pos: Pt::new(mm(4.0), mm(6.0)),
+                locked: true,
+                pin_nets: BTreeMap::from([
+                    ("1".into(), "D0".into()),
+                    ("2".into(), "D1".into()),
+                    ("3".into(), "D2".into()),
+                    ("4".into(), "SIG_IGN".into()),
+                ]),
+                ..Default::default()
+            },
+            Placement {
+                refdes: "U2".into(),
+                footprint: "U4P".into(),
+                pos: Pt::new(mm(18.0), mm(6.0)),
+                locked: true,
+                pin_nets: BTreeMap::from([
+                    ("1".into(), "D0".into()),
+                    ("2".into(), "D1".into()),
+                    ("3".into(), "D2".into()),
+                    ("4".into(), "SIG_IGN".into()),
+                ]),
+                ..Default::default()
+            },
+        ],
+        tracks: vec![
+            Track {
+                net: "D0".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(4.0), mm(6.0)),
+                b: Pt::new(mm(18.0), mm(6.0)),
+                width: mm(0.15),
+                locked: false,
+            },
+            Track {
+                net: "D1".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(4.0), mm(12.0)),
+                b: Pt::new(mm(4.0), mm(13.5)),
+                width: mm(0.15),
+                locked: false,
+            },
+            Track {
+                net: "D1".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(4.0), mm(13.5)),
+                b: Pt::new(mm(18.0), mm(13.5)),
+                width: mm(0.15),
+                locked: false,
+            },
+            Track {
+                net: "D1".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(18.0), mm(13.5)),
+                b: Pt::new(mm(18.0), mm(12.0)),
+                width: mm(0.15),
+                locked: false,
+            },
+            Track {
+                net: "D2".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(4.0), mm(18.0)),
+                b: Pt::new(mm(4.0), mm(21.0)),
+                width: mm(0.15),
+                locked: false,
+            },
+            Track {
+                net: "D2".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(4.0), mm(21.0)),
+                b: Pt::new(mm(18.0), mm(21.0)),
+                width: mm(0.15),
+                locked: false,
+            },
+            Track {
+                net: "D2".into(),
+                layer: "F.Cu".into(),
+                a: Pt::new(mm(18.0), mm(21.0)),
+                b: Pt::new(mm(18.0), mm(18.0)),
+                width: mm(0.15),
+                locked: false,
+            },
+        ],
+        nets: BTreeMap::from([(
+            "SIG_IGN".into(),
+            NetDef {
+                name: "SIG_IGN".into(),
+                ignore_route: true,
+                ..Default::default()
+            },
+        )]),
+        constraints: Constraints {
+            match_groups: vec![
+                MatchGroupRule {
+                    name: "G1".into(),
+                    nets: vec!["D0".into(), "D1".into(), "SIG_IGN".into()],
+                    tolerance_nm: mm(0.5),
+                    target_nm: None,
+                    from_refdes: Some("U1".into()),
+                    to_refdes: vec!["U2".into()],
+                },
+                MatchGroupRule {
+                    name: "G2".into(),
+                    nets: vec!["D1".into(), "D2".into()],
+                    tolerance_nm: mm(0.5),
+                    target_nm: None,
+                    from_refdes: Some("U1".into()),
+                    to_refdes: vec!["U2".into()],
+                },
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+
+    let rep = tune_match_groups(&mut board, &TuneOptions::default());
+    assert!(rep.ok, "expected overlapping relative flyby ok: {rep:?}");
+    let drc = check_board_drc(&board);
+    assert!(drc.passed, "expected clean DRC: {:?}", drc.violations);
 }

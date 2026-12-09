@@ -224,6 +224,8 @@ pub(crate) fn clone_constraints_prefixed(
         let mut c = r.clone();
         c.name = format!("{rp}{}", c.name);
         c.nets = c.nets.iter().map(|n| prefix_net(n, np)).collect();
+        c.from_refdes = c.from_refdes.as_ref().map(|rf| format!("{rp}{rf}"));
+        c.to_refdes = c.to_refdes.iter().map(|rf| format!("{rp}{rf}")).collect();
         dst.match_groups.push(c);
     }
     for r in &src.cap_proximity {
