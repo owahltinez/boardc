@@ -1196,3 +1196,733 @@ fn pour_min_neck_nm_overrides_disables_and_rejects_negative() {
     ir_off.pours[0].min_neck_nm = Some(-10);
     assert!(boardc::spec::validate_board_ir_pins(&ir_off, std::path::Path::new("x")).is_err());
 }
+
+#[test]
+fn narrow_neck_dropped_terminal_picks_pinch_not_rounded_corner_and_names_blockers() {
+    let mut footprints = BTreeMap::new();
+    footprints.insert("THT".into(), single_pad_fp(0.8, PadKind::Tht, vec!["*.Cu"]));
+
+    let mut obs_vias = Vec::new();
+    for (vx, vy) in [
+        (18.275, 31.40),
+        (19.325, 31.40),
+        (18.275, 30.80),
+        (19.325, 30.80),
+        (18.80, 31.925),
+    ] {
+        obs_vias.push(Via {
+            net: "SIG_OBS".into(),
+            pos: Pt::new(mm(vx), mm(vy)),
+            diameter: mm(0.45),
+            drill: mm(0.20),
+            layers: ("F.Cu".into(), "B.Cu".into()),
+            locked: false,
+            tented: true,
+        });
+    }
+    obs_vias.push(Via {
+        net: "GND".into(),
+        pos: Pt::new(mm(18.80), mm(31.40)),
+        diameter: mm(0.28),
+        drill: mm(0.15),
+        layers: ("F.Cu".into(), "B.Cu".into()),
+        locked: false,
+        tented: true,
+    });
+
+    let spec = BoardSpec {
+        name: "roundrect_dropped_terminal".into(),
+        outline: Vec::new(),
+        size_nm: Some([mm(46.0), mm(54.0)]),
+        cutouts: Vec::new(),
+        layers: vec![
+            LayerDef {
+                name: "F.Cu".into(),
+                kind: LayerKind::Signal,
+                side: Some(Side::Top),
+                thickness_nm: None,
+            },
+            LayerDef {
+                name: "In3.Cu".into(),
+                kind: LayerKind::Plane,
+                side: None,
+                thickness_nm: None,
+            },
+            LayerDef {
+                name: "B.Cu".into(),
+                kind: LayerKind::Signal,
+                side: Some(Side::Bottom),
+                thickness_nm: None,
+            },
+        ],
+        footprints,
+        placements: vec![pad_place("J_MAIN", "THT", 35.0, 10.0, "GND")],
+        keepouts: Vec::new(),
+        pours: vec![PourSpec {
+            name: "GND_IN3".into(),
+            net: "GND".into(),
+            layer: "In3.Cu".into(),
+            outline: boardc::geom::roundrect_poly(mm(45.0), mm(53.0), mm(2.0), 8)
+                .into_iter()
+                .map(|p| Pt::new(p.x + mm(23.0), p.y + mm(27.0)))
+                .collect(),
+            priority: 0,
+            clearance_nm: Some(mm(0.15)),
+            min_width_nm: mm(0.15),
+            min_neck_nm: Some(mm(0.45)),
+            thermal_relief: false,
+            thermal_gap_nm: mm(0.20),
+            thermal_spoke_nm: mm(0.25),
+            remove_islands: true,
+        }],
+        tracks: Vec::new(),
+        vias: obs_vias,
+        net_classes: Default::default(),
+        nets: Default::default(),
+        rules: DesignRules {
+            clearance_nm: mm(0.15),
+            hole_clearance_nm: Some(mm(0.15)),
+            ..Default::default()
+        },
+        constraints: Default::default(),
+        graphics: Vec::new(),
+        stackup: Default::default(),
+        ..Default::default()
+    };
+
+    let mut ir = BoardIr::from_spec(&spec).unwrap();
+    let rep = fill_zones(&mut ir);
+    let neck_chokes: Vec<_> = rep
+        .chokes
+        .iter()
+        .filter(|c| c.kind == ChokeKind::NarrowNeck)
+        .collect();
+    assert_eq!(
+        neck_chokes.len(),
+        1,
+        "expected 1 narrow neck: {:?}",
+        rep.chokes
+    );
+    let nc = neck_chokes[0];
+    let inner_via = Pt::new(mm(18.80), mm(31.40));
+    assert!(
+        nc.pos.dist(inner_via) < mm(2.0) as f64,
+        "choke_pos {:?} should be near inner dropped via {:?}, not a pour corner",
+        nc.pos,
+        inner_via
+    );
+    assert!(
+        !nc.blockers.is_empty()
+            && nc
+                .blockers
+                .iter()
+                .any(|b| b.kind == BlockerKind::Via && b.net == "SIG_OBS"),
+        "expected SIG_OBS via blockers, got {:?}",
+        nc.blockers
+    );
+}
+
+#[test]
+fn narrow_neck_deduplicates_terminal_touching_multiple_opened_polygons() {
+    let mut footprints = BTreeMap::new();
+    footprints.insert(
+        "PAD_SQ".into(),
+        single_pad_fp(0.8, PadKind::Smd, vec!["F.Cu", "In1.Cu"]),
+    );
+    footprints.insert(
+        "PAD_SM".into(),
+        single_pad_fp(0.4, PadKind::Smd, vec!["F.Cu", "In1.Cu"]),
+    );
+    footprints.insert(
+        "PAD_WIDE".into(),
+        FootprintSpec::Custom {
+            pads: vec![PadDef {
+                name: "1".into(),
+                kind: PadKind::Smd,
+                shape: PadShape::Rect {
+                    width: mm(1.6),
+                    height: mm(0.4),
+                },
+                pos: Pt::new(0, 0),
+                rot_deg: 0.0,
+                drill_nm: None,
+                drill_size_nm: None,
+                layers: vec!["F.Cu".into(), "In1.Cu".into()],
+                mask_margin_nm: None,
+                paste_margin_nm: None,
+            }],
+            courtyard: Vec::new(),
+            graphics: Vec::new(),
+            keepouts: Vec::new(),
+            models: Vec::new(),
+            pin_types: Default::default(),
+            pin_names: BTreeMap::new(),
+            height_nm: None,
+        },
+    );
+
+    let spec = BoardSpec {
+        name: "dedup_opened_terms".into(),
+        outline: Vec::new(),
+        size_nm: Some([mm(20.0), mm(10.0)]),
+        cutouts: Vec::new(),
+        layers: vec![
+            LayerDef {
+                name: "F.Cu".into(),
+                kind: LayerKind::Signal,
+                side: Some(Side::Top),
+                thickness_nm: None,
+            },
+            LayerDef {
+                name: "In1.Cu".into(),
+                kind: LayerKind::Plane,
+                side: None,
+                thickness_nm: None,
+            },
+        ],
+        footprints,
+        placements: vec![
+            pad_place("T_LEFT", "PAD_SQ", 3.0, 5.0, "GND"),
+            pad_place("T_STRADDLE", "PAD_WIDE", 10.0, 5.0, "GND"),
+            pad_place("T_DROPPED", "PAD_SM", 19.0, 9.7, "GND"),
+        ],
+        keepouts: vec![
+            Keepout {
+                kind: KeepoutKind::Copper,
+                layers: vec!["In1.Cu".into()],
+                poly: rect_pts(9.8, 0.0, 10.2, 4.6),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::Copper,
+                layers: vec!["In1.Cu".into()],
+                poly: rect_pts(9.8, 5.4, 10.2, 10.0),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::Copper,
+                layers: vec!["In1.Cu".into()],
+                poly: rect_pts(16.0, 8.0, 20.0, 9.4),
+                max_height_nm: None,
+            },
+        ],
+        pours: vec![PourSpec {
+            name: "GND_P".into(),
+            net: "GND".into(),
+            layer: "In1.Cu".into(),
+            outline: rect_pts(0.0, 0.0, 20.0, 10.0),
+            priority: 0,
+            clearance_nm: Some(mm(0.2)),
+            min_width_nm: mm(0.2),
+            min_neck_nm: Some(mm(1.0)),
+            thermal_relief: false,
+            thermal_gap_nm: mm(0.25),
+            thermal_spoke_nm: mm(0.3),
+            remove_islands: true,
+        }],
+        tracks: Vec::new(),
+        vias: Vec::new(),
+        net_classes: Default::default(),
+        nets: Default::default(),
+        rules: DesignRules {
+            clearance_nm: mm(0.2),
+            ..Default::default()
+        },
+        constraints: Default::default(),
+        graphics: Vec::new(),
+        stackup: Default::default(),
+        ..Default::default()
+    };
+
+    let mut ir = BoardIr::from_spec(&spec).unwrap();
+    let rep = fill_zones(&mut ir);
+    let neck_chokes: Vec<_> = rep
+        .chokes
+        .iter()
+        .filter(|c| c.kind == ChokeKind::NarrowNeck)
+        .collect();
+    assert_eq!(
+        neck_chokes.len(),
+        1,
+        "expected 1 narrow neck: {:?}",
+        rep.chokes
+    );
+    let nc = neck_chokes[0];
+    let all_labels: Vec<&str> = nc
+        .separated_groups
+        .iter()
+        .flat_map(|g| g.iter().map(String::as_str))
+        .collect();
+    let unique_labels: HashSet<&str> = all_labels.iter().copied().collect();
+    assert_eq!(
+        all_labels.len(),
+        3,
+        "each terminal must appear exactly once across separated_groups: {:?}",
+        nc.separated_groups
+    );
+    assert_eq!(
+        unique_labels.len(),
+        3,
+        "all 3 terminals including T_DROPPED must be present: {:?}",
+        nc.separated_groups
+    );
+    assert!(
+        nc.separated_groups
+            .iter()
+            .any(|g| g.iter().any(|l| l.starts_with("T_DROPPED"))),
+        "dropped terminal T_DROPPED must not be masked: {:?}",
+        nc.separated_groups
+    );
+    assert_eq!(nc.separated_groups.len(), 2, "{:?}", nc.separated_groups);
+    let dropped_pt = Pt::new(mm(19.0), mm(9.7));
+    assert!(
+        nc.pos.dist(dropped_pt) < mm(2.5) as f64,
+        "choke_pos {:?} should localize to T_DROPPED {:?}, not T_STRADDLE gap",
+        nc.pos,
+        dropped_pt
+    );
+    assert!(
+        nc.blockers
+            .iter()
+            .any(|b| b.kind == BlockerKind::Keepout && b.pos.y > mm(7.5)),
+        "expected keepout blocker near T_DROPPED, got {:?}",
+        nc.blockers
+    );
+}
+
+#[test]
+fn narrow_neck_dropped_terminal_not_hijacked_by_zero_terminal_peninsula() {
+    let mut footprints = BTreeMap::new();
+    footprints.insert("THT".into(), single_pad_fp(0.8, PadKind::Tht, vec!["*.Cu"]));
+
+    let mut vias = Vec::new();
+    for (vx, vy) in [
+        (17.50, 14.55),
+        (18.50, 14.55),
+        (17.50, 15.45),
+        (18.50, 15.45),
+        (18.55, 15.00),
+    ] {
+        vias.push(Via {
+            net: "SIG_OBS".into(),
+            pos: Pt::new(mm(vx), mm(vy)),
+            diameter: mm(0.45),
+            drill: mm(0.20),
+            layers: ("F.Cu".into(), "B.Cu".into()),
+            locked: false,
+            tented: true,
+        });
+    }
+    vias.push(Via {
+        net: "GND".into(),
+        pos: Pt::new(mm(18.00), mm(15.00)),
+        diameter: mm(0.28),
+        drill: mm(0.15),
+        layers: ("F.Cu".into(), "B.Cu".into()),
+        locked: false,
+        tented: true,
+    });
+
+    let spec = BoardSpec {
+        name: "zero_term_peninsula".into(),
+        outline: Vec::new(),
+        size_nm: Some([mm(32.0), mm(20.0)]),
+        cutouts: Vec::new(),
+        layers: vec![
+            LayerDef {
+                name: "F.Cu".into(),
+                kind: LayerKind::Signal,
+                side: Some(Side::Top),
+                thickness_nm: None,
+            },
+            LayerDef {
+                name: "In1.Cu".into(),
+                kind: LayerKind::Plane,
+                side: None,
+                thickness_nm: None,
+            },
+            LayerDef {
+                name: "B.Cu".into(),
+                kind: LayerKind::Signal,
+                side: Some(Side::Bottom),
+                thickness_nm: None,
+            },
+        ],
+        footprints,
+        placements: vec![pad_place("J_MAIN", "THT", 5.0, 10.0, "GND")],
+        keepouts: vec![
+            Keepout {
+                kind: KeepoutKind::Copper,
+                layers: vec!["In1.Cu".into()],
+                poly: rect_pts(22.0, 0.0, 23.0, 4.85),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::Copper,
+                layers: vec!["In1.Cu".into()],
+                poly: rect_pts(22.0, 5.15, 23.0, 20.0),
+                max_height_nm: None,
+            },
+        ],
+        pours: vec![PourSpec {
+            name: "GND_IN1".into(),
+            net: "GND".into(),
+            layer: "In1.Cu".into(),
+            outline: rect_pts(1.0, 1.0, 31.0, 19.0),
+            priority: 0,
+            clearance_nm: Some(mm(0.15)),
+            min_width_nm: mm(0.15),
+            min_neck_nm: Some(mm(0.50)),
+            thermal_relief: false,
+            thermal_gap_nm: mm(0.20),
+            thermal_spoke_nm: mm(0.25),
+            remove_islands: true,
+        }],
+        tracks: Vec::new(),
+        vias,
+        net_classes: Default::default(),
+        nets: Default::default(),
+        rules: DesignRules {
+            clearance_nm: mm(0.15),
+            hole_clearance_nm: Some(mm(0.15)),
+            ..Default::default()
+        },
+        constraints: Default::default(),
+        graphics: Vec::new(),
+        stackup: Default::default(),
+        ..Default::default()
+    };
+
+    let mut ir = BoardIr::from_spec(&spec).unwrap();
+    let rep = fill_zones(&mut ir);
+    let neck_chokes: Vec<_> = rep
+        .chokes
+        .iter()
+        .filter(|c| c.kind == ChokeKind::NarrowNeck)
+        .collect();
+    assert_eq!(neck_chokes.len(), 1, "{:?}", rep.chokes);
+    let nc = neck_chokes[0];
+    let inner_via = Pt::new(mm(18.0), mm(15.0));
+    assert!(
+        nc.pos.dist(inner_via) < mm(2.0) as f64,
+        "choke_pos {:?} hijacked away from dropped terminal {:?}",
+        nc.pos,
+        inner_via
+    );
+    assert!(
+        nc.blockers
+            .iter()
+            .any(|b| b.kind == BlockerKind::Via && b.net == "SIG_OBS"),
+        "expected SIG_OBS blockers near dropped terminal, got {:?}",
+        nc.blockers
+    );
+}
+
+#[test]
+fn narrow_neck_select_split_fallback_picks_pinch_not_rounded_corner() {
+    let mut footprints = BTreeMap::new();
+    footprints.insert("THT".into(), single_pad_fp(0.8, PadKind::Tht, vec!["*.Cu"]));
+
+    let outline = boardc::geom::roundrect_poly(mm(28.0), mm(18.0), mm(2.0), 8)
+        .into_iter()
+        .map(|p| Pt::new(p.x + mm(15.0), p.y + mm(10.0)))
+        .collect();
+
+    let spec = BoardSpec {
+        name: "split_fallback_roundrect".into(),
+        outline: Vec::new(),
+        size_nm: Some([mm(30.0), mm(20.0)]),
+        cutouts: Vec::new(),
+        layers: vec![
+            LayerDef {
+                name: "F.Cu".into(),
+                kind: LayerKind::Signal,
+                side: Some(Side::Top),
+                thickness_nm: None,
+            },
+            LayerDef {
+                name: "In1.Cu".into(),
+                kind: LayerKind::Plane,
+                side: None,
+                thickness_nm: None,
+            },
+        ],
+        footprints,
+        placements: vec![pad_place("J_LEFT", "THT", 4.0, 10.0, "GND")],
+        keepouts: vec![
+            Keepout {
+                kind: KeepoutKind::Copper,
+                layers: vec!["In1.Cu".into()],
+                poly: rect_pts(14.5, 0.0, 15.5, 9.85),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::Copper,
+                layers: vec!["In1.Cu".into()],
+                poly: rect_pts(14.5, 10.15, 15.5, 20.0),
+                max_height_nm: None,
+            },
+        ],
+        pours: vec![PourSpec {
+            name: "GND_IN1".into(),
+            net: "GND".into(),
+            layer: "In1.Cu".into(),
+            outline,
+            priority: 0,
+            clearance_nm: Some(mm(0.15)),
+            min_width_nm: mm(0.15),
+            min_neck_nm: Some(mm(0.50)),
+            thermal_relief: false,
+            thermal_gap_nm: mm(0.20),
+            thermal_spoke_nm: mm(0.25),
+            remove_islands: true,
+        }],
+        tracks: Vec::new(),
+        vias: Vec::new(),
+        net_classes: Default::default(),
+        nets: Default::default(),
+        rules: DesignRules {
+            clearance_nm: mm(0.15),
+            ..Default::default()
+        },
+        constraints: Default::default(),
+        graphics: Vec::new(),
+        stackup: Default::default(),
+        ..Default::default()
+    };
+
+    let mut ir = BoardIr::from_spec(&spec).unwrap();
+    let rep = fill_zones(&mut ir);
+    let neck_chokes: Vec<_> = rep
+        .chokes
+        .iter()
+        .filter(|c| c.kind == ChokeKind::NarrowNeck)
+        .collect();
+    assert_eq!(neck_chokes.len(), 1, "{:?}", rep.chokes);
+    let nc = neck_chokes[0];
+    let pinch = Pt::new(mm(15.0), mm(10.0));
+    assert!(
+        nc.pos.dist(pinch) < mm(1.0) as f64,
+        "choke_pos {:?} should land at pinch {:?}, not a rounded corner",
+        nc.pos,
+        pinch
+    );
+    assert!(
+        nc.blockers.iter().any(|b| b.kind == BlockerKind::Keepout),
+        "expected keepout blockers at pinch, got {:?}",
+        nc.blockers
+    );
+}
+
+#[test]
+fn narrow_neck_large_holed_dropped_poly_localizes_to_terminal_not_board_center() {
+    let mut footprints = BTreeMap::new();
+    footprints.insert("THT".into(), single_pad_fp(0.8, PadKind::Tht, vec!["*.Cu"]));
+
+    let spec = BoardSpec {
+        name: "large_holed_dropped_poly".into(),
+        outline: Vec::new(),
+        size_nm: Some([mm(30.0), mm(30.0)]),
+        cutouts: Vec::new(),
+        layers: vec![
+            LayerDef {
+                name: "F.Cu".into(),
+                kind: LayerKind::Signal,
+                side: Some(Side::Top),
+                thickness_nm: None,
+            },
+            LayerDef {
+                name: "In1.Cu".into(),
+                kind: LayerKind::Plane,
+                side: None,
+                thickness_nm: None,
+            },
+            LayerDef {
+                name: "B.Cu".into(),
+                kind: LayerKind::Signal,
+                side: Some(Side::Bottom),
+                thickness_nm: None,
+            },
+        ],
+        footprints,
+        placements: vec![pad_place("J_MAIN", "THT", 4.0, 5.0, "GND")],
+        keepouts: vec![Keepout {
+            kind: KeepoutKind::Copper,
+            layers: vec!["In1.Cu".into()],
+            poly: rect_pts(8.0, 1.35, 28.65, 28.65),
+            max_height_nm: None,
+        }],
+        pours: vec![PourSpec {
+            name: "GND_IN1".into(),
+            net: "GND".into(),
+            layer: "In1.Cu".into(),
+            outline: rect_pts(1.0, 1.0, 29.0, 29.0),
+            priority: 0,
+            clearance_nm: Some(mm(0.15)),
+            min_width_nm: mm(0.15),
+            min_neck_nm: Some(mm(0.50)),
+            thermal_relief: false,
+            thermal_gap_nm: mm(0.20),
+            thermal_spoke_nm: mm(0.25),
+            remove_islands: true,
+        }],
+        tracks: Vec::new(),
+        vias: vec![
+            Via {
+                net: "GND".into(),
+                pos: Pt::new(mm(28.8), mm(20.0)),
+                diameter: mm(0.28),
+                drill: mm(0.15),
+                layers: ("F.Cu".into(), "B.Cu".into()),
+                locked: false,
+                tented: true,
+            },
+            Via {
+                net: "SIG_LOCAL".into(),
+                pos: Pt::new(mm(28.3), mm(20.0)),
+                diameter: mm(0.30),
+                drill: mm(0.15),
+                layers: ("F.Cu".into(), "B.Cu".into()),
+                locked: false,
+                tented: true,
+            },
+        ],
+        net_classes: Default::default(),
+        nets: Default::default(),
+        rules: DesignRules {
+            clearance_nm: mm(0.15),
+            hole_clearance_nm: Some(mm(0.15)),
+            ..Default::default()
+        },
+        constraints: Default::default(),
+        graphics: Vec::new(),
+        stackup: Default::default(),
+        ..Default::default()
+    };
+
+    let mut ir = BoardIr::from_spec(&spec).unwrap();
+    let rep = fill_zones(&mut ir);
+    let neck_chokes: Vec<_> = rep
+        .chokes
+        .iter()
+        .filter(|c| c.kind == ChokeKind::NarrowNeck)
+        .collect();
+    assert_eq!(neck_chokes.len(), 1, "{:?}", rep.chokes);
+    let nc = neck_chokes[0];
+    let drop_via = Pt::new(mm(28.8), mm(20.0));
+    assert!(
+        nc.pos.dist(drop_via) < mm(2.0) as f64,
+        "choke_pos {:?} should localize near dropped via {:?}, not board center",
+        nc.pos,
+        drop_via
+    );
+    assert!(
+        !nc.blockers.is_empty(),
+        "expected local blockers near dropped via, got {:?}",
+        nc.blockers
+    );
+}
+
+#[test]
+fn narrow_neck_single_terminal_eroded_split_finds_pinch_not_terminal() {
+    let mut footprints = BTreeMap::new();
+    footprints.insert("THT".into(), single_pad_fp(0.8, PadKind::Tht, vec!["*.Cu"]));
+
+    let mut vias = Vec::new();
+    for &y in &[0.5, 1.4, 2.3, 3.2, 4.21, 5.79, 6.8, 7.7, 8.6, 9.5] {
+        vias.push(Via {
+            net: "SIG_PINCH".into(),
+            pos: Pt::new(mm(15.0), mm(y)),
+            diameter: mm(0.60),
+            drill: mm(0.20),
+            layers: ("F.Cu".into(), "B.Cu".into()),
+            locked: false,
+            tented: true,
+        });
+    }
+
+    let spec = BoardSpec {
+        name: "single_term_eroded_split".into(),
+        outline: Vec::new(),
+        size_nm: Some([mm(30.0), mm(10.0)]),
+        cutouts: Vec::new(),
+        layers: vec![
+            LayerDef {
+                name: "F.Cu".into(),
+                kind: LayerKind::Signal,
+                side: Some(Side::Top),
+                thickness_nm: None,
+            },
+            LayerDef {
+                name: "In1.Cu".into(),
+                kind: LayerKind::Plane,
+                side: None,
+                thickness_nm: None,
+            },
+            LayerDef {
+                name: "B.Cu".into(),
+                kind: LayerKind::Signal,
+                side: Some(Side::Bottom),
+                thickness_nm: None,
+            },
+        ],
+        footprints,
+        placements: vec![pad_place("J_LEFT", "THT", 3.0, 5.0, "GND")],
+        keepouts: Vec::new(),
+        pours: vec![PourSpec {
+            name: "GND_IN1".into(),
+            net: "GND".into(),
+            layer: "In1.Cu".into(),
+            outline: rect_pts(0.5, 0.5, 29.5, 9.5),
+            priority: 0,
+            clearance_nm: Some(mm(0.20)),
+            min_width_nm: mm(0.15),
+            min_neck_nm: Some(mm(0.65)),
+            thermal_relief: false,
+            thermal_gap_nm: mm(0.20),
+            thermal_spoke_nm: mm(0.25),
+            remove_islands: true,
+        }],
+        tracks: Vec::new(),
+        vias,
+        net_classes: Default::default(),
+        nets: Default::default(),
+        rules: DesignRules {
+            clearance_nm: mm(0.20),
+            hole_clearance_nm: Some(mm(0.20)),
+            ..Default::default()
+        },
+        constraints: Default::default(),
+        graphics: Vec::new(),
+        stackup: Default::default(),
+        ..Default::default()
+    };
+
+    let mut ir = BoardIr::from_spec(&spec).unwrap();
+    let rep = fill_zones(&mut ir);
+    let neck_chokes: Vec<_> = rep
+        .chokes
+        .iter()
+        .filter(|c| c.kind == ChokeKind::NarrowNeck)
+        .collect();
+    assert_eq!(neck_chokes.len(), 1, "{:?}", rep.chokes);
+    let nc = neck_chokes[0];
+    let pinch = Pt::new(mm(15.0), mm(5.0));
+    assert!(
+        nc.pos.dist(pinch) < mm(1.0) as f64,
+        "choke_pos {:?} should land at eroded pinch {:?}, not near J_LEFT",
+        nc.pos,
+        pinch
+    );
+    let blocker_ys: Vec<i64> = nc
+        .blockers
+        .iter()
+        .filter(|b| b.kind == BlockerKind::Via && b.net == "SIG_PINCH")
+        .map(|b| b.pos.y)
+        .collect();
+    assert!(
+        blocker_ys.contains(&mm(4.21)) && blocker_ys.contains(&mm(5.79)),
+        "expected pinching vias at y=4.21 and y=5.79 in {:?}",
+        nc.blockers
+    );
+}
