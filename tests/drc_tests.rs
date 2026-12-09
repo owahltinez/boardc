@@ -5067,3 +5067,98 @@ fn issue84_pofv_nsmd_pad_copper_overhang_flagged_and_smd_defined_exempt() {
         rep_smd_def.violations
     );
 }
+
+#[test]
+fn courtyard_overlap_reports_depth_and_span_distinct_from_clearance_shortfall() {
+    let rect_2x1 = rect_pts(-1.0, -0.5, 1.0, 0.5);
+    let make_board = |pls: &[(&str, f64, f64)], cy_clr: Nm| -> BoardIr {
+        let mut board = base_board();
+        board.rules.courtyard_clearance_nm = cy_clr;
+        board
+            .footprints
+            .insert("R".into(), custom_fp("R", vec![], rect_2x1.clone(), vec![]));
+        for &(refdes, x, y) in pls {
+            board
+                .placements
+                .push(place_pin1(refdes, "R", x, y, Side::Top, ""));
+        }
+        board
+    };
+    fn cy_viols(viols: &[Violation]) -> Vec<&Violation> {
+        viols
+            .iter()
+            .filter(|v| v.kind == ViolationKind::CourtyardOverlap)
+            .collect()
+    }
+
+    // Overlap with cy_clr == 0 in both DRC and preflight.
+    let b_zero = make_board(&[("U1", 10.0, 10.0), ("U2", 11.8, 10.0)], 0);
+    let expected_zero = "courtyard U1 overlaps U2 by 200000 nm (overlap span 200000 x 1000000 nm)";
+    let drc_zero = check_board_drc(&b_zero);
+    let dv = cy_viols(&drc_zero.violations);
+    assert_eq!(dv.len(), 1, "{dv:?}");
+    assert_eq!(dv[0].measured_nm, -200_000);
+    assert_eq!(dv[0].required_nm, 0);
+    assert_eq!(dv[0].message, expected_zero);
+
+    let pre_zero = boardc::preflight::run_preflight(&b_zero, &HashSet::new()).unwrap();
+    assert!(!pre_zero.ok);
+    let pv = cy_viols(&pre_zero.layout_violations);
+    assert_eq!(pv.len(), 1, "{pv:?}");
+    assert_eq!(pv[0].measured_nm, -200_000);
+    assert_eq!(pv[0].required_nm, 0);
+    assert_eq!(pv[0].message, expected_zero);
+
+    // Overlap with cy_clr > 0 includes required clearance suffix.
+    let b_ov_clr = make_board(&[("U1", 10.0, 10.0), ("U2", 11.8, 10.0)], 150_000);
+    let drc_ov_clr = check_board_drc(&b_ov_clr);
+    let ovc = cy_viols(&drc_ov_clr.violations);
+    assert_eq!(ovc.len(), 1, "{ovc:?}");
+    assert_eq!(ovc[0].measured_nm, -200_000);
+    assert_eq!(ovc[0].required_nm, 150_000);
+    assert_eq!(
+        ovc[0].message,
+        "courtyard U1 overlaps U2 by 200000 nm (overlap span 200000 x 1000000 nm; required clearance 150000 nm)"
+    );
+
+    // Non-overlapping clearance shortfall with cy_clr > 0.
+    let b_near = make_board(&[("U1", 10.0, 10.0), ("U2", 12.05, 10.0)], 150_000);
+    let drc_near = check_board_drc(&b_near);
+    let nv = cy_viols(&drc_near.violations);
+    assert_eq!(nv.len(), 1, "{nv:?}");
+    assert_eq!(nv[0].measured_nm, 50_000);
+    assert_eq!(nv[0].required_nm, 150_000);
+    assert_eq!(
+        nv[0].message,
+        "courtyard U1 too close to U2 (50000 nm < 150000 nm)"
+    );
+
+    // Edge-touching with cy_clr > 0 reports 0 nm clearance; with cy_clr == 0 emits none.
+    let b_touch_clr = make_board(&[("U1", 10.0, 10.0), ("U2", 12.0, 10.0)], 150_000);
+    let drc_tc = check_board_drc(&b_touch_clr);
+    let tcv = cy_viols(&drc_tc.violations);
+    assert_eq!(tcv.len(), 1, "{tcv:?}");
+    assert_eq!(tcv[0].measured_nm, 0);
+    assert_eq!(tcv[0].required_nm, 150_000);
+    assert_eq!(
+        tcv[0].message,
+        "courtyard U1 too close to U2 (0 nm < 150000 nm)"
+    );
+
+    let b_touch_zero = make_board(
+        &[("U1", 10.0, 10.0), ("U2", 12.0, 10.0), ("U3", 12.0, 11.0)],
+        0,
+    );
+    assert!(cy_viols(&check_board_drc(&b_touch_zero).violations).is_empty());
+    let pre_tz = boardc::preflight::run_preflight(&b_touch_zero, &HashSet::new()).unwrap();
+    assert!(cy_viols(&pre_tz.layout_violations).is_empty());
+
+    // Negative courtyard_clearance_nm is clamped to 0 so overlaps are still caught cleanly.
+    let b_neg = make_board(&[("U1", 10.0, 10.0), ("U2", 11.8, 10.0)], -500_000);
+    let drc_neg = check_board_drc(&b_neg);
+    let negv = cy_viols(&drc_neg.violations);
+    assert_eq!(negv.len(), 1, "{negv:?}");
+    assert_eq!(negv[0].measured_nm, -200_000);
+    assert_eq!(negv[0].required_nm, 0);
+    assert_eq!(negv[0].message, expected_zero);
+}

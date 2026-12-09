@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use clipper2_rust::{FillRule, Paths64, intersect_64};
+use clipper2_rust::{FillRule, Path64, Paths64, intersect_64};
 
 pub use crate::shapes::{
     ResolvedShape, capsule_poly, circle_poly, courtyard_world_polygon, oval_poly,
@@ -666,20 +666,99 @@ pub(crate) fn segment_pair_midpoint(a1: Pt, a2: Pt, b1: Pt, b2: Pt) -> Pt {
     p.midpoint(q)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PolygonOverlap {
+    pub(crate) depth_nm: Nm,
+    pub(crate) span_x_nm: Nm,
+    pub(crate) span_y_nm: Nm,
+}
+
+fn ccw_path64(pts: &[Pt]) -> Path64 {
+    let mut path = pts_to_path64(pts);
+    if polygon_signed_area_2(pts) < 0 {
+        path.reverse();
+    }
+    path
+}
+
+fn polys_intersect_ccw(a: &[Pt], b: &[Pt]) -> Paths64 {
+    intersect_64(
+        &vec![ccw_path64(a)],
+        &vec![ccw_path64(b)],
+        FillRule::NonZero,
+    )
+}
+
+fn poly_min_width(pts: &[Pt]) -> f64 {
+    let n = pts.len();
+    if n < 3 {
+        return f64::INFINITY;
+    }
+    let origin = pts[0];
+    let mut min_w = f64::INFINITY;
+    for i in 0..n {
+        let (p, q) = (pts[i], pts[(i + 1) % n]);
+        let (dx, dy) = ((q.x - p.x) as f64, (q.y - p.y) as f64);
+        let len = dx.hypot(dy);
+        if len == 0.0 {
+            continue;
+        }
+        let (nx, ny) = (dy / len, -dx / len);
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &v in pts {
+            let t = (v.x - origin.x) as f64 * nx + (v.y - origin.y) as f64 * ny;
+            lo = lo.min(t);
+            hi = hi.max(t);
+        }
+        min_w = min_w.min(hi - lo);
+    }
+    min_w
+}
+
+pub(crate) fn polygon_overlap_metrics(a: &[Pt], b: &[Pt]) -> Option<PolygonOverlap> {
+    if a.len() < 3 || b.len() < 3 {
+        return None;
+    }
+    let res = polys_intersect_ccw(a, b);
+    let mut bbox: Option<BBoxNm> = None;
+    let mut depth_nm: Nm = 0;
+    for path in &res {
+        if path.len() < 3 {
+            continue;
+        }
+        let pts = path64_to_pts(path);
+        if polygon_signed_area_2(&pts) <= 0 {
+            continue;
+        }
+        let pb = BBoxNm::from_pts(&pts);
+        bbox = Some(match bbox {
+            Some(acc) => acc.union(pb),
+            None => pb,
+        });
+        let w = poly_min_width(&pts);
+        let comp_depth = if w.is_finite() {
+            (w.round() as Nm).max(1)
+        } else {
+            pb.width().min(pb.height()).max(1)
+        };
+        depth_nm = depth_nm.max(comp_depth);
+    }
+    let bb = bbox?;
+    Some(PolygonOverlap {
+        depth_nm,
+        span_x_nm: bb.width(),
+        span_y_nm: bb.height(),
+    })
+}
+
 pub(crate) fn polys_overlap_area(a: &[Pt], b: &[Pt]) -> f64 {
     if a.len() < 3 || b.len() < 3 {
         return 0.0;
     }
-    let mut ca = a.to_vec();
-    let mut cb = b.to_vec();
-    ensure_ccw(&mut ca);
-    ensure_ccw(&mut cb);
-    let res = intersect_64(
-        &vec![pts_to_path64(&ca)],
-        &vec![pts_to_path64(&cb)],
-        FillRule::NonZero,
-    );
-    res.iter().map(|p| polygon_area(&path64_to_pts(p))).sum()
+    polys_intersect_ccw(a, b)
+        .iter()
+        .map(|p| polygon_area(&path64_to_pts(p)))
+        .sum()
 }
 
 pub(crate) fn polygon_violates_clearance(a: &[Pt], b: &[Pt], min_clr: Nm) -> bool {
@@ -840,5 +919,141 @@ mod tests {
         );
         assert!(out.is_empty());
         assert!(sparse.query_point_any(Pt::new(1_000_050_000, 1_000_050_000), |i| i == 1));
+    }
+
+    #[test]
+    fn polygon_overlap_metrics_axis_contained_rotated_concave_dup_and_sliver() {
+        let rect = |x0: Nm, y0: Nm, x1: Nm, y1: Nm| {
+            vec![
+                Pt::new(x0, y0),
+                Pt::new(x1, y0),
+                Pt::new(x1, y1),
+                Pt::new(x0, y1),
+            ]
+        };
+
+        // Edge-touching and vertex-touching polygons return None.
+        let a = rect(0, 0, 2_000_000, 1_000_000);
+        let touch_edge = rect(2_000_000, 0, 4_000_000, 1_000_000);
+        let touch_vert = rect(2_000_000, 1_000_000, 4_000_000, 2_000_000);
+        assert_eq!(polygon_overlap_metrics(&a, &touch_edge), None);
+        assert_eq!(polygon_overlap_metrics(&a, &touch_vert), None);
+
+        // Axis-aligned overlap is symmetric and invariant to CW winding or duplicate vertices.
+        let mut b_cw = rect(1_800_000, 0, 3_800_000, 1_000_000);
+        b_cw.reverse();
+        let a_dup = vec![
+            Pt::new(0, 0),
+            Pt::new(0, 0),
+            Pt::new(2_000_000, 0),
+            Pt::new(2_000_000, 1_000_000),
+            Pt::new(2_000_000, 1_000_000),
+            Pt::new(0, 1_000_000),
+        ];
+        assert_eq!(poly_min_width(&a_dup), 1_000_000.0);
+        let ov_ab = polygon_overlap_metrics(&a_dup, &b_cw).unwrap();
+        assert_eq!(
+            ov_ab,
+            PolygonOverlap {
+                depth_nm: 200_000,
+                span_x_nm: 200_000,
+                span_y_nm: 1_000_000,
+            }
+        );
+        assert_eq!(polygon_overlap_metrics(&b_cw, &a_dup), Some(ov_ab));
+
+        // Full containment reports the contained overlap polygon's caliper width and span.
+        let outer = rect(0, 0, 10_000_000, 10_000_000);
+        let inner = rect(1_000_000, 4_000_000, 3_000_000, 6_000_000);
+        assert_eq!(
+            polygon_overlap_metrics(&outer, &inner),
+            Some(PolygonOverlap {
+                depth_nm: 2_000_000,
+                span_x_nm: 2_000_000,
+                span_y_nm: 2_000_000,
+            })
+        );
+
+        // 45-degree rotated overlap with 1 nm rotation-rounding perturbation at collinear midpoint.
+        let mut rot_a: Vec<Pt> = vec![
+            Pt::new(-1_000_000, -2_000_000),
+            Pt::new(1_000_000, -2_000_000),
+            Pt::new(1_000_000, 0),
+            Pt::new(1_000_000, 2_000_000),
+            Pt::new(-1_000_000, 2_000_000),
+            Pt::new(-1_000_000, 0),
+        ]
+        .into_iter()
+        .map(|p| rotate_pt(p, 45.0))
+        .collect();
+        rot_a[2].x -= 1;
+        rot_a[2].y -= 1;
+        let shift = (1_700_000.0 / std::f64::consts::SQRT_2).round() as Nm;
+        let rot_b: Vec<Pt> = rect(-1_000_000, -2_000_000, 1_000_000, 2_000_000)
+            .into_iter()
+            .map(|p| {
+                let r = rotate_pt(p, 45.0);
+                Pt::new(r.x + shift, r.y + shift)
+            })
+            .collect();
+        let ov_rot = polygon_overlap_metrics(&rot_a, &rot_b).unwrap();
+        assert!((ov_rot.depth_nm - 300_000).abs() <= 2, "{ov_rot:?}");
+        assert!(
+            (ov_rot.span_x_nm - 3_040_559).abs() <= 10
+                && (ov_rot.span_y_nm - 3_040_559).abs() <= 10,
+            "{ov_rot:?}"
+        );
+
+        // Multi-component U-shaped concave overlap avoids inflating depth_nm by the empty gap.
+        let u_shape = vec![
+            Pt::new(0, 0),
+            Pt::new(10_000_000, 0),
+            Pt::new(10_000_000, 6_000_000),
+            Pt::new(9_000_000, 6_000_000),
+            Pt::new(9_000_000, 1_000_000),
+            Pt::new(1_000_000, 1_000_000),
+            Pt::new(1_000_000, 6_000_000),
+            Pt::new(0, 6_000_000),
+        ];
+        let bar = rect(800_000, 2_000_000, 9_350_000, 5_000_000);
+        assert_eq!(
+            polygon_overlap_metrics(&u_shape, &bar),
+            Some(PolygonOverlap {
+                depth_nm: 350_000,
+                span_x_nm: 8_550_000,
+                span_y_nm: 3_000_000,
+            })
+        );
+        let u_rot: Vec<Pt> = u_shape.iter().map(|&p| rotate_pt(p, 45.0)).collect();
+        let bar_rot: Vec<Pt> = bar.iter().map(|&p| rotate_pt(p, 45.0)).collect();
+        let ov_u_rot = polygon_overlap_metrics(&u_rot, &bar_rot).unwrap();
+        assert!((ov_u_rot.depth_nm - 350_000).abs() <= 2, "{ov_u_rot:?}");
+        assert!(
+            ov_u_rot.span_x_nm > 7_000_000 && ov_u_rot.span_y_nm > 7_000_000,
+            "{ov_u_rot:?}"
+        );
+
+        // Sub-nanometer positive-area sliver (~0.287 nm perpendicular thickness) clamps depth_nm to 1 nm.
+        let diag_a = vec![
+            Pt::new(-10, 0),
+            Pt::new(0, 0),
+            Pt::new(100, 30),
+            Pt::new(-10, 30),
+        ];
+        let diag_b = vec![
+            Pt::new(-1, 0),
+            Pt::new(0, 0),
+            Pt::new(100, 30),
+            Pt::new(99, 30),
+        ];
+        assert!(poly_min_width(&diag_b) < 0.5);
+        assert_eq!(
+            polygon_overlap_metrics(&diag_a, &diag_b),
+            Some(PolygonOverlap {
+                depth_nm: 1,
+                span_x_nm: 101,
+                span_y_nm: 30,
+            })
+        );
     }
 }

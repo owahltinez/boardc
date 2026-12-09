@@ -1,9 +1,11 @@
+use std::fmt::Write;
+
 use crate::drc::{Severity, Violation, ViolationKind};
 use crate::drc_scene::{BoardEdgeIndex, DrcInputs, KeepoutItem};
 use crate::geom::{
     EPS_NM, GridQueryScratch, SpatialGrid, courtyard_world_polygon, point_in_polygon,
-    polygon_to_polygon_dist, polygon_violates_clearance, polys_overlap_area,
-    pour_poly_overlaps_poly,
+    polygon_overlap_metrics, polygon_to_polygon_dist, polygon_violates_clearance,
+    polys_overlap_area, pour_poly_overlaps_poly,
 };
 use crate::ir::{BBoxNm, BoardIr, Nm, PadKind, Placement, Pt, Side};
 use crate::poly_index::indexed_shape_edge_clearance;
@@ -206,7 +208,7 @@ pub(crate) fn check_courtyards_and_component_edges(
         }
     }
 
-    let cy_clr = board.rules.courtyard_clearance_nm;
+    let cy_clr = board.rules.courtyard_clearance_nm.max(0);
     let cy_grid = SpatialGrid::new(courtyards.iter().map(|c| c.2), 2_000_000);
     let ko_grid = (!keepouts.is_empty())
         .then(|| SpatialGrid::new(keepouts.iter().map(|k| k.bbox), 2_000_000));
@@ -227,25 +229,42 @@ pub(crate) fn check_courtyards_and_component_edges(
             if pla.side != plb.side || !bba_exp.intersects(bbb) {
                 continue;
             }
-            if polygon_violates_clearance(cya, cyb, cy_clr) {
-                let meas = polygon_to_polygon_dist(cya, cyb).max(0.0).round() as Nm;
-                out.push(Violation {
-                    kind: ViolationKind::CourtyardOverlap,
-                    severity: Severity::Error,
-                    layer: pla.side.cu_layer().to_string(),
-                    pos_nm: pla.pos.midpoint(plb.pos),
-                    measured_nm: meas,
-                    required_nm: cy_clr,
-                    item_a: pla.refdes.clone(),
-                    item_b: Some(plb.refdes.clone()),
-                    net_a: String::new(),
-                    net_b: String::new(),
-                    message: format!(
-                        "courtyard {} overlaps/too close to {} ({meas} nm < {cy_clr} nm)",
-                        pla.refdes, plb.refdes
-                    ),
-                });
-            }
+            let dist = polygon_to_polygon_dist(cya, cyb);
+            let (measured_nm, message) = if dist == 0.0
+                && let Some(ov) = polygon_overlap_metrics(cya, cyb)
+            {
+                let mut message = format!(
+                    "courtyard {} overlaps {} by {} nm (overlap span {} x {} nm",
+                    pla.refdes, plb.refdes, ov.depth_nm, ov.span_x_nm, ov.span_y_nm
+                );
+                if cy_clr > 0 {
+                    let _ = write!(message, "; required clearance {cy_clr} nm");
+                }
+                message.push(')');
+                (-ov.depth_nm, message)
+            } else if cy_clr > 0 && dist < cy_clr as f64 - EPS_NM {
+                let meas = dist.max(0.0).round() as Nm;
+                let message = format!(
+                    "courtyard {} too close to {} ({meas} nm < {cy_clr} nm)",
+                    pla.refdes, plb.refdes
+                );
+                (meas, message)
+            } else {
+                continue;
+            };
+            out.push(Violation {
+                kind: ViolationKind::CourtyardOverlap,
+                severity: Severity::Error,
+                layer: pla.side.cu_layer().to_string(),
+                pos_nm: pla.pos.midpoint(plb.pos),
+                measured_nm,
+                required_nm: cy_clr,
+                item_a: pla.refdes.clone(),
+                item_b: Some(plb.refdes.clone()),
+                net_a: String::new(),
+                net_b: String::new(),
+                message,
+            });
         }
         if let Some(ref kg) = ko_grid {
             kg.query_with(bba, &mut scratch, &mut candidates);
