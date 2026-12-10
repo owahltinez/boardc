@@ -40,6 +40,7 @@ fn build_2layer_top_bottom_board() -> BoardIr {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
     footprints.insert(
@@ -52,6 +53,7 @@ fn build_2layer_top_bottom_board() -> BoardIr {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
 
@@ -681,6 +683,7 @@ fn issue78_exact_asymmetric_poly_and_rect_gerber_bbox() {
                     pin_types: BTreeMap::new(),
                     pin_names: BTreeMap::new(),
                     height_nm: None,
+                    cpl_offset_nm: None,
                 },
             )]),
             placements: vec![Placement {

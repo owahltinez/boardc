@@ -5,7 +5,7 @@ use gerber_types::{FileFunction, Position};
 use serde::{Deserialize, Serialize};
 
 use crate::fab_assembly::{has_bottom_assembly, render_assembly_svg};
-use crate::fab_bom::{emit_bom_csv_with, emit_cpl_csv_with, resolve_fab_config};
+use crate::fab_bom::{emit_bom_csv_with, render_cpl_csv_with, resolve_fab_config};
 pub use crate::fab_drills::render_drill_report;
 use crate::fab_drills::{
     collect_drill_sections, emit_excellon_section, format_drill_report,
@@ -137,6 +137,7 @@ pub fn export_fab(
     let fab = resolve_fab_config(board, cfg);
     board.fab.validate()?;
     fab.validate()?;
+    let cpl_content = render_cpl_csv_with(board, &fab)?;
     fs::create_dir_all(out_dir)
         .map_err(|e| format!("failed to create fab dir '{}': {e}", out_dir.display()))?;
     let cu_layers = board.copper_layer_names();
@@ -248,7 +249,8 @@ pub fn export_fab(
             drill_files.push(path);
         }
         emit_bom_csv_with(board, &bom_csv, &fab.bom_columns, fab.bom_include_dnp)?;
-        emit_cpl_csv_with(board, &cpl_csv, &fab)?;
+        fs::write(&cpl_csv, cpl_content)
+            .map_err(|e| format!("failed to write CPL '{}': {e}", cpl_csv.display()))?;
         emit_gbrjob(board, &cu_layers, &gbrjob)?;
 
         if cfg.drill_map {

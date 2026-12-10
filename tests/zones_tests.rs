@@ -55,6 +55,7 @@ fn single_pad_fp(size_mm: f64, kind: PadKind, layers: Vec<&str>) -> FootprintSpe
         pin_types: Default::default(),
         pin_names: BTreeMap::new(),
         height_nm: None,
+        cpl_offset_nm: None,
     }
 }
 
@@ -665,6 +666,7 @@ fn cli_zones_writes_filled_board_and_report_json() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
     let mut c1_nets = BTreeMap::new();
@@ -1358,6 +1360,7 @@ fn narrow_neck_deduplicates_terminal_touching_multiple_opened_polygons() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
 

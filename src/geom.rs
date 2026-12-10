@@ -47,6 +47,35 @@ pub fn local_to_board(pt: Pt, cx: Nm, cy: Nm, rot_deg: f64, side: Side) -> Pt {
     Pt::new(x, y)
 }
 
+pub(crate) fn local_to_board_checked(
+    pt: Pt,
+    cx: Nm,
+    cy: Nm,
+    rot_deg: f64,
+    side: Side,
+) -> Option<Pt> {
+    if !rot_deg.is_finite() {
+        return None;
+    }
+    let (s, c) = sin_cos_deg(rot_deg);
+    let lx = pt.x as f64;
+    let ly = match side {
+        Side::Top => pt.y as f64,
+        Side::Bottom => -(pt.y as f64),
+    };
+    let dx_f = (lx * c - ly * s).round();
+    let dy_f = (lx * s + ly * c).round();
+    // Bound to f64 exact integer range (2^53) so float->i64 cannot saturate or wrap.
+    const MAX_EXACT: f64 = 9_007_199_254_740_992.0;
+    if !dx_f.is_finite() || !dy_f.is_finite() || dx_f.abs() > MAX_EXACT || dy_f.abs() > MAX_EXACT {
+        return None;
+    }
+    Some(Pt::new(
+        cx.checked_add(dx_f as Nm)?,
+        cy.checked_add(dy_f as Nm)?,
+    ))
+}
+
 /// Maps canonical board coordinates back into footprint-local Y-up coordinates (inverse of `local_to_board`).
 pub fn board_to_local(pt: Pt, cx: Nm, cy: Nm, rot_deg: f64, side: Side) -> Pt {
     let (s, c) = sin_cos_deg(rot_deg);

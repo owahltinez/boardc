@@ -475,6 +475,7 @@ fn sample_spec() -> BoardSpec {
             FootprintSpec::Chip2Pin {
                 package: "0402".into(),
                 height_nm: None,
+                cpl_offset_nm: None,
                 pin_types: BTreeMap::new(),
                 pin_names: BTreeMap::new(),
             },
@@ -489,6 +490,7 @@ fn sample_spec() -> BoardSpec {
                 ep_paste_grid: None,
                 ep_paste_ratio: None,
                 height_nm: None,
+                cpl_offset_nm: None,
                 pin_types: BTreeMap::new(),
                 pin_names: BTreeMap::new(),
             },

@@ -91,6 +91,7 @@ pub(crate) fn fp_def(
         keepouts,
         models: Vec::new(),
         height_nm,
+        cpl_offset_nm: None,
         pin_types: BTreeMap::new(),
         pin_labels: Default::default(),
     }

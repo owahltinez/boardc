@@ -11,8 +11,8 @@ use crate::ir::{
 use crate::spec::BoardSpec;
 use crate::spec_serde::deserialize_nets;
 use crate::spec_validate::{
-    validate_diff_pairs, validate_height_nm, validate_impedance_rules, validate_match_groups,
-    validate_net_names, validate_nets,
+    validate_cpl_offset_nm, validate_diff_pairs, validate_height_nm, validate_impedance_rules,
+    validate_match_groups, validate_net_names, validate_nets,
 };
 
 const MAX_SUBCIRCUIT_DEPTH: usize = 32;
@@ -321,6 +321,13 @@ fn validate_subcircuits(spec: &BoardSpec) -> Result<(), String> {
                     &format!("subcircuit '{name}' placement '{r}'"),
                     "height_nm",
                     h,
+                )?;
+            }
+            if let Some(off) = pl.cpl_offset_nm {
+                validate_cpl_offset_nm(
+                    &format!("subcircuit '{name}' placement '{r}'"),
+                    "cpl_offset_nm",
+                    off,
                 )?;
             }
             if !seen_refs.insert(r) {

@@ -1101,6 +1101,7 @@ mod tests {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         };
         let place = |refdes: &str, x: f64, y: f64, net: &str| Placement {
             refdes: refdes.into(),

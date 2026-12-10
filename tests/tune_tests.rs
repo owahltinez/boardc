@@ -55,6 +55,7 @@ fn pad_fp_layer(dia_mm: f64, layer: &str) -> FootprintSpec {
         pin_types: Default::default(),
         pin_names: BTreeMap::new(),
         height_nm: None,
+        cpl_offset_nm: None,
     }
 }
 
@@ -118,6 +119,7 @@ fn qspi_board() -> BoardIr {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
 
@@ -297,6 +299,7 @@ fn tight_obstacles_flip_side_and_shrink_amplitude_without_drc_violation() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
 
@@ -661,6 +664,7 @@ fn interior_contacts_preserve_connectivity_and_zero_open_net() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
 
@@ -1329,6 +1333,7 @@ fn tune_match_groups_respects_mask_to_copper() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
 
@@ -1447,6 +1452,7 @@ fn tune_flyby_match_group_respects_intermediate_and_downstream_legs() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
 
@@ -1752,6 +1758,7 @@ fn flyby_overlapping_relative_groups_and_ignore_route_consistent() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
 

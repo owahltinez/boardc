@@ -165,6 +165,7 @@ fn json_and_toml_spec_roundtrip_and_board_ir_io() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
     footprints.insert(
@@ -180,6 +181,7 @@ fn json_and_toml_spec_roundtrip_and_board_ir_io() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
     footprints.insert(
@@ -194,6 +196,7 @@ fn json_and_toml_spec_roundtrip_and_board_ir_io() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
     footprints.insert(
@@ -203,6 +206,7 @@ fn json_and_toml_spec_roundtrip_and_board_ir_io() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
     footprints.insert(
@@ -215,6 +219,7 @@ fn json_and_toml_spec_roundtrip_and_board_ir_io() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
     let mut net_classes = BTreeMap::new();
@@ -632,6 +637,7 @@ pos = { x = 10_000_000, y = 12_000_000 }
                 pin_types: BTreeMap::new(),
                 pin_names: BTreeMap::new(),
                 height_nm: None,
+                cpl_offset_nm: None,
             },
         );
         assert!(BoardIr::from_spec(&bad_fp_spec).is_err());
@@ -657,6 +663,7 @@ pos = { x = 10_000_000, y = 12_000_000 }
                 pin_types: BTreeMap::new(),
                 pin_labels: Default::default(),
                 height_nm: None,
+                cpl_offset_nm: None,
             },
         );
         assert!(boardc::spec::validate_board_ir_pins(&bad_fp_ir, &ir_path).is_err());

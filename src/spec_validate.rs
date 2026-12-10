@@ -10,11 +10,24 @@ use crate::ir::{
 };
 
 pub const MAX_HEIGHT_NM: Nm = 1_000_000_000;
+pub const MAX_CPL_OFFSET_NM: Nm = 1_000_000_000;
 
 pub(crate) fn validate_height_nm(owner: &str, field: &str, h: Nm) -> Result<(), String> {
     if !(0..=MAX_HEIGHT_NM).contains(&h) {
         return Err(format!(
             "{owner} {field} ({h}) must be in [0, {MAX_HEIGHT_NM}]"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_cpl_offset_nm(owner: &str, field: &str, off: Pt) -> Result<(), String> {
+    if !(-MAX_CPL_OFFSET_NM..=MAX_CPL_OFFSET_NM).contains(&off.x)
+        || !(-MAX_CPL_OFFSET_NM..=MAX_CPL_OFFSET_NM).contains(&off.y)
+    {
+        return Err(format!(
+            "{owner} {field} ({}, {}) must be within [-{MAX_CPL_OFFSET_NM}, {MAX_CPL_OFFSET_NM}]",
+            off.x, off.y
         ));
     }
     Ok(())
@@ -1047,6 +1060,10 @@ pub fn validate_board_ir_pins(ir: &BoardIr, path: &Path) -> Result<(), String> {
             validate_height_nm(&owner, "height_nm", h)
                 .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
         }
+        if let Some(off) = fp.cpl_offset_nm {
+            validate_cpl_offset_nm(&owner, "cpl_offset_nm", off)
+                .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
+        }
         validate_pads(&owner, &fp.pads)
             .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
         if !fp.courtyard.is_empty() {
@@ -1072,6 +1089,10 @@ pub fn validate_board_ir_pins(ir: &BoardIr, path: &Path) -> Result<(), String> {
         }
         if let Some(h) = p.height_nm {
             validate_height_nm(&format!("placement '{}'", p.refdes), "height_nm", h)
+                .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
+        }
+        if let Some(off) = p.cpl_offset_nm {
+            validate_cpl_offset_nm(&format!("placement '{}'", p.refdes), "cpl_offset_nm", off)
                 .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
         }
         if p.footprint.trim().is_empty() {

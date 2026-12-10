@@ -886,6 +886,7 @@ fn board_spec_toml_roundtrip_all_rich_ir_fields() {
             rotate_deg: [0.0, 0.0, 90.0],
         }],
         height_nm: Some(mm(3.2)),
+        cpl_offset_nm: None,
         pin_types: BTreeMap::from([
             ("1".into(), PinType::PowerIn),
             ("2".into(), PinType::Passive),

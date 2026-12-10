@@ -17,12 +17,12 @@ pub use crate::spec_serde::{
 pub use crate::spec_validate::validate_board_ir_pins;
 use crate::spec_validate::{
     check_subcircuit_pin_net_conflicts, finalize_footprint_pins, lower_nets_pin_aliases,
-    lower_pin_types, lower_placement_pin_nets, validate_courtyard, validate_diff_pairs,
-    validate_graphics, validate_height_nm, validate_impedance_board_refs, validate_impedance_rules,
-    validate_keepouts, validate_match_groups, validate_models, validate_net_classes, validate_nets,
-    validate_optional_rule_clearances, validate_pads, validate_pin_types_for_footprint,
-    validate_pours, validate_stackup, validate_teardrops, validate_via_spans,
-    validate_via_stitching,
+    lower_pin_types, lower_placement_pin_nets, validate_courtyard, validate_cpl_offset_nm,
+    validate_diff_pairs, validate_graphics, validate_height_nm, validate_impedance_board_refs,
+    validate_impedance_rules, validate_keepouts, validate_match_groups, validate_models,
+    validate_net_classes, validate_nets, validate_optional_rule_clearances, validate_pads,
+    validate_pin_types_for_footprint, validate_pours, validate_stackup, validate_teardrops,
+    validate_via_spans, validate_via_stitching,
 };
 
 fn default_one() -> usize {
@@ -48,6 +48,8 @@ pub enum FootprintSpec {
         package: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         height_nm: Option<Nm>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cpl_offset_nm: Option<Pt>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         pin_types: BTreeMap<String, PinType>,
         #[serde(
@@ -71,6 +73,8 @@ pub enum FootprintSpec {
         paste_margin_nm: Option<Nm>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         height_nm: Option<Nm>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cpl_offset_nm: Option<Pt>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         pin_types: BTreeMap<String, PinType>,
         #[serde(
@@ -92,6 +96,8 @@ pub enum FootprintSpec {
         ep_paste_ratio: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         height_nm: Option<Nm>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cpl_offset_nm: Option<Pt>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         pin_types: BTreeMap<String, PinType>,
         #[serde(
@@ -116,6 +122,8 @@ pub enum FootprintSpec {
         ep_paste_ratio: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         height_nm: Option<Nm>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cpl_offset_nm: Option<Pt>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         pin_types: BTreeMap<String, PinType>,
         #[serde(
@@ -138,6 +146,8 @@ pub enum FootprintSpec {
         ep_paste_ratio: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         height_nm: Option<Nm>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cpl_offset_nm: Option<Pt>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         pin_types: BTreeMap<String, PinType>,
         #[serde(
@@ -151,6 +161,8 @@ pub enum FootprintSpec {
         pin_count: usize,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         height_nm: Option<Nm>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cpl_offset_nm: Option<Pt>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         pin_types: BTreeMap<String, PinType>,
         #[serde(
@@ -169,6 +181,8 @@ pub enum FootprintSpec {
         row_pitch_nm: Option<Nm>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         height_nm: Option<Nm>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cpl_offset_nm: Option<Pt>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         pin_types: BTreeMap<String, PinType>,
         #[serde(
@@ -186,6 +200,8 @@ pub enum FootprintSpec {
         keepout_dia_nm: Option<Nm>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         height_nm: Option<Nm>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cpl_offset_nm: Option<Pt>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         pin_types: BTreeMap<String, PinType>,
         #[serde(
@@ -202,6 +218,8 @@ pub enum FootprintSpec {
         mask_dia_nm: Nm,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         height_nm: Option<Nm>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cpl_offset_nm: Option<Pt>,
     },
     Custom {
         pads: Vec<PadDef>,
@@ -215,6 +233,8 @@ pub enum FootprintSpec {
         models: Vec<Model3d>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         height_nm: Option<Nm>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cpl_offset_nm: Option<Pt>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         pin_types: BTreeMap<String, PinType>,
         #[serde(
@@ -230,6 +250,7 @@ struct FootprintMeta<'a> {
     pin_types: &'a BTreeMap<String, PinType>,
     pin_names: &'a BTreeMap<String, Vec<String>>,
     height_nm: Option<Nm>,
+    cpl_offset_nm: Option<Pt>,
 }
 
 impl FootprintSpec {
@@ -239,54 +260,63 @@ impl FootprintSpec {
         match self {
             Self::Chip2Pin {
                 height_nm,
+                cpl_offset_nm,
                 pin_types,
                 pin_names,
                 ..
             }
             | Self::Bga {
                 height_nm,
+                cpl_offset_nm,
                 pin_types,
                 pin_names,
                 ..
             }
             | Self::Qfn {
                 height_nm,
+                cpl_offset_nm,
                 pin_types,
                 pin_names,
                 ..
             }
             | Self::Soic {
                 height_nm,
+                cpl_offset_nm,
                 pin_types,
                 pin_names,
                 ..
             }
             | Self::Lqfp {
                 height_nm,
+                cpl_offset_nm,
                 pin_types,
                 pin_names,
                 ..
             }
             | Self::Sot23 {
                 height_nm,
+                cpl_offset_nm,
                 pin_types,
                 pin_names,
                 ..
             }
             | Self::PinHeader {
                 height_nm,
+                cpl_offset_nm,
                 pin_types,
                 pin_names,
                 ..
             }
             | Self::MountingHole {
                 height_nm,
+                cpl_offset_nm,
                 pin_types,
                 pin_names,
                 ..
             }
             | Self::Custom {
                 height_nm,
+                cpl_offset_nm,
                 pin_types,
                 pin_names,
                 ..
@@ -294,11 +324,17 @@ impl FootprintSpec {
                 pin_types,
                 pin_names,
                 height_nm: *height_nm,
+                cpl_offset_nm: *cpl_offset_nm,
             },
-            Self::Fiducial { height_nm, .. } => FootprintMeta {
+            Self::Fiducial {
+                height_nm,
+                cpl_offset_nm,
+                ..
+            } => FootprintMeta {
                 pin_types: &EMPTY_PIN_TYPES,
                 pin_names: &EMPTY_PIN_NAMES,
                 height_nm: *height_nm,
+                cpl_offset_nm: *cpl_offset_nm,
             },
         }
     }
@@ -404,6 +440,7 @@ impl FootprintSpec {
                     keepouts: keepouts.clone(),
                     models: models.clone(),
                     height_nm: None,
+                    cpl_offset_nm: None,
                     pin_types: BTreeMap::new(),
                     pin_labels: BTreeMap::new(),
                 }
@@ -431,6 +468,10 @@ impl FootprintSpec {
         if let Some(h) = meta.height_nm {
             validate_height_nm(&format!("footprint '{name}'"), "height_nm", h)?;
             fp.height_nm = Some(h);
+        }
+        if let Some(off) = meta.cpl_offset_nm {
+            validate_cpl_offset_nm(&format!("footprint '{name}'"), "cpl_offset_nm", off)?;
+            fp.cpl_offset_nm = Some(off);
         }
         fp.name = name.to_string();
         fp.pin_types = meta.pin_types.clone();
@@ -606,6 +647,9 @@ impl BoardIr {
             }
             if let Some(h) = p.height_nm {
                 validate_height_nm(&format!("placement '{}'", p.refdes), "height_nm", h)?;
+            }
+            if let Some(off) = p.cpl_offset_nm {
+                validate_cpl_offset_nm(&format!("placement '{}'", p.refdes), "cpl_offset_nm", off)?;
             }
             p.mpn = p.mpn.take().filter(|s| !s.trim().is_empty());
             p.lcsc = p.lcsc.take().filter(|s| !s.trim().is_empty());

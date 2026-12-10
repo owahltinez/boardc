@@ -4,11 +4,13 @@ use std::fs;
 use std::path::Path;
 
 use crate::fab::FabOptions;
+use crate::geom::local_to_board_checked;
 use crate::ir::{
     AssemblyPreset, BBoxNm, BoardIr, BomColumnSpec, BomField, CplColumnSpec, CplField, FabConfig,
-    FootprintDef, Nm, PadKind, PadShape, Placement, Side, nm_to_mm,
+    FootprintDef, Nm, PadKind, PadShape, Placement, Pt, Side, nm_to_mm,
 };
 use crate::shapes::fp_pads_local_bbox;
+use crate::spec_validate::validate_cpl_offset_nm;
 
 const NM_PER_MIL: f64 = 25_400.0;
 
@@ -353,6 +355,20 @@ fn is_boardc_sot23_3(fp: &FootprintDef) -> bool {
     seen == 0b111
 }
 
+pub(crate) fn placement_cpl_pos_nm(board: &BoardIr, pl: &Placement) -> Result<Pt, String> {
+    if !pl.rot_deg.is_finite() {
+        return Err(format!("placement '{}' has non-finite rotation", pl.refdes));
+    }
+    let offset = board.effective_placement_cpl_offset_nm(pl);
+    if offset == Pt::default() {
+        return Ok(pl.pos);
+    }
+    let owner = format!("placement '{}'", pl.refdes);
+    validate_cpl_offset_nm(&owner, "cpl_offset_nm", offset)?;
+    local_to_board_checked(offset, pl.pos.x, pl.pos.y, pl.rot_deg, pl.side)
+        .ok_or_else(|| format!("{owner} CPL position overflows i64"))
+}
+
 pub(crate) fn placement_cpl_rotation_deg(pl: &Placement, preset_offset_deg: f64) -> f64 {
     let base_rot = match pl.side {
         Side::Top => pl.rot_deg,
@@ -361,7 +377,7 @@ pub(crate) fn placement_cpl_rotation_deg(pl: &Placement, preset_offset_deg: f64)
     (base_rot + preset_offset_deg + pl.cpl_rotation_offset_deg).rem_euclid(360.0)
 }
 
-fn render_cpl_csv_with(board: &BoardIr, fab: &FabConfig) -> Result<String, String> {
+pub(crate) fn render_cpl_csv_with(board: &BoardIr, fab: &FabConfig) -> Result<String, String> {
     let cols = &fab.cpl_columns;
     let mut active: Vec<&Placement> = board
         .placements
@@ -399,6 +415,7 @@ fn render_cpl_csv_with(board: &BoardIr, fab: &FabConfig) -> Result<String, Strin
         } else {
             0.0
         };
+        let cpl_pos = placement_cpl_pos_nm(board, pl)?;
         let rot = placement_cpl_rotation_deg(pl, preset_offset);
         let (w_nm, h_nm) = if needs_size {
             *size_cache
@@ -418,16 +435,16 @@ fn render_cpl_csv_with(board: &BoardIr, fab: &FabConfig) -> Result<String, Strin
                 CplField::Mpn => write_csv_cell(&mut out, pl.mpn.as_deref().unwrap_or("")),
                 CplField::Lcsc => write_csv_cell(&mut out, pl.lcsc.as_deref().unwrap_or("")),
                 CplField::XMm => {
-                    let _ = write!(out, "{:.4}", nm_to_mm(pl.pos.x));
+                    let _ = write!(out, "{:.4}", nm_to_mm(cpl_pos.x));
                 }
                 CplField::YMm => {
-                    let _ = write!(out, "{:.4}", nm_to_mm(pl.pos.y));
+                    let _ = write!(out, "{:.4}", nm_to_mm(cpl_pos.y));
                 }
                 CplField::XMil => {
-                    let _ = write!(out, "{:.2}", pl.pos.x as f64 / NM_PER_MIL);
+                    let _ = write!(out, "{:.2}", cpl_pos.x as f64 / NM_PER_MIL);
                 }
                 CplField::YMil => {
-                    let _ = write!(out, "{:.2}", pl.pos.y as f64 / NM_PER_MIL);
+                    let _ = write!(out, "{:.2}", cpl_pos.y as f64 / NM_PER_MIL);
                 }
                 CplField::Layer => out.push_str(match pl.side {
                     Side::Top => "Top",
@@ -468,13 +485,4 @@ fn render_cpl_csv_with(board: &BoardIr, fab: &FabConfig) -> Result<String, Strin
         out.push('\n');
     }
     Ok(out)
-}
-
-pub(crate) fn emit_cpl_csv_with(
-    board: &BoardIr,
-    path: &Path,
-    fab: &FabConfig,
-) -> Result<(), String> {
-    let out = render_cpl_csv_with(board, fab)?;
-    fs::write(path, out).map_err(|e| format!("failed to write CPL '{}': {e}", path.display()))
 }

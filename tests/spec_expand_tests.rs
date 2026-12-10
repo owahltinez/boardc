@@ -791,6 +791,7 @@ fn board_ir_json_roundtrip_unnamed_and_untrimmed_pins() {
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         }
         .resolve("R0402")
         .unwrap(),
@@ -1226,6 +1227,7 @@ fn bga_shadow_allow_passives_handles_subcircuit_prefixes() {
                 pin_types: BTreeMap::new(),
                 pin_names: BTreeMap::new(),
                 height_nm: None,
+                cpl_offset_nm: None,
             },
         );
         footprints.insert(
@@ -1235,6 +1237,7 @@ fn bga_shadow_allow_passives_handles_subcircuit_prefixes() {
                 pin_types: BTreeMap::new(),
                 pin_names: BTreeMap::new(),
                 height_nm: None,
+                cpl_offset_nm: None,
             },
         );
         let mut placements = vec![Placement {
@@ -1326,6 +1329,7 @@ fn subcircuit_validation_edge_cases() {
                 pin_types: BTreeMap::new(),
                 pin_names: BTreeMap::new(),
                 height_nm: None,
+                cpl_offset_nm: None,
             },
         )]),
         placements: vec![Placement {
@@ -1460,6 +1464,7 @@ fn direct_footprint_spec_resolve_lowers_pin_names() {
             ("GND".into(), vec!["EP".into()]),
         ]),
         height_nm: None,
+        cpl_offset_nm: None,
     };
     let fp = fp_spec.resolve("U_QFN").unwrap();
     assert_eq!(fp.pin_types.get("1"), Some(&PinType::Out));
@@ -1470,6 +1475,7 @@ fn direct_footprint_spec_resolve_lowers_pin_names() {
         pin_types: BTreeMap::new(),
         pin_names: BTreeMap::from([("BAD".into(), vec!["99".into()])]),
         height_nm: None,
+        cpl_offset_nm: None,
     };
     assert!(bad.resolve("R_BAD").is_err());
 }
@@ -2264,6 +2270,7 @@ pos = { x = 10000000, y = 10000000 }
                 pin_types: BTreeMap::new(),
                 pin_names: BTreeMap::new(),
                 height_nm: None,
+                cpl_offset_nm: None,
             },
         )]),
         ..Default::default()

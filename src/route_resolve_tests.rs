@@ -80,6 +80,7 @@ fn custom_fp(pads: Vec<PadDef>) -> FootprintSpec {
         pin_types: Default::default(),
         pin_names: BTreeMap::new(),
         height_nm: None,
+        cpl_offset_nm: None,
     }
 }
 

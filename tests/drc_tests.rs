@@ -51,6 +51,7 @@ fn single_pad_fp(
         pin_types: Default::default(),
         pin_names: BTreeMap::new(),
         height_nm: None,
+        cpl_offset_nm: None,
     }
 }
 
@@ -537,6 +538,7 @@ fn constraints_max_length_match_group_cap_proximity_min_vias_bga_shadow() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
     footprints.insert(
@@ -552,6 +554,7 @@ fn constraints_max_length_match_group_cap_proximity_min_vias_bga_shadow() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
     footprints.insert(
@@ -566,6 +569,7 @@ fn constraints_max_length_match_group_cap_proximity_min_vias_bga_shadow() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
 
@@ -928,6 +932,7 @@ fn regression_inner_via_paste_pad_cutout_edge_flush_pour_clr_and_drc_units() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
 
@@ -1072,6 +1077,7 @@ fn regression_inner_via_paste_pad_cutout_edge_flush_pour_clr_and_drc_units() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
     let flush_spec = BoardSpec {
@@ -1196,6 +1202,7 @@ fn solder_mask_to_copper_bga_margin_via_pour_inner_bottom_and_zero_intrusion() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
     let bga_nets = BTreeMap::from([("A1".into(), "DQ0".into()), ("A2".into(), "DQ1".into())]);
@@ -1501,6 +1508,7 @@ fn solder_mask_zero_clearance_sagitta_shapes_npth_and_mask_only_pads() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         }
         .resolve("OVAL_ROT")
         .unwrap(),
@@ -1531,6 +1539,7 @@ fn solder_mask_zero_clearance_sagitta_shapes_npth_and_mask_only_pads() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         }
         .resolve("ROUNDRECT_45")
         .unwrap(),
@@ -1571,6 +1580,7 @@ fn solder_mask_zero_clearance_sagitta_shapes_npth_and_mask_only_pads() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         }
         .resolve("NPTH_MASK")
         .unwrap(),
@@ -1617,6 +1627,7 @@ fn solder_mask_zero_clearance_sagitta_shapes_npth_and_mask_only_pads() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         }
         .resolve("MASK_WIN")
         .unwrap(),
@@ -1750,6 +1761,7 @@ fn solder_mask_zero_clearance_sagitta_shapes_npth_and_mask_only_pads() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         }
         .resolve("RECT_PAD")
         .unwrap(),
@@ -2033,6 +2045,7 @@ fn allow_edge_overhang_skips_component_to_edge_but_enforces_pads_courtyard_and_k
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
     footprints.insert(
@@ -2183,6 +2196,7 @@ fn allow_edge_overhang_skips_component_to_edge_but_enforces_pads_courtyard_and_k
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
     npth_spec.placements[0].footprint = "EDGE_NPTH".into();
@@ -2284,6 +2298,7 @@ fn smd_row_fp(pins: &[(&str, f64)], layers: &[&str]) -> FootprintSpec {
         pin_types: Default::default(),
         pin_names: BTreeMap::new(),
         height_nm: None,
+        cpl_offset_nm: None,
     }
 }
 
@@ -2787,6 +2802,7 @@ fn hotspot_handles_multipin_same_name_and_net_def_pins_fallback() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         }
         .resolve(name)
         .unwrap()
@@ -3190,6 +3206,7 @@ fn custom_fp(
         pin_types: Default::default(),
         pin_names: BTreeMap::new(),
         height_nm: None,
+        cpl_offset_nm: None,
     }
     .resolve(name)
     .unwrap()
@@ -4111,6 +4128,7 @@ fn flyby_match_group_detects_intermediate_target_skew_despite_matched_totals() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
 
@@ -4411,6 +4429,7 @@ fn flyby_multilayer_vias_continuous_pad_tjunction_target_and_discovery() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
     spec.placements = vec![
@@ -4679,6 +4698,7 @@ fn flyby_short_segments_meander_risers_and_teardrops_preserve_exact_length() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
 
@@ -4897,6 +4917,7 @@ fn issue84_pofv_drill_breakout_and_dogbone_no_false_positive() {
         keepouts: Vec::new(),
         models: Vec::new(),
         height_nm: None,
+        cpl_offset_nm: None,
         pin_types: Default::default(),
         pin_labels: Default::default(),
     };
@@ -5030,6 +5051,7 @@ fn issue84_pofv_nsmd_pad_copper_overhang_flagged_and_smd_defined_exempt() {
                 keepouts: Vec::new(),
                 models: Vec::new(),
                 height_nm: None,
+                cpl_offset_nm: None,
                 pin_types: Default::default(),
                 pin_labels: Default::default(),
             },

@@ -679,6 +679,7 @@ mod tests {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         };
         let smd_tight = PadShape::RoundRect {
             width: um(450.0),
@@ -719,6 +720,7 @@ mod tests {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         };
         let place = |r: &str, f: &str, x: f64, net: &str| Placement {
             refdes: r.into(),

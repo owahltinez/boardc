@@ -49,6 +49,7 @@ fn custom_fp(pads: Vec<PadDef>) -> FootprintSpec {
         pin_types: Default::default(),
         pin_names: BTreeMap::new(),
         height_nm: None,
+        cpl_offset_nm: None,
     }
 }
 
@@ -127,6 +128,7 @@ fn build_2layer_board() -> BoardIr {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
     footprints.insert(
@@ -141,6 +143,7 @@ fn build_2layer_board() -> BoardIr {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
 
@@ -233,6 +236,7 @@ fn route_4layer_board_ir_with_inner_planes_clean_drc() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
     let mut nets = BTreeMap::new();
@@ -456,6 +460,7 @@ fn length_constraints_propagate_to_viahop() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
     let mut net_classes = BTreeMap::new();
@@ -579,6 +584,7 @@ fn preflight_catches_courtyard_cap_proximity_pinched_zone_and_sealed_bga_fast() 
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
     footprints.insert(
@@ -594,6 +600,7 @@ fn preflight_catches_courtyard_cap_proximity_pinched_zone_and_sealed_bga_fast() 
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
     footprints.insert("PAD".into(), term_fp(mm(0.4), &["F.Cu"]));
@@ -1166,6 +1173,7 @@ fn route_bottom_side_bga_and_dense_4layer_bga_with_mask_to_copper() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
     footprints.insert("TERM".into(), term_fp(mm(0.3), &["F.Cu", "F.Mask"]));
@@ -3394,6 +3402,7 @@ fn issue83_tht_plus_tight_smd_keeps_500ma_off_half_oz_inner_layers() {
         pin_types: Default::default(),
         pin_names: BTreeMap::new(),
         height_nm: None,
+        cpl_offset_nm: None,
     }
     .resolve("THT1")
     .unwrap();
@@ -3466,6 +3475,7 @@ fn issue83_asymmetric_600ma_picks_bcu_width_and_excludes_half_oz_inner() {
         pin_types: Default::default(),
         pin_names: BTreeMap::new(),
         height_nm: None,
+        cpl_offset_nm: None,
     }
     .resolve("PITCH05")
     .unwrap();
@@ -3599,6 +3609,7 @@ fn issue84_fine_pitch_wson_qfn_routes_via_at_smd_with_zero_drill_breakouts() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
     footprints.insert("TERM".into(), term_fp(um(500.0), &["B.Cu", "B.Mask"]));
@@ -3914,6 +3925,7 @@ fn issue84_narrow_roundrect_and_circle_pofv_guard_and_mixed_blind_via_isolation(
         pin_types: Default::default(),
         pin_names: BTreeMap::new(),
         height_nm: None,
+        cpl_offset_nm: None,
     };
     let mut fps_b = BTreeMap::new();
     fps_b.insert(

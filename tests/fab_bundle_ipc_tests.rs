@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use boardc::fab::{
@@ -10,9 +10,11 @@ use boardc::fab::{
 use boardc::ir::{
     AutoRefdes, BoardIr, BoardSpec, FabConfig, FilledPour, FootprintDef, FootprintSpec, Graphic,
     LayerDef, LayerKind, NetDef, PadDef, PadKind, PadShape, Placement, PourPoly, Pt, Side,
-    Teardrop, TeardropTarget, Track, Via, ViaStitchSpec, mm,
+    Teardrop, TeardropTarget, Track, Via, ViaStitchSpec, mm, render_spec_toml,
 };
+use boardc::panel::{PanelConfig, RailSides, panelize_board};
 use boardc::pipeline::{BuildOptions, StageKind, compile_board};
+use boardc::spec::validate_board_ir_pins;
 
 fn fresh_tmp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("boardc_fab_bundle_{name}_{}", std::process::id()));
@@ -91,6 +93,7 @@ fn build_rich_test_board() -> BoardIr {
         FootprintSpec::Chip2Pin {
             package: "0603".into(),
             height_nm: None,
+            cpl_offset_nm: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
         },
@@ -103,6 +106,7 @@ fn build_rich_test_board() -> BoardIr {
             rows: 1,
             row_pitch_nm: None,
             height_nm: None,
+            cpl_offset_nm: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
         },
@@ -114,6 +118,7 @@ fn build_rich_test_board() -> BoardIr {
             pad_dia_nm: None,
             keepout_dia_nm: None,
             height_nm: None,
+            cpl_offset_nm: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
         },
@@ -316,6 +321,7 @@ fn build_rich_test_board() -> BoardIr {
             keepouts: Vec::new(),
             models: Vec::new(),
             height_nm: Some(mm(2.0)),
+            cpl_offset_nm: None,
             pin_types: BTreeMap::new(),
             pin_labels: BTreeMap::new(),
         },
@@ -930,6 +936,7 @@ fn ipc356_net_bijection_zero_drill_poly_center_and_wrapping() {
             keepouts: Vec::new(),
             models: Vec::new(),
             height_nm: None,
+            cpl_offset_nm: None,
             pin_types: BTreeMap::new(),
             pin_labels: BTreeMap::new(),
         },
@@ -1086,6 +1093,7 @@ fn ipc2581_xform_nets_layers_masks_graphics_and_control_chars() {
             keepouts: Vec::new(),
             models: Vec::new(),
             height_nm: None,
+            cpl_offset_nm: None,
             pin_types: BTreeMap::new(),
             pin_labels: BTreeMap::new(),
         },
@@ -1414,6 +1422,7 @@ fn jlcpcb_cpl_preset_offsets_sot23_and_cli_toml_precedence() {
         FootprintSpec::Sot23 {
             pin_count: 3,
             height_nm: None,
+            cpl_offset_nm: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
         },
@@ -1423,6 +1432,7 @@ fn jlcpcb_cpl_preset_offsets_sot23_and_cli_toml_precedence() {
         FootprintSpec::Sot23 {
             pin_count: 5,
             height_nm: None,
+            cpl_offset_nm: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
         },
@@ -1432,6 +1442,7 @@ fn jlcpcb_cpl_preset_offsets_sot23_and_cli_toml_precedence() {
         FootprintSpec::Chip2Pin {
             package: "0603".into(),
             height_nm: None,
+            cpl_offset_nm: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
         },
@@ -1655,4 +1666,202 @@ pos = [10000000, 5000000]
         nan_err.contains("non-finite"),
         "unexpected error: {nan_err}"
     );
+}
+
+#[test]
+fn cpl_offset_nm_transforms_presets_roundtrip_panel_and_bounds() {
+    use Side::{Bottom, Top};
+    fn xy<'a>(m: &'a HashMap<String, Vec<String>>, r: &str) -> (&'a str, &'a str) {
+        (m[r][1].as_str(), m[r][2].as_str())
+    }
+    let def = FabOptions::default();
+    let export_cpl = |b: &BoardIr, tag: &str, opts: &FabOptions| -> HashMap<String, Vec<String>> {
+        let csv =
+            fs::read_to_string(export_fab(b, &fresh_tmp_dir(tag), opts).unwrap().cpl_csv).unwrap();
+        csv.lines()
+            .skip(1)
+            .map(|l| {
+                let c: Vec<String> = l.split(',').map(str::to_string).collect();
+                (c[0].clone(), c)
+            })
+            .collect()
+    };
+
+    let off = Pt::new(mm(-0.95), mm(1.43));
+    let mut spec: BoardSpec = toml::from_str(
+        "name=\"cpl_off\"\nsize_nm=[50000000,40000000]\n\
+         [footprints.OFF]\nkind=\"sot23\"\npin_count=3\ncpl_offset_nm=[-950000,1430000]\n\
+         [footprints.R]\nkind=\"chip2_pin\"\npackage=\"0603\"\n",
+    )
+    .unwrap();
+    let mk = |r: &str, fp: &str, side, rot_deg, cpl_offset_nm, cpl_rotation_offset_deg| Placement {
+        refdes: r.into(),
+        footprint: fp.into(),
+        pos: Pt::new(mm(20.0), mm(15.0)),
+        rot_deg,
+        side,
+        cpl_offset_nm,
+        cpl_rotation_offset_deg,
+        ..Default::default()
+    };
+    let rot_cases = [
+        ("T0", Top, 0.0, "19.0500", "16.4300", "270.00"),
+        ("T90", Top, 90.0, "18.5700", "14.0500", "0.00"),
+        ("T180", Top, 180.0, "20.9500", "13.5700", "90.00"),
+        ("T270", Top, 270.0, "21.4300", "15.9500", "180.00"),
+        ("T45", Top, 45.0, "18.3171", "15.3394", "315.00"),
+        ("B0", Bottom, 0.0, "19.0500", "13.5700", "90.00"),
+        ("B90", Bottom, 90.0, "21.4300", "14.0500", "0.00"),
+        ("B180", Bottom, 180.0, "20.9500", "16.4300", "270.00"),
+        ("B270", Bottom, 270.0, "18.5700", "15.9500", "180.00"),
+        ("B45", Bottom, 45.0, "20.3394", "13.3171", "45.00"),
+    ];
+    let ovr = Some(Pt::new(mm(2.0), mm(-0.5)));
+    let r_ovr = Some(Pt::new(mm(0.5), mm(-0.25)));
+    spec.placements = rot_cases
+        .iter()
+        .map(|&(r, s, rot, ..)| mk(r, "OFF", s, rot, None, 0.0))
+        .chain([
+            mk("Q_ROT", "OFF", Top, 90.0, None, 45.0),
+            mk("OVR", "OFF", Top, 90.0, ovr, 0.0),
+            mk("ZERO", "OFF", Bottom, 90.0, Some(Pt::new(0, 0)), 0.0),
+            mk("R_PLAIN", "R", Top, 90.0, None, 0.0),
+            mk("R_OVR", "R", Bottom, 270.0, r_ovr, 0.0),
+        ])
+        .collect();
+    let board = BoardIr::from_spec(&spec).unwrap();
+
+    // JLCPCB mm + preset offsets: cpl_offset_nm rotates by physical pl.rot_deg only.
+    let jlc_o = FabOptions {
+        cpl_preset_offsets: Some(true),
+        ..Default::default()
+    };
+    let jlc = export_cpl(&board, "cpl_off_jlc", &jlc_o);
+    let extra = [
+        ("Q_ROT", "18.5700", "14.0500", "45.00"),
+        ("OVR", "20.5000", "17.0000", "0.00"),
+        ("ZERO", "20.0000", "15.0000", "0.00"),
+        ("R_PLAIN", "20.0000", "15.0000", "90.00"),
+        ("R_OVR", "20.2500", "14.5000", "270.00"),
+    ];
+    for (r, ex, ey, erot) in rot_cases
+        .iter()
+        .map(|&(r, _, _, x, y, t)| (r, x, y, t))
+        .chain(extra)
+    {
+        assert_eq!((xy(&jlc, r), jlc[r][4].as_str()), ((ex, ey), erot), "{r}");
+    }
+
+    // MacroFab mil preset emits transformed coordinates in mils (2dp).
+    let mf_o = FabOptions {
+        cpl_preset: Some(AssemblyPreset::Macrofab),
+        ..Default::default()
+    };
+    let mf = export_cpl(&board, "cpl_off_mf", &mf_o);
+    assert_eq!(xy(&mf, "T0"), ("750.00", "646.85"));
+    assert_eq!(xy(&mf, "B90"), ("843.70", "553.15"));
+    assert_eq!(xy(&mf, "ZERO"), ("787.40", "590.55"));
+
+    // Panelization preserves footprint-level and placement-level cpl_offset_nm across copies.
+    let pan_cfg = PanelConfig {
+        rows: 1,
+        cols: 2,
+        rail_sides: RailSides::None,
+        tooling_holes: false,
+        fiducials: false,
+        ..Default::default()
+    };
+    let pan = export_cpl(
+        &panelize_board(&board, &pan_cfg).unwrap().0,
+        "cpl_off_pan",
+        &def,
+    );
+    assert_eq!(xy(&pan, "P1_T0"), ("19.0500", "16.4300"));
+    assert_eq!(xy(&pan, "P2_T0"), ("69.0500", "16.4300"));
+    assert_eq!(xy(&pan, "P2_OVR"), ("70.5000", "17.0000"));
+    assert_eq!(xy(&pan, "P2_ZERO"), ("70.0000", "15.0000"));
+
+    // TOML/JSON/BoardSpec::from_ir round-trip and rotated bottom subcircuit (footprint + placement offsets).
+    let parsed: BoardSpec = toml::from_str(
+        "name=\"rt\"\nsize_nm=[40000000,30000000]\n\
+         instances=[{subcircuit=\"PORT\",prefix=\"S1\",pos=[10000000,10000000],rot_deg=90.0,side=\"bottom\"}]\n\
+         placements=[{refdes=\"U2\",footprint=\"OFF\",pos=[20000000,15000000],cpl_offset_nm={x=0,y=0}}]\n\
+         [footprints.OFF]\nkind=\"sot23\"\npin_count=3\ncpl_offset_nm={x=-950000,y=1430000}\n\
+         [footprints.PLAIN]\nkind=\"chip2_pin\"\npackage=\"0603\"\n\
+         [subcircuits.PORT]\nplacements=[\
+           {refdes=\"J1\",footprint=\"OFF\",pos=[2000000,1000000],rot_deg=90.0},\
+           {refdes=\"J2\",footprint=\"PLAIN\",pos=[3000000,0],cpl_offset_nm=[-500000,250000]}]\n",
+    )
+    .unwrap();
+    let (s_toml, s_json) = (
+        render_spec_toml(&parsed).unwrap(),
+        serde_json::to_string(&parsed).unwrap(),
+    );
+    assert_eq!(parsed, toml::from_str(&s_toml).unwrap());
+    assert_eq!(parsed, serde_json::from_str(&s_json).unwrap());
+    let ir = BoardIr::from_spec(&parsed).unwrap();
+    assert_eq!(
+        ir,
+        serde_json::from_str(&serde_json::to_string(&ir).unwrap()).unwrap()
+    );
+    let back = BoardIr::from_spec(&BoardSpec::from_ir(ir.clone())).unwrap();
+    assert_eq!(back.footprints["OFF"].cpl_offset_nm, Some(off));
+    let offs: HashMap<_, _> = back
+        .placements
+        .iter()
+        .map(|p| (p.refdes.as_str(), p.cpl_offset_nm))
+        .collect();
+    assert_eq!(offs["S1_J2"], Some(Pt::new(-500_000, 250_000)));
+    assert_eq!(offs["U2"], Some(Pt::new(0, 0)));
+    let sub = export_cpl(&ir, "cpl_off_sub", &def);
+    assert_eq!(xy(&sub, "S1_J1"), ("10.0500", "10.5700"));
+    assert_eq!(xy(&sub, "S1_J2"), ("10.2500", "12.5000"));
+    assert_eq!(xy(&sub, "U2"), ("20.0000", "15.0000"));
+
+    // Omit cpl_offset_nm on serialization when None.
+    let plain: BoardSpec = toml::from_str(
+        "name=\"p\"\nsize_nm=[10000000,10000000]\nplacements=[{refdes=\"R1\",footprint=\"R\",pos=[5000000,5000000]}]\n\
+         [footprints.R]\nkind=\"chip2_pin\"\npackage=\"0603\"\n",
+    )
+    .unwrap();
+    let mut bad_ir = BoardIr::from_spec(&plain).unwrap();
+    for s in [
+        render_spec_toml(&plain).unwrap(),
+        serde_json::to_string(&plain).unwrap(),
+        serde_json::to_string(&bad_ir).unwrap(),
+    ] {
+        assert!(!s.contains("cpl_offset_nm"));
+    }
+
+    // Reject extreme/overflow cpl_offset_nm in spec validation, IR validation, and direct export_fab.
+    let base = "name=\"b\"\nsize_nm=[10000000,10000000]\n[footprints.R]\nkind=\"chip2_pin\"\npackage=\"0603\"\n";
+    for (pre, post) in [
+        ("", "cpl_offset_nm=[1000000001,0]\n"),
+        (
+            "placements=[{refdes=\"R1\",footprint=\"R\",pos=[0,0],cpl_offset_nm=[0,-1000000001]}]\n",
+            "",
+        ),
+        (
+            "",
+            "[subcircuits.S]\nplacements=[{refdes=\"R1\",footprint=\"R\",pos=[0,0],cpl_offset_nm=[-1000000001,0]}]\n",
+        ),
+    ] {
+        let err = BoardIr::from_spec(&toml::from_str(&format!("{pre}{base}{post}")).unwrap())
+            .unwrap_err();
+        assert!(err.contains("cpl_offset_nm"), "{err}");
+    }
+    let fab_err = |b: &BoardIr, tag| export_fab(b, &fresh_tmp_dir(tag), &def).unwrap_err();
+    for (fp_off, pl_off, tag) in [
+        (Some(Pt::new(i64::MAX, 0)), None, "cpl_bad_fp"),
+        (None, Some(Pt::new(i64::MIN, 0)), "cpl_bad_pl"),
+    ] {
+        bad_ir.footprints.get_mut("R").unwrap().cpl_offset_nm = fp_off;
+        bad_ir.placements[0].cpl_offset_nm = pl_off;
+        let ir_err = validate_board_ir_pins(&bad_ir, Path::new("m.json")).unwrap_err();
+        assert!(ir_err.contains("cpl_offset_nm"), "{ir_err}");
+        assert!(fab_err(&bad_ir, tag).contains("cpl_offset_nm"));
+    }
+    bad_ir.placements[0].pos = Pt::new(i64::MAX, 0);
+    bad_ir.placements[0].cpl_offset_nm = Some(Pt::new(mm(1.0), 0));
+    assert!(fab_err(&bad_ir, "cpl_pos_ov").contains("overflow"));
 }

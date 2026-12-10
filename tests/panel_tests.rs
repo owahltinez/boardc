@@ -29,6 +29,7 @@ fn sample_routed_board(two_sided: bool, l_shaped: bool) -> BoardIr {
         FootprintSpec::Chip2Pin {
             package: "0603".into(),
             height_nm: None,
+            cpl_offset_nm: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
         },

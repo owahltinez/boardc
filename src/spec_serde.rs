@@ -218,6 +218,7 @@ impl BoardSpec {
                         keepouts: fp.keepouts,
                         models: fp.models,
                         height_nm: fp.height_nm,
+                        cpl_offset_nm: fp.cpl_offset_nm,
                         pin_types: fp.pin_types,
                         pin_names: BTreeMap::new(),
                     },

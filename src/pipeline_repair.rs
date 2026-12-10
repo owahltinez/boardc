@@ -2071,6 +2071,7 @@ mask_to_copper_nm = 200000
                 keepouts: Vec::new(),
                 models: Vec::new(),
                 height_nm: None,
+                cpl_offset_nm: None,
                 pin_types: Default::default(),
                 pin_labels: Default::default(),
             },

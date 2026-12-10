@@ -861,6 +861,7 @@ fn parse_placed_footprint(
         exclude_from_pos,
         cpl_rotation_offset_deg: 0.0,
         height_nm: None,
+        cpl_offset_nm: None,
     });
     Ok(())
 }

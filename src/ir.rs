@@ -704,6 +704,8 @@ pub struct FootprintDef {
     pub models: Vec<Model3d>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height_nm: Option<Nm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpl_offset_nm: Option<Pt>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pin_types: BTreeMap<String, PinType>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -750,6 +752,8 @@ pub struct Placement {
     pub cpl_rotation_offset_deg: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height_nm: Option<Nm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpl_offset_nm: Option<Pt>,
 }
 
 #[derive(Deserialize)]
@@ -794,6 +798,8 @@ struct PlacementRaw {
     cpl_rotation_offset_deg: f64,
     #[serde(default)]
     height_nm: Option<Nm>,
+    #[serde(default)]
+    cpl_offset_nm: Option<Pt>,
 }
 
 impl<'de> Deserialize<'de> for Placement {
@@ -825,6 +831,7 @@ impl<'de> Deserialize<'de> for Placement {
             exclude_from_pos: raw.exclude_from_pos,
             cpl_rotation_offset_deg: raw.cpl_rotation_offset_deg,
             height_nm: raw.height_nm,
+            cpl_offset_nm: raw.cpl_offset_nm,
         })
     }
 }
@@ -1575,6 +1582,16 @@ impl BoardIr {
                 .get(&pl.footprint)
                 .and_then(|fp| fp.height_nm)
         })
+    }
+
+    pub fn effective_placement_cpl_offset_nm(&self, pl: &Placement) -> Pt {
+        pl.cpl_offset_nm
+            .or_else(|| {
+                self.footprints
+                    .get(&pl.footprint)
+                    .and_then(|fp| fp.cpl_offset_nm)
+            })
+            .unwrap_or_default()
     }
 
     pub fn keepout_matches_side(&self, layers: &[String], side: Side) -> bool {

@@ -78,6 +78,7 @@ fn overlapping_decoupling_caps_legalized_with_cap_proximity_and_zero_overlaps() 
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
     footprints.insert(
@@ -92,6 +93,7 @@ fn overlapping_decoupling_caps_legalized_with_cap_proximity_and_zero_overlaps() 
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
 
@@ -221,6 +223,7 @@ fn movable_cap_pushed_out_of_bga_shadow_and_keepout() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
     footprints.insert(
@@ -236,6 +239,7 @@ fn movable_cap_pushed_out_of_bga_shadow_and_keepout() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
 
@@ -347,6 +351,7 @@ fn power_via_solver_thermal_array_and_plane_drops_clean_drc_and_no_chokes() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
     footprints.insert(
@@ -361,6 +366,7 @@ fn power_via_solver_thermal_array_and_plane_drops_clean_drc_and_no_chokes() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
 
@@ -518,6 +524,7 @@ fn power_via_solver_does_not_seal_adjacent_bga_pads_and_cli_place_works() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
     footprints.insert(
@@ -533,6 +540,7 @@ fn power_via_solver_does_not_seal_adjacent_bga_pads_and_cli_place_works() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
 
@@ -691,6 +699,7 @@ fn legalize_placement_honors_allow_edge_overhang_while_enforcing_pads_and_courty
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
 
@@ -766,6 +775,7 @@ fn legalize_placement_overhang_enforces_courtyard_keepout_npth_cutout_and_stays_
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
     footprints.insert(
@@ -807,6 +817,7 @@ fn legalize_placement_overhang_enforces_courtyard_keepout_npth_cutout_and_stays_
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
     footprints.insert(
@@ -820,6 +831,7 @@ fn legalize_placement_overhang_enforces_courtyard_keepout_npth_cutout_and_stays_
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
     footprints.insert(
@@ -829,6 +841,7 @@ fn legalize_placement_overhang_enforces_courtyard_keepout_npth_cutout_and_stays_
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
 
@@ -957,6 +970,7 @@ fn six_layer_04mm_bga_pofv_gnd_allows_advisory_narrow_neck_on_vddcore() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
 
@@ -984,6 +998,7 @@ fn six_layer_04mm_bga_pofv_gnd_allows_advisory_narrow_neck_on_vddcore() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
 
@@ -1148,6 +1163,7 @@ fn bga_inner_pads_tied_via_multihop_locked_mesh_to_pofv_are_skipped() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
 
@@ -1312,6 +1328,7 @@ fn gnd_pad_fp() -> FootprintSpec {
         pin_types: Default::default(),
         pin_names: BTreeMap::new(),
         height_nm: None,
+        cpl_offset_nm: None,
     }
 }
 
@@ -1672,6 +1689,7 @@ fn locked_mesh_without_previas_resolves_blocked_pad_and_avoids_starvation() {
         pin_types: Default::default(),
         pin_names: BTreeMap::new(),
         height_nm: None,
+        cpl_offset_nm: None,
     };
 
     // Part A: C3 is alphabetically before F2 and blocked by keepout, tied via locked track to open F2.
@@ -1872,6 +1890,7 @@ fn outer_only_tht_pad_in_isolated_inner_pocket_does_not_skip_pads() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
 
@@ -1993,6 +2012,7 @@ fn issue84_power_via_rejects_oversized_drill_and_nsmd_overhang_pofv() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
     footprints.insert(
@@ -2008,6 +2028,7 @@ fn issue84_power_via_rejects_oversized_drill_and_nsmd_overhang_pofv() {
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
             height_nm: None,
+            cpl_offset_nm: None,
         },
     );
 
@@ -2216,6 +2237,7 @@ fn issue84_power_via_rejects_oversized_drill_and_nsmd_overhang_pofv() {
         pin_types: Default::default(),
         pin_names: BTreeMap::new(),
         height_nm: None,
+        cpl_offset_nm: None,
     };
     let mut fps_d = footprints;
     fps_d.insert("TH_25".into(), make_circ_thermal(2.5, Some(0)));
@@ -2308,6 +2330,7 @@ fn issue90_tht_fp(layers: &[&str]) -> FootprintSpec {
         pin_types: Default::default(),
         pin_names: BTreeMap::new(),
         height_nm: None,
+        cpl_offset_nm: None,
     }
 }
 

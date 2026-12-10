@@ -258,6 +258,7 @@ pub(crate) fn part_local_box(
         exclude_from_pos: false,
         cpl_rotation_offset_deg: 0.0,
         height_nm: None,
+        cpl_offset_nm: None,
     };
     let Some(fp) = board.footprints.get(&pl.footprint) else {
         return (-500_000.0, -500_000.0, 500_000.0, 500_000.0);
