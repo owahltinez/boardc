@@ -647,38 +647,124 @@ fn preflight_pipeline_and_cli_erc_report_and_gate_on_erc_errors() {
     let bad_build = compile_board(bad_ir, &cfg_nogate).unwrap();
     assert!(!bad_build.ok, "ERC error must mark BuildReport.ok = false");
 
-    // CLI `boardc erc` on TOML, exported .kicad_pcb, JSON BoardIr, and `boardc preflight`.
-    let out_clean = run_cli(&["erc", clean_path.to_str().unwrap(), "--json"]);
-    assert!(out_clean.status.success());
+    // CLI `boardc erc` on TOML, exported .kicad_pcb, JSON BoardIr, `boardc preflight`, and `boardc build`.
+    let (clean, warn, bad) = (
+        clean_path.to_str().unwrap(),
+        warn_path.to_str().unwrap(),
+        bad_path.to_str().unwrap(),
+    );
+    let check_cli = |args: &[&str], ok: bool, err_sub: &str| -> Vec<u8> {
+        let out = run_cli(args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), ok, "args={args:?} stderr={stderr}");
+        if !err_sub.is_empty() {
+            assert!(
+                stderr.contains(err_sub),
+                "args={args:?} expected stderr to contain {err_sub:?}, got:\n{stderr}"
+            );
+        }
+        out.stdout
+    };
+
+    let out_clean = check_cli(&["erc", clean, "--json"], true, "");
     assert!(
-        serde_json::from_slice::<ErcReport>(&out_clean.stdout)
+        serde_json::from_slice::<ErcReport>(&out_clean)
             .unwrap()
             .passed
     );
+    let out_clean_txt = check_cli(&["erc", clean], true, "");
+    assert!(
+        String::from_utf8(out_clean_txt)
+            .unwrap()
+            .contains("ERC PASSED")
+    );
 
-    let out_bad = run_cli(&["erc", bad_path.to_str().unwrap(), "--json"]);
-    assert!(out_bad.status.success());
-    let rep_bad: ErcReport = serde_json::from_slice(&out_bad.stdout).unwrap();
+    let rep_warn: ErcReport =
+        serde_json::from_slice(&check_cli(&["erc", warn, "--json"], true, "")).unwrap();
+    assert!(rep_warn.passed && rep_warn.error_count == 0 && rep_warn.warning_count >= 1);
+
+    let rep_bad: ErcReport =
+        serde_json::from_slice(&check_cli(&["erc", bad, "--json"], false, "ERC failed")).unwrap();
     assert!(!rep_bad.passed && rep_bad.error_count >= 1);
 
-    let out_bad_txt = run_cli(&["erc", bad_path.to_str().unwrap()]);
+    let out_bad_txt = check_cli(&["erc", bad], false, "ERC failed");
     assert!(
-        String::from_utf8(out_bad_txt.stdout)
+        String::from_utf8(out_bad_txt)
             .unwrap()
             .contains("ERC FAILED")
     );
 
-    let out_warn_pf = run_cli(&["preflight", warn_path.to_str().unwrap()]);
-    assert!(out_warn_pf.status.success());
-    let warn_pf_txt = String::from_utf8(out_warn_pf.stdout).unwrap();
+    let out_clean_pf = check_cli(&["preflight", clean, "--json"], true, "");
     assert!(
-        warn_pf_txt.contains("0 ERC errors (1 warnings)"),
+        serde_json::from_slice::<PreflightSummary>(&out_clean_pf)
+            .unwrap()
+            .ok
+    );
+
+    let warn_pf_txt = String::from_utf8(check_cli(&["preflight", warn], true, "")).unwrap();
+    assert!(
+        warn_pf_txt.contains("Preflight PASSED")
+            && warn_pf_txt.contains("0 ERC errors (1 warnings)"),
         "unexpected preflight output:\n{warn_pf_txt}"
     );
 
-    let out_pf = run_cli(&["preflight", bad_path.to_str().unwrap(), "--json"]);
-    let pf_cli: PreflightSummary = serde_json::from_slice(&out_pf.stdout).unwrap();
+    let pf_cli: PreflightSummary = serde_json::from_slice(&check_cli(
+        &["preflight", bad, "--json"],
+        false,
+        "preflight failed",
+    ))
+    .unwrap();
     assert!(!pf_cli.ok && !pf_cli.erc_violations.is_empty());
+
+    let out_pf_txt = check_cli(&["preflight", bad], false, "preflight failed");
+    assert!(
+        String::from_utf8(out_pf_txt)
+            .unwrap()
+            .contains("Preflight FAILED")
+    );
+
+    let build_clean_json: serde_json::Value = serde_json::from_slice(&check_cli(
+        &["build", clean, "--no-cache", "--json"],
+        true,
+        "",
+    ))
+    .unwrap();
+    assert_eq!(build_clean_json["ok"], true);
+    let out_build_clean_txt = check_cli(&["build", clean, "--no-cache"], true, "");
+    assert!(
+        String::from_utf8(out_build_clean_txt)
+            .unwrap()
+            .contains("Build OK:")
+    );
+
+    let build_warn_json: serde_json::Value = serde_json::from_slice(&check_cli(
+        &["build", warn, "--no-cache", "--json"],
+        true,
+        "",
+    ))
+    .unwrap();
+    assert_eq!(build_warn_json["ok"], true);
+
+    let build_bad_json: serde_json::Value = serde_json::from_slice(&check_cli(
+        &["build", bad, "--no-cache", "--json"],
+        false,
+        "build failed",
+    ))
+    .unwrap();
+    assert_eq!(build_bad_json["ok"], false);
+
+    let out_build_bad_txt = check_cli(&["build", bad, "--no-cache"], false, "build failed");
+    assert!(
+        String::from_utf8(out_build_bad_txt)
+            .unwrap()
+            .contains("Build FAILED:")
+    );
+
+    check_cli(
+        &["build", bad, "--no-cache", "--fail-on-preflight", "--json"],
+        false,
+        "preflight failed with hard blockers",
+    );
 
     let kicad_out = dir.join("clean.kicad_pcb");
     assert!(

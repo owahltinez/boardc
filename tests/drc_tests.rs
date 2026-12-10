@@ -8,7 +8,7 @@ use boardc::ir::{
     BgaShadowRule, BoardIr, BoardSpec, CapProximityRule, Constraints, DesignRules, FilledPour,
     FootprintDef, FootprintSpec, Keepout, KeepoutKind, LayerDef, LayerKind, MatchGroupRule,
     MaxLengthRule, MaxViasRule, MinViasRule, NetClass, NetDef, Nm, PadDef, PadKind, PadShape,
-    Placement, PourPoly, PourSpec, Pt, Side, Track, Via, mm, um,
+    Placement, PourPoly, PourSpec, Pt, Side, Track, Via, mm, save_board_json, um,
 };
 use boardc::route::{RouteOptions, route_board_ir};
 use boardc::teardrops::generate_teardrops;
@@ -849,22 +849,59 @@ fn cli_drc_json_reports_native_violations_and_hotspots() {
         locked: false,
         tented: true,
     });
-    let board = BoardIr::from_spec(&spec).unwrap();
-
     let tmp_dir = std::env::temp_dir().join("boardc_test_drc_cli");
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let board_path = tmp_dir.join("board.json");
-    std::fs::write(&board_path, serde_json::to_string_pretty(&board).unwrap()).unwrap();
+    save_board_json(&BoardIr::from_spec(&spec).unwrap(), &board_path).unwrap();
 
-    let out_native = Command::new(env!("CARGO_BIN_EXE_boardc"))
-        .args(["drc", board_path.to_str().unwrap(), "--json"])
-        .output()
-        .unwrap();
-    assert!(out_native.status.success());
-    let rep: DrcReport = serde_json::from_slice(&out_native.stdout).unwrap();
-    assert!(!rep.passed);
-    assert!(rep.error_count > 0);
-    assert!(!rep.hotspots.is_empty());
+    let run_drc = |path: &std::path::Path, json: bool, ok: bool| -> String {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_boardc"));
+        cmd.args(["drc", path.to_str().unwrap()]);
+        if json {
+            cmd.arg("--json");
+        }
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.success(),
+            ok,
+            "path={} json={json} stderr={stderr}",
+            path.display()
+        );
+        if !ok {
+            assert!(
+                stderr.contains("DRC failed"),
+                "path={} json={json} stderr={stderr}",
+                path.display()
+            );
+        }
+        stdout
+    };
+
+    let rep: DrcReport = serde_json::from_str(&run_drc(&board_path, true, false)).unwrap();
+    assert!(!rep.passed && rep.error_count > 0 && !rep.hotspots.is_empty());
+
+    let txt = run_drc(&board_path, false, false);
+    assert!(txt.contains("DRC FAILED"), "stdout: {txt}");
+
+    let mut clean_spec = spec;
+    clean_spec.vias.clear();
+    let clean_path = tmp_dir.join("clean.json");
+    save_board_json(&BoardIr::from_spec(&clean_spec).unwrap(), &clean_path).unwrap();
+
+    let clean_rep: DrcReport = serde_json::from_str(&run_drc(&clean_path, true, true)).unwrap();
+    assert!(clean_rep.passed && clean_rep.error_count == 0);
+    let clean_txt = run_drc(&clean_path, false, true);
+    assert!(clean_txt.contains("DRC PASSED"), "stdout: {clean_txt}");
+
+    let mut warn_spec = clean_spec;
+    warn_spec.rules.max_top_height_nm = Some(mm(5.0));
+    let warn_path = tmp_dir.join("warn.json");
+    save_board_json(&BoardIr::from_spec(&warn_spec).unwrap(), &warn_path).unwrap();
+
+    let warn_rep: DrcReport = serde_json::from_str(&run_drc(&warn_path, true, true)).unwrap();
+    assert!(warn_rep.passed && warn_rep.error_count == 0 && warn_rep.warning_count > 0);
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

@@ -5567,10 +5567,22 @@ locked = true
     )
     .unwrap();
     let run_manual = run_cli(&["--reroute-nets", "N1"]);
+    assert!(!run_manual.status.success());
     assert!(
-        run_manual.status.success(),
-        "run_manual failed: {}",
+        String::from_utf8_lossy(&run_manual.stderr).contains("build failed"),
+        "unexpected stderr: {}",
         String::from_utf8_lossy(&run_manual.stderr)
+    );
+    let j_manual: serde_json::Value = serde_json::from_slice(&run_manual.stdout).unwrap();
+    assert_eq!(j_manual["ok"], false);
+    assert_eq!(j_manual["drc"]["passed"], false);
+    let manual_viols = j_manual["drc"]["violations"].as_array().unwrap();
+    assert!(
+        !manual_viols.is_empty()
+            && manual_viols
+                .iter()
+                .all(|v| v["kind"] == "track_dangling" && v["net_a"] == "N4"),
+        "expected only N4 track_dangling DRC error: {manual_viols:?}"
     );
     let b_manual = boardc::ir::load_board_json(&board_json).unwrap();
     assert!(b_manual.tracks.iter().any(|t| t.net == "N2"), "N2 lost");
@@ -5589,11 +5601,15 @@ locked = true
 
     // 7. Newly `--ignore`d net N2 is not resurrected from prior out_dir board.json.
     let run_ignored = run_cli(&["--reroute-nets", "N1", "--ignore", "N2"]);
+    assert!(!run_ignored.status.success());
     assert!(
-        run_ignored.status.success(),
-        "run_ignored failed: {}",
+        String::from_utf8_lossy(&run_ignored.stderr).contains("build failed"),
+        "unexpected stderr: {}",
         String::from_utf8_lossy(&run_ignored.stderr)
     );
+    let j_ignored: serde_json::Value = serde_json::from_slice(&run_ignored.stdout).unwrap();
+    assert_eq!(j_ignored["ok"], false);
+    assert_eq!(j_ignored["drc"]["passed"], false);
     let b_ignored = boardc::ir::load_board_json(&board_json).unwrap();
     assert!(
         !b_ignored.tracks.iter().any(|t| t.net == "N2"),

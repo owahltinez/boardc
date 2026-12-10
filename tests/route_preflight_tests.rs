@@ -754,7 +754,12 @@ fn preflight_catches_courtyard_cap_proximity_pinched_zone_and_sealed_bga_fast() 
         .args(["preflight", board_path.to_str().unwrap(), "--json"])
         .output()
         .unwrap();
-    assert!(cli_out.status.success());
+    assert!(!cli_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&cli_out.stderr).contains("preflight failed"),
+        "stderr: {}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
     let cli_summary: PreflightSummary = serde_json::from_slice(&cli_out.stdout).unwrap();
     assert!(!cli_summary.ok);
     assert!(!cli_summary.sealed_pads.is_empty());

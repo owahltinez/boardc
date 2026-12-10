@@ -779,6 +779,9 @@ fn run(cli: Cli) -> Result<(), String> {
                     report.elapsed_ms,
                 );
             }
+            if !report.ok {
+                return Err("build failed".into());
+            }
             Ok(())
         }
         Command::Preflight {
@@ -812,6 +815,9 @@ fn run(cli: Cli) -> Result<(), String> {
                     summary.grid_step_um,
                     summary.elapsed_ms,
                 );
+            }
+            if !summary.ok {
+                return Err("preflight failed".into());
             }
             Ok(())
         }
@@ -997,6 +1003,9 @@ fn run(cli: Cli) -> Result<(), String> {
                     println!("  [{}] {sev} {:?}: {}", i + 1, v.kind, v.message);
                 }
             }
+            if !report.passed {
+                return Err("ERC failed".into());
+            }
             Ok(())
         }
         Command::Drc { input, json } => {
@@ -1024,6 +1033,9 @@ fn run(cli: Cli) -> Result<(), String> {
                         hs.action_hint
                     );
                 }
+            }
+            if !report.passed {
+                return Err("DRC failed".into());
             }
             Ok(())
         }
