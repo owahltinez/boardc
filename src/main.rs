@@ -384,12 +384,15 @@ enum Command {
         /// CPL CSV column preset (jlcpcb, pcbway, macrofab, ipc).
         #[arg(long, value_enum)]
         cpl_format: Option<AssemblyPresetArg>,
-        /// Apply known footprint rotation offsets for the active CPL preset (e.g. JLCPCB SOT-23-3).
+        /// Apply default footprint rotation offsets for the active CPL preset (e.g. +270 deg for JLCPCB SOT-23-3 -BR; verify per LCSC part).
         #[arg(long, conflicts_with = "no_cpl_preset_offsets")]
         cpl_preset_offsets: bool,
         /// Disable preset-specific CPL footprint rotation offsets even if enabled in [fab].
         #[arg(long)]
         no_cpl_preset_offsets: bool,
+        /// Verify emitted CPL poses against LCSC assembly-library 0-deg pad coordinates JSON.
+        #[arg(long, value_name = "FOOTPRINTS_JSON")]
+        cpl_check: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -1061,6 +1064,7 @@ fn run(cli: Cli) -> Result<(), String> {
             cpl_format,
             cpl_preset_offsets,
             no_cpl_preset_offsets,
+            cpl_check,
             json,
         } => {
             let ir = load_board_input(&input)?;
@@ -1091,6 +1095,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     bom_preset: bom_format.map(Into::into),
                     cpl_preset: cpl_format.map(Into::into),
                     cpl_preset_offsets: resolved_cpl_preset_offsets,
+                    cpl_check,
                     auto_refdes: resolved_auto_refdes,
                     refdes_stroke_nm,
                     ..Default::default()

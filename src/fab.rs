@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::fab_assembly::{has_bottom_assembly, render_assembly_svg};
 use crate::fab_bom::{emit_bom_csv_with, render_cpl_csv_with, resolve_fab_config};
+use crate::fab_cpl_check::check_cpl_footprints_with;
+pub use crate::fab_cpl_check::{CplFootprintMap, check_cpl_footprints, load_cpl_footprints};
 pub use crate::fab_drills::render_drill_report;
 use crate::fab_drills::{
     collect_drill_sections, emit_excellon_section, format_drill_report,
@@ -51,6 +53,8 @@ pub struct FabOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpl_preset_offsets: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpl_check: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_refdes: Option<AutoRefdes>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refdes_stroke_nm: Option<Nm>,
@@ -74,6 +78,7 @@ impl Default for FabOptions {
             bom_include_dnp: None,
             cpl_include_dnp: None,
             cpl_preset_offsets: None,
+            cpl_check: None,
             auto_refdes: None,
             refdes_stroke_nm: None,
         }
@@ -138,6 +143,10 @@ pub fn export_fab(
     board.fab.validate()?;
     fab.validate()?;
     let cpl_content = render_cpl_csv_with(board, &fab)?;
+    if let Some(ref check_path) = cfg.cpl_check {
+        let footprints = load_cpl_footprints(check_path)?;
+        check_cpl_footprints_with(board, &fab, &footprints)?;
+    }
     fs::create_dir_all(out_dir)
         .map_err(|e| format!("failed to create fab dir '{}': {e}", out_dir.display()))?;
     let cu_layers = board.copper_layer_names();

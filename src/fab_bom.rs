@@ -355,38 +355,59 @@ fn is_boardc_sot23_3(fp: &FootprintDef) -> bool {
     seen == 0b111
 }
 
-pub(crate) fn placement_cpl_pos_nm(board: &BoardIr, pl: &Placement) -> Result<Pt, String> {
-    if !pl.rot_deg.is_finite() {
-        return Err(format!("placement '{}' has non-finite rotation", pl.refdes));
-    }
-    let offset = board.effective_placement_cpl_offset_nm(pl);
-    if offset == Pt::default() {
-        return Ok(pl.pos);
-    }
-    let owner = format!("placement '{}'", pl.refdes);
-    validate_cpl_offset_nm(&owner, "cpl_offset_nm", offset)?;
-    local_to_board_checked(offset, pl.pos.x, pl.pos.y, pl.rot_deg, pl.side)
-        .ok_or_else(|| format!("{owner} CPL position overflows i64"))
-}
-
-pub(crate) fn placement_cpl_rotation_deg(pl: &Placement, preset_offset_deg: f64) -> f64 {
-    let base_rot = match pl.side {
-        Side::Top => pl.rot_deg,
-        Side::Bottom => (180.0 - pl.rot_deg).rem_euclid(360.0),
-    };
-    (base_rot + preset_offset_deg + pl.cpl_rotation_offset_deg).rem_euclid(360.0)
-}
-
-pub(crate) fn render_cpl_csv_with(board: &BoardIr, fab: &FabConfig) -> Result<String, String> {
-    let cols = &fab.cpl_columns;
+pub(crate) fn active_cpl_placements<'a>(board: &'a BoardIr, fab: &FabConfig) -> Vec<&'a Placement> {
     let mut active: Vec<&Placement> = board
         .placements
         .iter()
         .filter(|p| !p.exclude_from_pos && (fab.cpl_include_dnp || !p.dnp))
         .collect();
     active.sort_by(|a, b| a.refdes.cmp(&b.refdes));
+    active
+}
 
-    let apply_jlcpcb_offsets = fab.cpl_preset_offsets && fab.cpl_preset == AssemblyPreset::Jlcpcb;
+pub(crate) fn placement_cpl_pose(
+    board: &BoardIr,
+    fab: &FabConfig,
+    pl: &Placement,
+) -> Result<(Pt, f64), String> {
+    if !pl.rot_deg.is_finite() || !pl.cpl_rotation_offset_deg.is_finite() {
+        return Err(format!(
+            "placement '{}' has non-finite rotation or CPL offset",
+            pl.refdes
+        ));
+    }
+    let offset = board.effective_placement_cpl_offset_nm(pl);
+    let pos = if offset == Pt::default() {
+        pl.pos
+    } else {
+        let owner = format!("placement '{}'", pl.refdes);
+        validate_cpl_offset_nm(&owner, "cpl_offset_nm", offset)?;
+        local_to_board_checked(offset, pl.pos.x, pl.pos.y, pl.rot_deg, pl.side)
+            .ok_or_else(|| format!("{owner} CPL position overflows i64"))?
+    };
+    let preset_offset = if fab.cpl_preset_offsets
+        && fab.cpl_preset == AssemblyPreset::Jlcpcb
+        && board
+            .footprints
+            .get(&pl.footprint)
+            .is_some_and(is_boardc_sot23_3)
+    {
+        270.0
+    } else {
+        0.0
+    };
+    let base_rot = match pl.side {
+        Side::Top => pl.rot_deg.rem_euclid(360.0),
+        Side::Bottom => 180.0 - pl.rot_deg.rem_euclid(360.0),
+    };
+    let rot =
+        (base_rot + preset_offset + pl.cpl_rotation_offset_deg.rem_euclid(360.0)).rem_euclid(360.0);
+    Ok((pos, rot))
+}
+
+pub(crate) fn render_cpl_csv_with(board: &BoardIr, fab: &FabConfig) -> Result<String, String> {
+    let cols = &fab.cpl_columns;
+    let active = active_cpl_placements(board, fab);
     let needs_size = cols.iter().any(|c| {
         matches!(
             c.field,
@@ -399,24 +420,7 @@ pub(crate) fn render_cpl_csv_with(board: &BoardIr, fab: &FabConfig) -> Result<St
     write_csv_header(&mut out, cols.iter().map(|c| c.header.trim()));
 
     for pl in active {
-        if !pl.rot_deg.is_finite() || !pl.cpl_rotation_offset_deg.is_finite() {
-            return Err(format!(
-                "placement '{}' has non-finite rotation or CPL offset",
-                pl.refdes
-            ));
-        }
-        let preset_offset = if apply_jlcpcb_offsets
-            && board
-                .footprints
-                .get(&pl.footprint)
-                .is_some_and(is_boardc_sot23_3)
-        {
-            270.0
-        } else {
-            0.0
-        };
-        let cpl_pos = placement_cpl_pos_nm(board, pl)?;
-        let rot = placement_cpl_rotation_deg(pl, preset_offset);
+        let (cpl_pos, rot) = placement_cpl_pose(board, fab, pl)?;
         let (w_nm, h_nm) = if needs_size {
             *size_cache
                 .entry(pl.footprint.as_str())

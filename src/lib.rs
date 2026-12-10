@@ -24,6 +24,7 @@ pub mod erc;
 pub mod fab;
 mod fab_assembly;
 mod fab_bom;
+mod fab_cpl_check;
 mod fab_drills;
 mod fab_gerber;
 mod fab_ipc2581;
