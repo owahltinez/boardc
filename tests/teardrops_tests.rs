@@ -1,17 +1,19 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::PathBuf;
+use std::process::Command;
 
 use boardc::drc::{ViolationKind, check_board_drc};
 use boardc::fab::{FabOptions, export_fab};
-use boardc::geom::polygon_signed_area_2;
+use boardc::geom::{point_in_polygon, polygon_signed_area_2};
 use boardc::ir::{
     BBoxNm, BoardIr, BoardSpec, DesignRules, DiffPairRule, FootprintDef, FootprintSpec, Keepout,
     KeepoutKind, LayerDef, LayerKind, PadDef, PadKind, PadShape, Placement, PourSpec, Pt, Side,
     Teardrop, TeardropConfig, TeardropTarget, Track, Via, mm,
 };
-use boardc::kicad_export::export_kicad_pcb;
-use boardc::kicad_io::import_kicad_pcb;
+use boardc::kicad_export::{export_kicad_pcb, render_kicad_pcb};
+use boardc::kicad_io::{import_kicad_pcb, parse_kicad_pcb};
 use boardc::svg::{SvgOptions, render_board_svg};
 use boardc::teardrops::generate_teardrops;
 use boardc::verify::verify_fab_outputs;
@@ -507,4 +509,186 @@ fn off_center_circle_tight_rect_shrink_and_diff_pair_parity() {
     assert!(board.filled_teardrops.iter().any(|t| t.net == "DP_P"));
     let drc = check_board_drc(&board);
     assert!(drc.passed, "edge-case DRC errors: {:?}", drc.violations);
+}
+
+struct DirGuard(PathBuf);
+
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn kicad_export_via_and_pad_teardrops_roundtrip_and_kicad_cli_load() {
+    let mut board = two_layer_board("td_kicad_cli");
+    board.placements.push(place("U1", "PAD", 4.0, 7.5, "SIG"));
+    board.placements.push(place("U2", "PAD", 16.0, 7.5, "SIG"));
+    for x in [8.0, 12.0] {
+        board.vias.push(Via {
+            net: "SIG".into(),
+            pos: Pt::new(mm(x), mm(7.5)),
+            diameter: mm(0.8),
+            drill: mm(0.3),
+            layers: ("F.Cu".into(), "B.Cu".into()),
+            locked: true,
+            tented: true,
+        });
+    }
+    board
+        .tracks
+        .push(track("SIG", "F.Cu", (4.0, 7.5), (8.0, 7.5), 0.2));
+    board
+        .tracks
+        .push(track("SIG", "B.Cu", (8.0, 7.5), (12.0, 7.5), 0.2));
+    board
+        .tracks
+        .push(track("SIG", "F.Cu", (12.0, 7.5), (16.0, 7.5), 0.2));
+    board.teardrops.enabled = true;
+
+    let rep = generate_teardrops(&mut board).unwrap();
+    assert!(rep.pad_teardrops >= 2);
+    assert!(rep.via_teardrops >= 4);
+    let drc = check_board_drc(&board);
+    assert!(drc.passed, "teardrop DRC errors: {:?}", drc.violations);
+
+    let dir = DirGuard(tmp_dir("kicad_via_td"));
+    let kicad_path = dir.0.join("board.kicad_pcb");
+    export_kicad_pcb(&board, &kicad_path, true).unwrap();
+
+    let pcb_text = fs::read_to_string(&kicad_path).unwrap();
+    assert_eq!(
+        pcb_text.matches("(attr (teardrop (type padvia)))").count(),
+        board.filled_teardrops.len()
+    );
+    assert!(!pcb_text.contains("(type via)"));
+
+    let imported = import_kicad_pcb(&kicad_path, None).unwrap();
+    assert_eq!(
+        imported.filled_teardrops.len(),
+        board.filled_teardrops.len()
+    );
+    let count_target = |t| {
+        imported
+            .filled_teardrops
+            .iter()
+            .filter(|td| td.target == t)
+            .count()
+    };
+    assert_eq!(count_target(TeardropTarget::Pad), rep.pad_teardrops);
+    assert_eq!(count_target(TeardropTarget::Via), rep.via_teardrops);
+
+    let kicad_home = dir.0.join("kicad_home");
+    fs::create_dir_all(&kicad_home).unwrap();
+    let kicad_cmd = || {
+        let mut cmd = Command::new("kicad-cli");
+        cmd.env("HOME", &kicad_home)
+            .env("XDG_CONFIG_HOME", &kicad_home)
+            .env("XDG_CACHE_HOME", &kicad_home)
+            .env("XDG_DATA_HOME", &kicad_home);
+        cmd
+    };
+    let ver_out = match kicad_cmd().arg("--version").output() {
+        Ok(out) => out,
+        Err(e) if e.kind() == ErrorKind::NotFound => return,
+        Err(e) => panic!("failed to invoke kicad-cli --version: {e}"),
+    };
+    let major: Option<u32> = String::from_utf8_lossy(&ver_out.stdout)
+        .trim()
+        .split('.')
+        .next()
+        .and_then(|s| s.parse().ok());
+    if !ver_out.status.success() || major.is_none_or(|m| m < 9) {
+        return;
+    }
+
+    let drc_out = dir.0.join("drc.json");
+    let out = kicad_cmd()
+        .args(["pcb", "drc", "--format", "json", "--output"])
+        .arg(&drc_out)
+        .arg(&kicad_path)
+        .output()
+        .expect("failed to invoke kicad-cli pcb drc");
+    assert!(
+        out.status.success(),
+        "kicad-cli failed to load exported board: status={}\nstdout={}\nstderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let drc_text = fs::read_to_string(&drc_out).expect("kicad-cli did not write DRC report");
+    let drc_json: serde_json::Value =
+        serde_json::from_str(&drc_text).expect("invalid kicad-cli DRC JSON");
+    let errors: Vec<_> = drc_json["violations"]
+        .as_array()
+        .expect("DRC JSON missing violations array")
+        .iter()
+        .filter(|v| v["severity"].as_str() == Some("error"))
+        .collect();
+    assert!(errors.is_empty(), "kicad-cli DRC errors: {errors:#?}");
+    let unconnected = drc_json["unconnected_items"]
+        .as_array()
+        .expect("DRC JSON missing unconnected_items array");
+    assert!(
+        unconnected.is_empty(),
+        "kicad-cli unconnected items: {unconnected:#?}"
+    );
+}
+
+#[test]
+fn kicad_import_prefers_exact_vertex_anchor_for_via_teardrop_overlapping_pad() {
+    let mut board = two_layer_board("td_nonconcentric_via");
+    board.footprints.insert(
+        "BIG_RECT".into(),
+        smd_fp_def(
+            "BIG_RECT",
+            PadShape::Rect {
+                width: mm(2.4),
+                height: mm(1.6),
+            },
+        ),
+    );
+    board
+        .placements
+        .push(place("U1", "BIG_RECT", 5.0, 7.5, "SIG"));
+    board.placements.push(place("U2", "PAD", 2.0, 7.5, "SIG"));
+    let via_pos = Pt::new(mm(5.6), mm(7.5));
+    board.vias.push(Via {
+        net: "SIG".into(),
+        pos: via_pos,
+        diameter: mm(0.8),
+        drill: mm(0.3),
+        layers: ("F.Cu".into(), "B.Cu".into()),
+        locked: true,
+        tented: true,
+    });
+    board
+        .tracks
+        .push(track("SIG", "F.Cu", (5.6, 7.5), (2.0, 7.5), 0.2));
+    board.teardrops.enabled = true;
+
+    let rep = generate_teardrops(&mut board).unwrap();
+    assert_eq!(rep.via_teardrops, 1);
+    assert_eq!(rep.pad_teardrops, 2);
+
+    let imported = parse_kicad_pcb(&render_kicad_pcb(&board), None).unwrap();
+    let via_tds: Vec<_> = imported
+        .filled_teardrops
+        .iter()
+        .filter(|td| td.target == TeardropTarget::Via)
+        .collect();
+    assert_eq!(via_tds.len(), 1);
+    assert_eq!(via_tds[0].anchor, via_pos);
+    assert!(point_in_polygon(
+        Pt::new(mm(5.0), mm(7.5)),
+        &via_tds[0].poly
+    ));
+    assert_eq!(
+        imported
+            .filled_teardrops
+            .iter()
+            .filter(|td| td.target == TeardropTarget::Pad)
+            .count(),
+        rep.pad_teardrops
+    );
 }

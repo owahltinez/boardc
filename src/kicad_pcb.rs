@@ -266,44 +266,47 @@ pub fn parse_kicad_pcb(src: &str, pro_json_opt: Option<&str>) -> Result<BoardIr,
 
     for td in &mut filled_teardrops {
         let td_bb = BBoxNm::from_pts(&td.poly);
-        let find_pad = || {
+        let matches_pt = |pt: Pt, exact: bool| {
+            td_bb.contains_pt(pt)
+                && if exact {
+                    td.poly.contains(&pt)
+                } else {
+                    point_in_polygon(pt, &td.poly)
+                }
+        };
+        let find_pad = |exact: bool| {
             pad_anchors
                 .iter()
                 .find(|(p_net, p_layers, center)| {
                     p_net == &td.net
                         && p_layers.iter().any(|l| l == &td.layer)
-                        && td_bb.contains_pt(*center)
-                        && point_in_polygon(*center, &td.poly)
+                        && matches_pt(*center, exact)
                 })
                 .map(|(_, _, c)| *c)
         };
-        let find_via = || {
+        let find_via = |exact: bool| {
             vias.iter()
                 .find(|v| {
                     v.net == td.net
                         && v.touches_layer(&td.layer, &layers)
-                        && td_bb.contains_pt(v.pos)
-                        && point_in_polygon(v.pos, &td.poly)
+                        && matches_pt(v.pos, exact)
                 })
                 .map(|v| v.pos)
         };
-        match td.target {
-            TeardropTarget::Via => {
-                if let Some(pos) = find_via() {
-                    td.anchor = pos;
-                } else if let Some(pos) = find_pad() {
-                    td.target = TeardropTarget::Pad;
-                    td.anchor = pos;
-                }
-            }
-            TeardropTarget::Pad => {
-                if let Some(pos) = find_pad() {
-                    td.anchor = pos;
-                } else if let Some(pos) = find_via() {
-                    td.target = TeardropTarget::Via;
-                    td.anchor = pos;
-                }
-            }
+        let order = match td.target {
+            TeardropTarget::Via => [TeardropTarget::Via, TeardropTarget::Pad],
+            TeardropTarget::Pad => [TeardropTarget::Pad, TeardropTarget::Via],
+        };
+        // Prefer exact vertex match so a non-concentric via teardrop overlapping a pad center keeps its via anchor.
+        let hit = [true, false].into_iter().find_map(|exact| {
+            order.into_iter().find_map(|tgt| match tgt {
+                TeardropTarget::Via => find_via(exact).map(|p| (tgt, p)),
+                TeardropTarget::Pad => find_pad(exact).map(|p| (tgt, p)),
+            })
+        });
+        if let Some((target, pos)) = hit {
+            td.target = target;
+            td.anchor = pos;
         }
     }
 

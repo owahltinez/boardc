@@ -6,9 +6,7 @@ use std::path::Path;
 use serde_json::json;
 
 use crate::geom::{ensure_ccw, polygon_signed_area_2};
-use crate::ir::{
-    BoardIr, LayerKind, Nm, PourPoly, Pt, SOLDER_MASK_THICKNESS_NM, TeardropTarget, nm_to_mm,
-};
+use crate::ir::{BoardIr, LayerKind, Nm, PourPoly, Pt, SOLDER_MASK_THICKNESS_NM, nm_to_mm};
 use crate::kicad_export_items::{
     UuidGen, esc, write_closed_poly_lines, write_footprints, write_graphic, write_keepout,
     write_pts,
@@ -558,10 +556,6 @@ pub fn render_kicad_pcb(board: &BoardIr) -> String {
             continue;
         }
         let net_id = net_ids.get(&td.net).copied().unwrap_or(0);
-        let td_type = match td.target {
-            TeardropTarget::Via => "via",
-            TeardropTarget::Pad => "padvia",
-        };
         let _ = writeln!(out, "\t(zone");
         let _ = writeln!(out, "\t\t(net {net_id})");
         let _ = writeln!(out, "\t\t(net_name \"{}\")", esc(&td.net));
@@ -571,7 +565,8 @@ pub fn render_kicad_pcb(board: &BoardIr) -> String {
         let _ = writeln!(out, "\t\t(connect_pads yes (clearance 0.000000))");
         let _ = writeln!(out, "\t\t(min_thickness 0.000000)");
         let _ = writeln!(out, "\t\t(fill yes)");
-        let _ = writeln!(out, "\t\t(attr (teardrop (type {td_type})))");
+        // KiCad 10 only accepts `padvia` and `track_end` for teardrop zone attrs.
+        out.push_str("\t\t(attr (teardrop (type padvia)))\n");
         out.push_str("\t\t(polygon\n");
         write_pts(&mut out, &td.poly, -1, "\t\t\t");
         out.push_str("\t\t)\n");
