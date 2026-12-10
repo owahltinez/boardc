@@ -98,5 +98,6 @@ pub mod verify;
 mod verify_excellon;
 mod verify_gerber;
 mod zone_chokes;
+mod zone_necks;
 mod zone_scene;
 pub mod zones;
