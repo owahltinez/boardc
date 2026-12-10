@@ -2284,3 +2284,505 @@ fn issue84_power_via_rejects_oversized_drill_and_nsmd_overhang_pofv() {
         }
     }
 }
+
+fn issue90_tht_fp(layers: &[&str]) -> FootprintSpec {
+    FootprintSpec::Custom {
+        pads: vec![PadDef {
+            name: "1".into(),
+            kind: PadKind::Tht,
+            shape: PadShape::Circle {
+                diameter: um(800.0),
+            },
+            pos: Pt::new(0, 0),
+            rot_deg: 0.0,
+            drill_nm: Some(um(400.0)),
+            drill_size_nm: None,
+            layers: layers.iter().map(|s| (*s).into()).collect(),
+            mask_margin_nm: None,
+            paste_margin_nm: None,
+        }],
+        courtyard: rect_pts(-0.5, -0.5, 0.5, 0.5),
+        graphics: vec![],
+        keepouts: vec![],
+        models: vec![],
+        pin_types: Default::default(),
+        pin_names: BTreeMap::new(),
+        height_nm: None,
+    }
+}
+
+fn issue90_base_spec(name: &str, pours: Vec<PourSpec>) -> BoardSpec {
+    let footprints = BTreeMap::from([
+        ("PAD".into(), gnd_pad_fp()),
+        ("THT_PAD".into(), issue90_tht_fp(&["*.Cu"])),
+        ("THT_OUTER".into(), issue90_tht_fp(&["F.Cu", "B.Cu"])),
+    ]);
+    BoardSpec {
+        name: name.into(),
+        size_nm: Some([mm(24.0), mm(20.0)]),
+        layers: vec![
+            layer_sig("F.Cu", Some(Side::Top)),
+            layer_sig("In1.Cu", None),
+            layer_sig("In2.Cu", None),
+            layer_plane("In3.Cu"),
+            layer_sig("B.Cu", Some(Side::Bottom)),
+        ],
+        footprints,
+        pours,
+        rules: DesignRules {
+            via_at_smd: true,
+            via_dia_nm: um(300.0),
+            via_drill_nm: um(150.0),
+            min_annular_ring_nm: um(75.0),
+            clearance_nm: um(100.0),
+            hole_clearance_nm: Some(um(100.0)),
+            hole_to_hole_nm: um(200.0),
+            track_width_nm: um(200.0),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn issue90_pour(name: &str, net: &str, layer: &str, bounds: (f64, f64, f64, f64)) -> PourSpec {
+    PourSpec {
+        name: name.into(),
+        net: net.into(),
+        layer: layer.into(),
+        outline: rect_pts(bounds.0, bounds.1, bounds.2, bounds.3),
+        min_width_nm: um(150.0),
+        ..Default::default()
+    }
+}
+
+fn issue90_pad(refdes: &str, footprint: &str, side: Side, pos: (f64, f64), net: &str) -> Placement {
+    Placement {
+        refdes: refdes.into(),
+        footprint: footprint.into(),
+        pos: Pt::new(mm(pos.0), mm(pos.1)),
+        side,
+        locked: true,
+        pin_nets: BTreeMap::from([("1".into(), net.into())]),
+        ..Default::default()
+    }
+}
+
+fn issue90_via(net: &str, x: f64, y: f64, from: &str, to: &str, locked: bool) -> Via {
+    Via {
+        net: net.into(),
+        pos: Pt::new(mm(x), mm(y)),
+        diameter: um(300.0),
+        drill: um(150.0),
+        layers: (from.into(), to.into()),
+        locked,
+        tented: true,
+    }
+}
+
+fn issue90_track(net: &str, layer: &str, a: (f64, f64), b: (f64, f64), locked: bool) -> Track {
+    Track {
+        net: net.into(),
+        layer: layer.into(),
+        a: Pt::new(mm(a.0), mm(a.1)),
+        b: Pt::new(mm(b.0), mm(b.1)),
+        width: um(200.0),
+        locked,
+    }
+}
+
+fn assert_issue90_clean(spec: &BoardSpec, expected_vias: usize, label: &str) {
+    let mut board = BoardIr::from_spec(spec).unwrap();
+    let rep = solve_power_vias(&mut board, &PowerViaOptions::default()).unwrap();
+    assert!(rep.ok, "{label}: unresolved {:?}", rep.unresolved);
+    assert!(rep.unresolved.is_empty(), "{label}: {:?}", rep.unresolved);
+    assert_eq!(rep.plane_vias_added, expected_vias, "{label}: {rep:?}");
+    fill_zones(&mut board);
+    let drc = check_board_drc(&board);
+    assert!(drc.passed, "{label}: DRC failed {:?}", drc.violations);
+}
+
+#[test]
+fn issue90_kelvin_sense_fcu_pad_follows_locked_via_and_bcu_track_to_in3_pour() {
+    let mut spec = issue90_base_spec(
+        "issue90_kelvin_bcu_chain",
+        vec![issue90_pour(
+            "VDD_IN3",
+            "VDD",
+            "In3.Cu",
+            (12.0, 0.0, 24.0, 20.0),
+        )],
+    );
+    spec.placements = vec![
+        locked_pad("U1", 4.0, 10.0, "VDD"),
+        locked_pad("U2", 4.0, 14.0, "VDD"),
+        issue90_pad("C1", "PAD", Side::Bottom, (8.0, 10.0), "VDD"),
+    ];
+    spec.vias = vec![
+        issue90_via("VDD", 4.0, 10.0, "F.Cu", "B.Cu", true),
+        issue90_via("VDD", 16.0, 10.0, "F.Cu", "B.Cu", true),
+        issue90_via("VDD", 4.0, 14.0, "F.Cu", "B.Cu", true),
+        issue90_via("VDD", 16.0, 14.0, "F.Cu", "B.Cu", true),
+    ];
+    spec.tracks = vec![
+        issue90_track("VDD", "B.Cu", (4.0, 10.0), (8.0, 10.0), true),
+        issue90_track("VDD", "B.Cu", (8.0, 10.0), (16.0, 10.0), true),
+        issue90_track("VDD", "B.Cu", (4.0, 14.0), (16.0, 14.0), true),
+    ];
+
+    assert_issue90_clean(&spec, 0, "kelvin_bcu_chain");
+
+    let build_cfg = boardc::pipeline::BuildOptions {
+        use_cache: false,
+        emit_outputs: false,
+        ..Default::default()
+    };
+    let build_rep =
+        boardc::pipeline::compile_board(BoardIr::from_spec(&spec).unwrap(), &build_cfg).unwrap();
+    assert!(build_rep.ok, "expected BuildReport.ok=true: {build_rep:?}");
+    assert!(build_rep.power_via.ok);
+    assert!(build_rep.power_via.unresolved.is_empty());
+    assert_eq!(build_rep.power_via.plane_vias_added, 0);
+}
+
+#[test]
+fn issue90_multilayer_chain_reaches_bcu_pour_and_tht_pad() {
+    // Part A: F.Cu pad -> locked POFV via outside B.Cu pour -> locked B.Cu track -> B.Cu pour.
+    let mut bcu_pour_spec = issue90_base_spec(
+        "issue90_bcu_pour",
+        vec![issue90_pour(
+            "GND_B",
+            "GND",
+            "B.Cu",
+            (12.0, 0.0, 24.0, 20.0),
+        )],
+    );
+    bcu_pour_spec.placements = vec![locked_pad("P1", 4.0, 10.0, "GND")];
+    bcu_pour_spec.vias = vec![issue90_via("GND", 4.0, 10.0, "F.Cu", "B.Cu", true)];
+    bcu_pour_spec.tracks = vec![issue90_track(
+        "GND",
+        "B.Cu",
+        (4.0, 10.0),
+        (14.0, 10.0),
+        true,
+    )];
+    assert_issue90_clean(&bcu_pour_spec, 0, "bcu_pour");
+
+    // Part B: chains reaching In3.Cu via full-stack THT, outer-only THT barrel, and THT layer bridge.
+    let mut tht_spec = issue90_base_spec(
+        "issue90_tht_chain",
+        vec![issue90_pour(
+            "VDD_IN3",
+            "VDD",
+            "In3.Cu",
+            (12.0, 0.0, 24.0, 20.0),
+        )],
+    );
+    tht_spec.placements = vec![
+        locked_pad("P1", 4.0, 8.0, "VDD"),
+        issue90_pad("J1", "THT_PAD", Side::Top, (16.0, 8.0), "VDD"),
+        locked_pad("P2", 4.0, 14.0, "VDD"),
+        issue90_pad("J2", "THT_PAD", Side::Top, (8.0, 14.0), "VDD"),
+        locked_pad("P3", 4.0, 4.0, "VDD"),
+        issue90_pad("J3", "THT_OUTER", Side::Top, (16.0, 4.0), "VDD"),
+    ];
+    tht_spec.vias = vec![
+        issue90_via("VDD", 4.0, 8.0, "F.Cu", "B.Cu", true),
+        issue90_via("VDD", 16.0, 14.0, "F.Cu", "B.Cu", true),
+        issue90_via("VDD", 4.0, 4.0, "F.Cu", "B.Cu", true),
+    ];
+    tht_spec.tracks = vec![
+        issue90_track("VDD", "B.Cu", (4.0, 8.0), (16.0, 8.0), true),
+        issue90_track("VDD", "F.Cu", (4.0, 14.0), (8.0, 14.0), true),
+        issue90_track("VDD", "B.Cu", (8.0, 14.0), (16.0, 14.0), true),
+        issue90_track("VDD", "B.Cu", (4.0, 4.0), (16.0, 4.0), true),
+    ];
+    assert_issue90_clean(&tht_spec, 0, "tht_chain");
+
+    // Part C: floating B.Cu/F.Cu pours must not fake inner plane or inner signal pour reachability, unless stitched by via or THT barrel.
+    for in3_kind in [LayerKind::Plane, LayerKind::Signal] {
+        for stitch_mode in ["none", "via", "tht"] {
+            let mut bcu_pour = issue90_pour("VDD_B", "VDD", "B.Cu", (8.0, 4.0, 20.0, 16.0));
+            bcu_pour.remove_islands = false;
+            let mut fcu_pour = issue90_pour("VDD_F", "VDD", "F.Cu", (7.0, 4.0, 11.0, 16.0));
+            fcu_pour.remove_islands = false;
+            let mut mixed_spec = issue90_base_spec(
+                "issue90_mixed_bcu_pour",
+                vec![
+                    issue90_pour("VDD_IN3", "VDD", "In3.Cu", (12.0, 0.0, 24.0, 20.0)),
+                    bcu_pour,
+                    fcu_pour,
+                ],
+            );
+            mixed_spec.layers[3].kind = in3_kind;
+            mixed_spec.placements = vec![
+                locked_pad("P1", 4.0, 10.0, "VDD"),
+                locked_pad("P_REF", 22.0, 10.0, "VDD"),
+            ];
+            mixed_spec.vias = vec![
+                issue90_via("VDD", 4.0, 10.0, "F.Cu", "B.Cu", true),
+                issue90_via("VDD", 9.5, 10.0, "F.Cu", "B.Cu", true),
+                issue90_via("VDD", 22.0, 10.0, "F.Cu", "B.Cu", true),
+            ];
+            match stitch_mode {
+                "via" => mixed_spec
+                    .vias
+                    .push(issue90_via("VDD", 16.0, 10.0, "F.Cu", "B.Cu", true)),
+                "tht" => mixed_spec.placements.push(issue90_pad(
+                    "J1",
+                    "THT_OUTER",
+                    Side::Top,
+                    (16.0, 10.0),
+                    "VDD",
+                )),
+                _ => {}
+            }
+            mixed_spec.tracks = vec![issue90_track("VDD", "B.Cu", (4.0, 10.0), (9.5, 10.0), true)];
+            if stitch_mode != "none" {
+                assert_issue90_clean(
+                    &mixed_spec,
+                    0,
+                    &format!("in3={in3_kind:?} stitch={stitch_mode}"),
+                );
+            } else {
+                let mut mixed_board = BoardIr::from_spec(&mixed_spec).unwrap();
+                let rep = solve_power_vias(&mut mixed_board, &PowerViaOptions::default()).unwrap();
+                assert!(!rep.ok, "in3={in3_kind:?} stitch=none: {rep:?}");
+                assert_eq!(rep.unresolved.len(), 1, "{rep:?}");
+            }
+        }
+    }
+
+    // Part D: F.Cu signal pour -> locked via inside it -> locked B.Cu track -> locked via in In3.Cu.
+    let mut fcu_bridge = issue90_base_spec(
+        "issue90_fcu_pour_bridge",
+        vec![
+            issue90_pour("VDD_IN3", "VDD", "In3.Cu", (12.0, 0.0, 24.0, 20.0)),
+            issue90_pour("VDD_F", "VDD", "F.Cu", (2.0, 4.0, 10.0, 16.0)),
+        ],
+    );
+    fcu_bridge.placements = vec![locked_pad("P1", 4.0, 10.0, "VDD")];
+    fcu_bridge.vias = vec![
+        issue90_via("VDD", 8.0, 10.0, "F.Cu", "B.Cu", true),
+        issue90_via("VDD", 16.0, 10.0, "F.Cu", "B.Cu", true),
+    ];
+    fcu_bridge.tracks = vec![issue90_track(
+        "VDD",
+        "B.Cu",
+        (8.0, 10.0),
+        (16.0, 10.0),
+        true,
+    )];
+    assert_issue90_clean(&fcu_bridge, 0, "fcu_pour_bridge");
+}
+
+#[test]
+fn issue90_blind_via_span_unlocked_track_and_other_net_do_not_bridge() {
+    let cases: &[(&str, Vec<Via>, Vec<Track>, bool)] = &[
+        (
+            "blind_miss_bcu",
+            vec![
+                issue90_via("VDD", 4.0, 10.0, "F.Cu", "In1.Cu", true),
+                issue90_via("VDD", 16.0, 10.0, "F.Cu", "B.Cu", true),
+            ],
+            vec![issue90_track(
+                "VDD",
+                "B.Cu",
+                (4.0, 10.0),
+                (16.0, 10.0),
+                true,
+            )],
+            false,
+        ),
+        (
+            "blind_in1_buried_in1_in3",
+            vec![
+                issue90_via("VDD", 4.0, 10.0, "F.Cu", "In1.Cu", true),
+                issue90_via("VDD", 16.0, 10.0, "In1.Cu", "In3.Cu", true),
+            ],
+            vec![issue90_track(
+                "VDD",
+                "In1.Cu",
+                (4.0, 10.0),
+                (16.0, 10.0),
+                true,
+            )],
+            true,
+        ),
+        (
+            "blind_in1_buried_in2_bcu",
+            vec![
+                issue90_via("VDD", 4.0, 10.0, "F.Cu", "In1.Cu", true),
+                issue90_via("VDD", 16.0, 10.0, "In2.Cu", "B.Cu", true),
+            ],
+            vec![issue90_track(
+                "VDD",
+                "In1.Cu",
+                (4.0, 10.0),
+                (16.0, 10.0),
+                true,
+            )],
+            false,
+        ),
+        (
+            "unlocked_track",
+            vec![
+                issue90_via("VDD", 4.0, 10.0, "F.Cu", "B.Cu", true),
+                issue90_via("VDD", 16.0, 10.0, "F.Cu", "B.Cu", true),
+            ],
+            vec![issue90_track(
+                "VDD",
+                "B.Cu",
+                (4.0, 10.0),
+                (16.0, 10.0),
+                false,
+            )],
+            false,
+        ),
+        (
+            "diff_net_track",
+            vec![
+                issue90_via("VDD", 4.0, 10.0, "F.Cu", "B.Cu", true),
+                issue90_via("VDD", 16.0, 10.0, "F.Cu", "B.Cu", true),
+            ],
+            vec![issue90_track(
+                "GND",
+                "B.Cu",
+                (4.0, 10.0),
+                (16.0, 10.0),
+                true,
+            )],
+            false,
+        ),
+        (
+            "unlocked_start_via",
+            vec![
+                issue90_via("VDD", 4.0, 10.0, "F.Cu", "B.Cu", false),
+                issue90_via("VDD", 16.0, 10.0, "F.Cu", "B.Cu", true),
+            ],
+            vec![issue90_track(
+                "VDD",
+                "B.Cu",
+                (4.0, 10.0),
+                (16.0, 10.0),
+                true,
+            )],
+            false,
+        ),
+        (
+            "unlocked_end_via",
+            vec![
+                issue90_via("VDD", 4.0, 10.0, "F.Cu", "B.Cu", true),
+                issue90_via("VDD", 16.0, 10.0, "F.Cu", "B.Cu", false),
+            ],
+            vec![issue90_track(
+                "VDD",
+                "B.Cu",
+                (4.0, 10.0),
+                (16.0, 10.0),
+                true,
+            )],
+            false,
+        ),
+        (
+            "stacked_overlapping_blind_buried",
+            vec![
+                issue90_via("VDD", 16.0, 10.0, "F.Cu", "In1.Cu", true),
+                issue90_via("VDD", 16.0, 10.0, "In1.Cu", "In3.Cu", true),
+            ],
+            vec![issue90_track(
+                "VDD",
+                "F.Cu",
+                (4.0, 10.0),
+                (16.0, 10.0),
+                true,
+            )],
+            true,
+        ),
+        (
+            "stacked_non_overlapping_blind_buried",
+            vec![
+                issue90_via("VDD", 16.0, 10.0, "F.Cu", "In1.Cu", true),
+                issue90_via("VDD", 16.0, 10.0, "In2.Cu", "B.Cu", true),
+            ],
+            vec![issue90_track(
+                "VDD",
+                "F.Cu",
+                (4.0, 10.0),
+                (16.0, 10.0),
+                true,
+            )],
+            false,
+        ),
+    ];
+
+    for (name, vias, tracks, expect_ok) in cases {
+        let mut spec = issue90_base_spec(
+            name,
+            vec![issue90_pour(
+                "VDD_IN3",
+                "VDD",
+                "In3.Cu",
+                (12.0, 0.0, 24.0, 20.0),
+            )],
+        );
+        spec.placements = vec![locked_pad("P1", 4.0, 10.0, "VDD")];
+        spec.vias = vias.clone();
+        spec.tracks = tracks.clone();
+        let mut board = BoardIr::from_spec(&spec).unwrap();
+        let rep = solve_power_vias(&mut board, &PowerViaOptions::default()).unwrap();
+        assert_eq!(rep.ok, *expect_ok, "{name}: {rep:?}");
+        if *expect_ok {
+            assert_eq!(rep.plane_vias_added, 0, "{name}: {rep:?}");
+        } else {
+            assert_eq!(rep.unresolved.len(), 1, "{name}: {rep:?}");
+        }
+    }
+}
+
+#[test]
+fn issue90_locked_pours_and_phase4_cross_layer_resolution() {
+    // Part A: unlocked SIG track pinching a B.Cu pour edge must not break locked cross-layer track resolution.
+    for sig_locked in [true, false] {
+        let mut bcu_pour = issue90_pour("VDD_B", "VDD", "B.Cu", (12.0, 0.0, 24.0, 20.0));
+        bcu_pour.min_width_nm = um(250.0);
+        let mut spec = issue90_base_spec("issue90_locked_pour", vec![bcu_pour]);
+        spec.placements = vec![locked_pad("P1", 4.0, 10.0, "VDD")];
+        spec.vias = vec![issue90_via("VDD", 4.0, 10.0, "F.Cu", "B.Cu", true)];
+        spec.tracks = vec![
+            issue90_track("VDD", "B.Cu", (4.0, 10.0), (12.1, 10.0), true),
+            issue90_track("SIG", "B.Cu", (12.4, 1.0), (12.4, 19.0), sig_locked),
+        ];
+        let mut board = BoardIr::from_spec(&spec).unwrap();
+        let rep = solve_power_vias(&mut board, &PowerViaOptions::default()).unwrap();
+        assert_eq!(rep.ok, !sig_locked, "sig_locked={sig_locked}: {rep:?}");
+        if sig_locked {
+            assert_eq!(rep.unresolved.len(), 1, "{rep:?}");
+        } else {
+            assert_eq!(rep.plane_vias_added, 0, "{rep:?}");
+        }
+    }
+
+    // Part B: blocked F.Cu pad re-resolves in Phase 4 once Phase 2 drops a via for its B.Cu peer inside In3.Cu.
+    let mut p4_spec = issue90_base_spec(
+        "issue90_phase4_cross_layer",
+        vec![issue90_pour(
+            "VDD_IN3",
+            "VDD",
+            "In3.Cu",
+            (12.0, 0.0, 24.0, 20.0),
+        )],
+    );
+    p4_spec.placements = vec![
+        locked_pad("A_BLOCKED", 4.0, 10.0, "VDD"),
+        issue90_pad("Z_OPEN", "PAD", Side::Bottom, (16.0, 10.0), "VDD"),
+    ];
+    p4_spec.vias = vec![issue90_via("VDD", 4.0, 10.0, "F.Cu", "B.Cu", true)];
+    p4_spec.tracks = vec![issue90_track(
+        "VDD",
+        "B.Cu",
+        (4.0, 10.0),
+        (16.0, 10.0),
+        true,
+    )];
+    assert_issue90_clean(&p4_spec, 1, "phase4_cross_layer");
+}
