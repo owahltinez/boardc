@@ -1505,3 +1505,386 @@ fn diff_pair_protected_net_dangling_via_pruned_with_regular_nets() {
         drc.violations
     );
 }
+
+#[test]
+fn issue92_pofv_router_gates_reject_nsmd_overhang_warnings() {
+    use crate::drc_scene::collect_pads;
+    use crate::ir::ViaSpanSpec;
+    use crate::route_diff_geom::DiffScene;
+    use crate::route_spans::apply_post_route_via_spans;
+
+    let nsmd_fp = |w_um: f64, h_um: f64| {
+        custom_fp(vec![smd_pad(
+            "1",
+            PadShape::Rect {
+                width: um(w_um),
+                height: um(h_um),
+            },
+            0.0,
+            &["F.Cu", "F.Mask"],
+            None,
+        )])
+    };
+    let pad_center = Pt::new(mm(5.0), mm(7.0));
+    let mut spec = BoardSpec {
+        name: "issue92_gates".into(),
+        outline: rect_outline(20.0, 14.0),
+        layers: two_layers(),
+        footprints: BTreeMap::from([
+            ("N230".into(), nsmd_fp(230.0, 600.0)),
+            ("W280".into(), nsmd_fp(280.0, 600.0)),
+            ("BOT".into(), nsmd_fp(600.0, 600.0)),
+        ]),
+        placements: vec![
+            place_nm("U1", "N230", pad_center, Side::Top, &[("1", "SIG")]),
+            place_nm(
+                "U2",
+                "BOT",
+                Pt::new(mm(15.0), mm(7.0)),
+                Side::Bottom,
+                &[("1", "SIG")],
+            ),
+        ],
+        rules: DesignRules {
+            track_width_nm: um(100.0),
+            clearance_nm: um(90.0),
+            via_dia_nm: um(250.0),
+            via_drill_nm: um(150.0),
+            min_annular_ring_nm: um(50.0),
+            hole_to_hole_nm: um(150.0),
+            edge_clearance_nm: um(300.0),
+            mask_expansion_nm: um(25.0),
+            via_at_smd: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let pofv_cfg = RouteOptions {
+        via_at_smd: Some(true),
+        ..Default::default()
+    };
+    let seed_board = |spec: &mut BoardSpec, fp: &str, via_pos: Pt| {
+        spec.placements[0].footprint = fp.into();
+        let mut board = BoardIr::from_spec(spec).unwrap();
+        board.vias.push(mk_via(
+            "SIG",
+            via_pos,
+            um(250.0),
+            um(150.0),
+            "F.Cu",
+            "B.Cu",
+            false,
+        ));
+        board.tracks.push(mk_track(
+            "SIG",
+            "B.Cu",
+            via_pos,
+            Pt::new(mm(15.0), mm(7.0)),
+            um(100.0),
+            false,
+        ));
+        board
+    };
+
+    // 1. 230 um NSMD pad + 250/150 via: containment & relocation return empty, Step 0 reroutes outside.
+    let mut b_narrow = seed_board(&mut spec, "N230", pad_center);
+    let cu = b_narrow.copper_layer_names();
+    let pads = collect_pads(&b_narrow, &cu);
+    let host = find_host_smd_pad(&b_narrow, &pads, 0, Some("U1.1")).unwrap();
+    assert!(generate_pofv_containment_candidates(&b_narrow, host, 0, um(50.0)).is_empty());
+    assert!(
+        generate_pofv_relocation_candidates(&b_narrow, &cu, None, host, 0, None, um(50.0))
+            .is_empty()
+    );
+    let pre = check_board_drc(&b_narrow);
+    assert!(pre.passed);
+    assert!(
+        pre.violations
+            .iter()
+            .any(|v| v.kind == ViolationKind::ViaAtSmd && v.severity == Severity::Warning)
+    );
+    run_resolve(&mut b_narrow, &pofv_cfg, &HashSet::new(), None);
+    let post = check_board_drc(&b_narrow);
+    assert!(
+        post.passed
+            && post
+                .violations
+                .iter()
+                .all(|v| v.kind != ViolationKind::ViaAtSmd),
+        "Step 0 must reroute narrow NSMD overhang via outside pad: {:?}",
+        post.violations
+    );
+
+    // 2. 280 um NSMD pad with off-center 250/150 via: Step 0 recenters into Contained; Step 2 stays Contained.
+    let off_pos = Pt::new(pad_center.x + um(20.0), pad_center.y);
+    let mut b_wide = seed_board(&mut spec, "W280", off_pos);
+    assert!(
+        check_board_drc(&b_wide)
+            .violations
+            .iter()
+            .any(|v| v.kind == ViolationKind::ViaAtSmd && v.severity == Severity::Warning)
+    );
+    let w_pads = collect_pads(&b_wide, &cu);
+    let w_host = find_host_smd_pad(&b_wide, &w_pads, 0, Some("U1.1")).unwrap();
+    let reloc = generate_pofv_relocation_candidates(&b_wide, &cu, None, w_host, 0, None, um(50.0));
+    assert!(
+        !reloc.is_empty()
+            && reloc
+                .iter()
+                .all(|&p| (p.x - pad_center.x).abs() <= um(15.0))
+    );
+    run_resolve(&mut b_wide, &pofv_cfg, &HashSet::new(), None);
+    let post_w = check_board_drc(&b_wide);
+    assert!(
+        post_w.passed
+            && post_w
+                .violations
+                .iter()
+                .all(|v| v.kind != ViolationKind::ViaAtSmd),
+        "Step 0 must recenter off-center NSMD warning via: {:?}",
+        post_w.violations
+    );
+    assert_eq!(b_wide.vias[0].pos, pad_center);
+
+    // 3. DiffScene::single_via_clean rejects 250/150 on 230 um NSMD pad and accepts it on 280 um pad.
+    spec.placements[0].footprint = "N230".into();
+    let b_diff_n = BoardIr::from_spec(&spec).unwrap();
+    let mut sc_n = DiffScene::new(&b_diff_n, &cu, Vec::new(), Vec::new(), Some(true));
+    assert!(!sc_n.single_via_clean("SIG", pad_center, um(250.0), um(150.0), (0, 1)));
+    spec.placements[0].footprint = "W280".into();
+    let b_diff_w = BoardIr::from_spec(&spec).unwrap();
+    let mut sc_w = DiffScene::new(&b_diff_w, &cu, Vec::new(), Vec::new(), Some(true));
+    assert!(sc_w.single_via_clean("SIG", pad_center, um(250.0), um(150.0), (0, 1)));
+
+    // 4. apply_post_route_via_spans refuses expanding 200/100 via to 250/150 on 230 um NSMD pad.
+    let mut span_spec = spec;
+    span_spec.placements[0].footprint = "N230".into();
+    span_spec.layers = vec![
+        layer_def("F.Cu", LayerKind::Signal, Some(Side::Top), None),
+        layer_def("In1.Cu", LayerKind::Signal, None, None),
+        layer_def("B.Cu", LayerKind::Signal, Some(Side::Bottom), None),
+    ];
+    span_spec.rules.via_spans = vec![ViaSpanSpec {
+        name: "WIDE_BLIND".into(),
+        layers: ("F.Cu".into(), "In1.Cu".into()),
+        via_dia_nm: Some(um(250.0)),
+        via_drill_nm: Some(um(150.0)),
+        microvia: false,
+    }];
+    let mut b_span = BoardIr::from_spec(&span_spec).unwrap();
+    b_span.tracks.push(mk_track(
+        "SIG",
+        "In1.Cu",
+        pad_center,
+        Pt::new(mm(15.0), mm(7.0)),
+        um(100.0),
+        false,
+    ));
+    let seed_via = mk_via(
+        "SIG",
+        pad_center,
+        um(200.0),
+        um(100.0),
+        "F.Cu",
+        "B.Cu",
+        false,
+    );
+    apply_post_route_via_spans(
+        &mut b_span,
+        &HashSet::from(["SIG".into()]),
+        vec![seed_via],
+        true,
+    );
+    assert_eq!(b_span.vias.len(), 1);
+    assert_eq!(
+        b_span.vias[0].diameter,
+        um(200.0),
+        "span synthesis must not expand via to 250 um overhanging 230 um NSMD pad: {:?}",
+        b_span.vias
+    );
+}
+
+#[test]
+fn issue92_step0_pass2_retries_warning_and_fixes_via_at_smd_error() {
+    let rect_fp = |w_um: f64, h_um: f64| {
+        custom_fp(vec![smd_pad(
+            "1",
+            PadShape::Rect {
+                width: um(w_um),
+                height: um(h_um),
+            },
+            0.0,
+            &["F.Cu", "F.Mask"],
+            None,
+        )])
+    };
+    let ko = |kind: KeepoutKind, layers: &[&str], (x0, y0, x1, y1): (f64, f64, f64, f64)| Keepout {
+        kind,
+        layers: layers.iter().map(|&s| s.into()).collect(),
+        poly: rect_poly(x0, y0, x1, y1),
+        max_height_nm: None,
+    };
+    let build = |via_dia_um: f64| {
+        let pad_pos = Pt::new(mm(3.5), mm(3.0));
+        let spec = BoardSpec {
+            name: "issue92_pass2".into(),
+            outline: rect_outline(10.0, 6.0),
+            layers: two_layers(),
+            footprints: BTreeMap::from([
+                ("N230".into(), rect_fp(230.0, 600.0)),
+                ("BOT".into(), rect_fp(600.0, 600.0)),
+                ("PAD".into(), rect_fp(400.0, 400.0)),
+            ]),
+            placements: vec![
+                place_nm("U1", "N230", pad_pos, Side::Top, &[("1", "SIG")]),
+                place_nm(
+                    "U2",
+                    "BOT",
+                    Pt::new(mm(8.0), mm(3.0)),
+                    Side::Bottom,
+                    &[("1", "SIG")],
+                ),
+                place_nm(
+                    "B1",
+                    "PAD",
+                    Pt::new(mm(1.5), mm(1.2)),
+                    Side::Top,
+                    &[("1", "BLK")],
+                ),
+                place_nm(
+                    "B2",
+                    "PAD",
+                    Pt::new(mm(1.5), mm(4.8)),
+                    Side::Top,
+                    &[("1", "BLK")],
+                ),
+            ],
+            keepouts: vec![
+                // Leave only x=3.75..4.75, y=2.65..3.35 as a valid via pocket outside U1.
+                ko(KeepoutKind::Via, &["F.Cu", "B.Cu"], (0.0, 0.0, 3.30, 6.0)),
+                ko(KeepoutKind::Via, &["F.Cu", "B.Cu"], (3.30, 0.0, 10.0, 2.65)),
+                ko(KeepoutKind::Via, &["F.Cu", "B.Cu"], (3.30, 3.35, 10.0, 6.0)),
+                ko(
+                    KeepoutKind::Via,
+                    &["F.Cu", "B.Cu"],
+                    (4.75, 2.65, 10.0, 3.35),
+                ),
+                ko(KeepoutKind::Track, &["F.Cu"], (5.5, 0.0, 7.0, 6.0)),
+            ],
+            rules: DesignRules {
+                track_width_nm: um(100.0),
+                clearance_nm: um(90.0),
+                via_dia_nm: um(via_dia_um),
+                via_drill_nm: um(150.0),
+                min_annular_ring_nm: um(50.0),
+                hole_to_hole_nm: um(150.0),
+                edge_clearance_nm: um(300.0),
+                mask_expansion_nm: um(25.0),
+                via_at_smd: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut board = BoardIr::from_spec(&spec).unwrap();
+        board.vias.push(mk_via(
+            "SIG",
+            pad_pos,
+            um(via_dia_um),
+            um(150.0),
+            "F.Cu",
+            "B.Cu",
+            false,
+        ));
+        board.tracks = vec![
+            mk_track(
+                "SIG",
+                "B.Cu",
+                pad_pos,
+                Pt::new(mm(8.0), mm(3.0)),
+                um(100.0),
+                false,
+            ),
+            mk_track(
+                "BLK",
+                "F.Cu",
+                Pt::new(mm(1.5), mm(1.2)),
+                Pt::new(mm(4.25), mm(1.2)),
+                um(100.0),
+                false,
+            ),
+            // 900 um wide BLK trunk seals the x=3.75..4.75 pocket until Step 1 fixes BLK's dangling stub.
+            mk_track(
+                "BLK",
+                "F.Cu",
+                Pt::new(mm(4.25), mm(1.2)),
+                Pt::new(mm(4.25), mm(4.8)),
+                um(900.0),
+                false,
+            ),
+            mk_track(
+                "BLK",
+                "F.Cu",
+                Pt::new(mm(4.25), mm(4.8)),
+                Pt::new(mm(1.5), mm(4.8)),
+                um(100.0),
+                false,
+            ),
+            mk_track(
+                "BLK",
+                "F.Cu",
+                Pt::new(mm(1.5), mm(1.2)),
+                Pt::new(mm(1.5), mm(0.8)),
+                um(100.0),
+                false,
+            ),
+        ];
+        board
+    };
+
+    let cfg = RouteOptions {
+        max_passes: 4,
+        multi_start: 1,
+        optimize: false,
+        via_at_smd: Some(true),
+        ..Default::default()
+    };
+    // 250/150 on 230 um NSMD pad => Warning (pass 2 fresh retry); 300/150 => Error (pass 2 error check).
+    for (via_dia_um, expected_sev) in [(250.0, Severity::Warning), (300.0, Severity::Error)] {
+        let mut board = build(via_dia_um);
+        let pre = check_board_drc(&board);
+        assert!(
+            pre.violations
+                .iter()
+                .any(|v| v.kind == ViolationKind::ViaAtSmd && v.severity == expected_sev),
+            "expected initial {expected_sev:?} ViaAtSmd for {via_dia_um} um via: {:?}",
+            pre.violations
+        );
+        // With only SIG eligible, Step 0 pass 1 must fail because BLK seals the pocket.
+        let mut sig_only = board.clone();
+        run_resolve(
+            &mut sig_only,
+            &cfg,
+            &HashSet::new(),
+            Some(&HashSet::from(["SIG".into()])),
+        );
+        assert!(
+            check_board_drc(&sig_only)
+                .violations
+                .iter()
+                .any(|v| v.kind == ViolationKind::ViaAtSmd && v.severity == expected_sev),
+            "SIG alone must remain blocked while BLK occupies the via pocket"
+        );
+        // Full resolve clears BLK in Step 1, then Step 0 pass 2 retries and clears SIG cleanly.
+        run_resolve(&mut board, &cfg, &HashSet::new(), None);
+        let post = check_board_drc(&board);
+        assert!(
+            post.passed
+                && post
+                    .violations
+                    .iter()
+                    .all(|v| v.kind != ViolationKind::ViaAtSmd),
+            "Step 0 pass 2 must resolve {expected_sev:?} ViaAtSmd after Step 1 clears BLK: {:?}",
+            post.violations
+        );
+    }
+}

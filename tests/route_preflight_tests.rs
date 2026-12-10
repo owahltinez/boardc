@@ -7,7 +7,7 @@ use boardc::ir::{
     BoardIr, BoardSpec, CapProximityRule, Constraints, DesignRules, DiffPairRule, FilledPour,
     FootprintSpec, Keepout, KeepoutKind, LayerDef, LayerKind, MatchGroupRule, MaxLengthRule,
     NetClass, NetDef, PadDef, PadKind, PadShape, Placement, PourPoly, PourSpec, Pt, Side, Track,
-    Via, mm, um,
+    Via, ViaSpanSpec, mm, um,
 };
 use boardc::preflight::{PreflightSummary, run_preflight};
 use boardc::route::{RouteOptions, RouteSummary, route_board_ir, to_viahop_board};
@@ -1159,7 +1159,7 @@ fn route_bottom_side_bga_and_dense_4layer_bga_with_mask_to_copper() {
             rows: 3,
             cols: 3,
             pitch_nm: mm(0.4),
-            ball_dia_nm: Some(mm(0.23)),
+            ball_dia_nm: Some(mm(0.25)),
             pad_dia_nm: None,
             mask_margin_nm: None,
             paste_margin_nm: None,
@@ -1230,8 +1230,12 @@ fn route_bottom_side_bga_and_dense_4layer_bga_with_mask_to_copper() {
     assert_eq!(summary.unconnected_pairs, 0);
     let drc = check_board_drc(&board);
     assert!(
-        drc.passed,
-        "expected clean DRC for dense bottom-side 0.4mm BGA, got {:?}",
+        drc.passed
+            && drc
+                .violations
+                .iter()
+                .all(|v| v.kind != ViolationKind::ViaAtSmd),
+        "expected clean DRC without ViaAtSmd warnings for dense bottom-side 0.4mm BGA, got {:?}",
         drc.violations
     );
 }
@@ -4145,5 +4149,410 @@ fn issue84_narrow_roundrect_and_circle_pofv_guard_and_mixed_blind_via_isolation(
         drc_c.passed,
         "opposite-side blind via under narrow pad failed DRC: {:?}",
         drc_c.violations
+    );
+}
+
+#[test]
+fn issue92_narrow_nsmd_pads_avoid_pofv_warnings_while_wide_and_locked_preserved() {
+    let ko = |kind: KeepoutKind, layers: &[&str], (x0, y0, x1, y1): (f64, f64, f64, f64)| Keepout {
+        kind,
+        layers: layers.iter().map(|&s| s.into()).collect(),
+        poly: rect_pts(x0, y0, x1, y1),
+        max_height_nm: None,
+    };
+    let has_via_ko_at = |vb: &viahop::Board, x_mm: f64, y_mm: f64| {
+        let (x, y) = (x_mm * 1000.0, y_mm * 1000.0);
+        vb.keepouts.iter().any(|k| {
+            k.kind == viahop::dsn::KeepoutKind::Via
+                && k.bbox.min_x <= x
+                && x <= k.bbox.max_x
+                && k.bbox.min_y <= y
+                && y <= k.bbox.max_y
+        })
+    };
+    let layers = vec![
+        layer_sig("F.Cu", Some(Side::Top)),
+        layer_sig("B.Cu", Some(Side::Bottom)),
+    ];
+    let base_rules = DesignRules {
+        track_width_nm: um(100.0),
+        clearance_nm: um(90.0),
+        via_dia_nm: um(250.0),
+        via_drill_nm: um(150.0),
+        min_annular_ring_nm: um(50.0),
+        hole_to_hole_nm: um(150.0),
+        edge_clearance_nm: um(300.0),
+        mask_expansion_nm: um(25.0),
+        via_at_smd: true,
+        ..Default::default()
+    };
+
+    let fps = BTreeMap::from([
+        ("LEAD230".into(), rect_pad_fp(um(230.0), um(600.0))),
+        ("WIDE300".into(), rect_pad_fp(um(300.0), um(600.0))),
+        ("BOT".into(), term_fp(um(500.0), &["B.Cu", "B.Mask"])),
+    ]);
+    let locked_pos = Pt::new(mm(5.0), mm(14.0));
+    let spec_a = BoardSpec {
+        name: "issue92_narrow_nsmd".into(),
+        outline: rect_pts(0.0, 0.0, 20.0, 18.0),
+        layers: layers.clone(),
+        footprints: fps,
+        placements: vec![
+            place_1pin("U1", "LEAD230", (5.0, 4.0), Side::Top, "N230"),
+            place_1pin("B1", "BOT", (15.0, 4.0), Side::Top, "N230"),
+            place_1pin("U3", "WIDE300", (5.0, 10.0), Side::Top, "NWIDE"),
+            place_1pin("B3", "BOT", (15.0, 10.0), Side::Top, "NWIDE"),
+            place_1pin("U4", "LEAD230", (5.0, 14.0), Side::Top, "NLOCK"),
+            place_1pin("B4", "BOT", (15.0, 14.0), Side::Top, "NLOCK"),
+        ],
+        keepouts: vec![
+            // Force F.Cu -> B.Cu transition near U1 and force POFV specifically on U3 (300 um).
+            ko(KeepoutKind::Track, &["F.Cu"], (7.5, 0.0, 13.0, 18.0)),
+            ko(KeepoutKind::Track, &["F.Cu"], (4.2, 9.2, 4.82, 10.8)),
+            ko(KeepoutKind::Track, &["F.Cu"], (5.18, 9.2, 5.8, 10.8)),
+            ko(KeepoutKind::Track, &["F.Cu"], (4.82, 9.2, 5.18, 9.68)),
+            ko(KeepoutKind::Track, &["F.Cu"], (4.82, 10.32, 5.18, 10.8)),
+            ko(KeepoutKind::Via, &["F.Cu", "B.Cu"], (14.0, 2.0, 16.0, 16.0)),
+        ],
+        rules: base_rules.clone(),
+        ..Default::default()
+    };
+    let mut board_a = BoardIr::from_spec(&spec_a).unwrap();
+    board_a.vias.push(Via {
+        net: "NLOCK".into(),
+        pos: locked_pos,
+        diameter: um(250.0),
+        drill: um(150.0),
+        layers: ("F.Cu".into(), "B.Cu".into()),
+        locked: true,
+        tented: true,
+    });
+    board_a.tracks.push(Track {
+        net: "NLOCK".into(),
+        layer: "B.Cu".into(),
+        a: locked_pos,
+        b: Pt::new(mm(15.0), mm(14.0)),
+        width: um(100.0),
+        locked: true,
+    });
+
+    let vb_a = to_viahop_board(&board_a, &HashSet::new(), Some(true)).unwrap();
+    assert!(
+        has_via_ko_at(&vb_a, 5.0, 4.0),
+        "LEAD230 U1 must get upfront pad via keepout"
+    );
+    assert!(
+        !has_via_ko_at(&vb_a, 5.0, 10.0),
+        "WIDE300 U3 must not get upfront pad via keepout"
+    );
+    assert!(
+        !has_via_ko_at(&vb_a, 5.0, 14.0),
+        "locked-via U4 must not get upfront pad via keepout"
+    );
+
+    let sum_a = route_board_ir(
+        &mut board_a,
+        &RouteOptions {
+            via_at_smd: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(sum_a.unconnected_pairs, 0);
+    let pad_shape = |refdes: &str| {
+        let pl = board_a
+            .placements
+            .iter()
+            .find(|p| p.refdes == refdes)
+            .unwrap();
+        boardc::shapes::pad_to_world_shape(&board_a.footprints[&pl.footprint].pads[0], pl, 16)
+    };
+    let u1_shape = pad_shape("U1");
+    let n230_vias: Vec<&Via> = board_a.vias.iter().filter(|v| v.net == "N230").collect();
+    assert!(
+        !n230_vias.is_empty()
+            && n230_vias.iter().all(|v| {
+                u1_shape.dist_to_point(v.pos) > 0.0
+                    && u1_shape.dist_to_circle(v.pos, v.drill / 2) > 0.0
+            }),
+        "router placed POFV via touching 230 um NSMD pad U1: {:?}",
+        n230_vias
+    );
+    let u3_shape = pad_shape("U3");
+    assert!(
+        board_a
+            .vias
+            .iter()
+            .any(|v| v.net == "NWIDE" && u3_shape.contains_pt(v.pos)),
+        "expected POFV via inside contained 300 um NSMD pad U3: {:?}",
+        board_a.vias
+    );
+    let drc_a = check_board_drc(&board_a);
+    assert!(
+        drc_a.passed,
+        "unexpected DRC errors: {:?}",
+        drc_a.violations
+    );
+    assert!(
+        drc_a
+            .violations
+            .iter()
+            .all(|v| v.kind != ViolationKind::ViaAtSmd || v.net_a == "NLOCK"),
+        "routed nets must have zero ViaAtSmd warnings/errors: {:?}",
+        drc_a.violations
+    );
+    assert!(
+        drc_a.violations.iter().any(|v| {
+            v.kind == ViolationKind::ViaAtSmd
+                && v.severity == boardc::drc::Severity::Warning
+                && v.net_a == "NLOCK"
+        }),
+        "manual locked overhanging via must still emit ViaAtSmd Warning: {:?}",
+        drc_a.violations
+    );
+
+    // Part B: mixed-via board (upfront_via_ko_safe == false) still clears 480 um NSMD overhang via Step 0.
+    let spec_b = BoardSpec {
+        name: "issue92_mixed_via_step0".into(),
+        outline: rect_pts(0.0, 0.0, 20.0, 14.0),
+        layers,
+        footprints: BTreeMap::from([
+            ("PAD480".into(), rect_pad_fp(um(480.0), um(800.0))),
+            ("PAD300".into(), rect_pad_fp(um(300.0), um(600.0))),
+            ("BOT".into(), term_fp(um(600.0), &["B.Cu", "B.Mask"])),
+        ]),
+        placements: vec![
+            place_1pin("U1", "PAD480", (5.0, 5.0), Side::Top, "BIG"),
+            place_1pin("B1", "BOT", (15.0, 5.0), Side::Top, "BIG"),
+            place_1pin("U2", "PAD300", (5.0, 9.0), Side::Top, "SMALL"),
+            place_1pin("B2", "BOT", (15.0, 9.0), Side::Top, "SMALL"),
+        ],
+        keepouts: vec![
+            ko(KeepoutKind::Track, &["F.Cu"], (7.5, 0.0, 13.0, 14.0)),
+            ko(KeepoutKind::Via, &["F.Cu", "B.Cu"], (14.0, 3.0, 16.0, 11.0)),
+        ],
+        net_classes: BTreeMap::from([(
+            "BigClass".into(),
+            NetClass {
+                name: "BigClass".into(),
+                track_width_nm: um(120.0),
+                clearance_nm: um(90.0),
+                via_dia_nm: um(500.0),
+                via_drill_nm: um(250.0),
+                diff_pair_width_nm: None,
+                diff_pair_gap_nm: None,
+                via_layers: None,
+                max_current_ma: None,
+                max_temp_rise_c: None,
+                voltage_v: None,
+                min_voltage_v: None,
+            },
+        )]),
+        nets: BTreeMap::from([(
+            "BIG".into(),
+            NetDef {
+                class: "BigClass".into(),
+                ..Default::default()
+            },
+        )]),
+        rules: DesignRules {
+            via_dia_nm: um(200.0),
+            via_drill_nm: um(100.0),
+            ..base_rules
+        },
+        ..Default::default()
+    };
+    let mut board_b = BoardIr::from_spec(&spec_b).unwrap();
+    let vb_b = to_viahop_board(&board_b, &HashSet::new(), Some(true)).unwrap();
+    assert_eq!(
+        vb_b.keepouts
+            .iter()
+            .filter(|k| k.kind == viahop::dsn::KeepoutKind::Via)
+            .count(),
+        1,
+        "mixed-via board must skip upfront global pad Via keepout"
+    );
+    let sum_b = route_board_ir(
+        &mut board_b,
+        &RouteOptions {
+            via_at_smd: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(sum_b.unconnected_pairs, 0);
+    let drc_b = check_board_drc(&board_b);
+    assert!(
+        drc_b.passed
+            && drc_b
+                .violations
+                .iter()
+                .all(|v| v.kind != ViolationKind::ViaAtSmd),
+        "mixed-via narrow NSMD pad must finish with zero ViaAtSmd warnings/errors: {:?}",
+        drc_b.violations
+    );
+}
+
+#[test]
+fn issue92_hdi_via_spans_do_not_block_contained_outer_nsmd_pads() {
+    let ko = |kind: KeepoutKind, layers: &[&str], (x0, y0, x1, y1): (f64, f64, f64, f64)| Keepout {
+        kind,
+        layers: layers.iter().map(|&s| s.into()).collect(),
+        poly: rect_pts(x0, y0, x1, y1),
+        max_height_nm: None,
+    };
+    let span = |name: &str, l0: &str, l1: &str, dia: f64, drill: f64, microvia: bool| ViaSpanSpec {
+        name: name.into(),
+        layers: (l0.into(), l1.into()),
+        via_dia_nm: Some(um(dia)),
+        via_drill_nm: Some(um(drill)),
+        microvia,
+    };
+    let has_via_ko_at = |vb: &viahop::Board, x_mm: f64, y_mm: f64| {
+        let (x, y) = (x_mm * 1000.0, y_mm * 1000.0);
+        vb.keepouts.iter().any(|k| {
+            k.kind == viahop::dsn::KeepoutKind::Via
+                && k.bbox.min_x <= x
+                && x <= k.bbox.max_x
+                && k.bbox.min_y <= y
+                && y <= k.bbox.max_y
+        })
+    };
+    let layers = vec![
+        layer_sig("F.Cu", Some(Side::Top)),
+        layer_sig("In1.Cu", None),
+        layer_sig("In2.Cu", None),
+        layer_sig("B.Cu", Some(Side::Bottom)),
+    ];
+    let base_rules = DesignRules {
+        track_width_nm: um(100.0),
+        clearance_nm: um(90.0),
+        via_dia_nm: um(250.0),
+        via_drill_nm: um(125.0),
+        min_annular_ring_nm: um(50.0),
+        hole_to_hole_nm: um(150.0),
+        edge_clearance_nm: um(300.0),
+        mask_expansion_nm: um(25.0),
+        via_at_smd: true,
+        ..Default::default()
+    };
+
+    // Part A: THT (250/125) + uVia (F.Cu..In1.Cu, 200/100) allows POFV on F.Cu 230 um pad, blocks B.Cu.
+    let spec_a = BoardSpec {
+        name: "issue92_hdi_tht_uvia".into(),
+        outline: rect_pts(0.0, 0.0, 20.0, 12.0),
+        layers: layers.clone(),
+        footprints: BTreeMap::from([
+            ("LEAD230".into(), rect_pad_fp(um(230.0), um(600.0))),
+            ("TERM".into(), term_fp(um(500.0), &["F.Cu", "F.Mask"])),
+        ]),
+        placements: vec![
+            place_1pin("U1", "LEAD230", (5.0, 4.0), Side::Top, "SIG"),
+            place_1pin("U2", "TERM", (15.0, 4.0), Side::Top, "SIG"),
+            place_1pin("B1", "LEAD230", (5.0, 8.5), Side::Bottom, "BOT_SIG"),
+            place_1pin("B2", "LEAD230", (15.0, 8.5), Side::Bottom, "BOT_SIG"),
+        ],
+        keepouts: vec![
+            // Box U1 on F.Cu so it must escape via POFV straight down to In1.Cu.
+            ko(KeepoutKind::Track, &["F.Cu"], (4.2, 3.2, 4.82, 4.8)),
+            ko(KeepoutKind::Track, &["F.Cu"], (5.18, 3.2, 5.8, 4.8)),
+            ko(KeepoutKind::Track, &["F.Cu"], (4.82, 3.2, 5.18, 3.68)),
+            ko(KeepoutKind::Track, &["F.Cu"], (4.82, 4.32, 5.18, 4.8)),
+            ko(
+                KeepoutKind::Track,
+                &["F.Cu", "In2.Cu", "B.Cu"],
+                (7.5, 0.0, 12.5, 6.5),
+            ),
+        ],
+        rules: DesignRules {
+            via_spans: vec![
+                span("THT", "F.Cu", "B.Cu", 250.0, 125.0, false),
+                span("uVia", "F.Cu", "In1.Cu", 200.0, 100.0, true),
+            ],
+            ..base_rules.clone()
+        },
+        ..Default::default()
+    };
+    let mut board_a = BoardIr::from_spec(&spec_a).unwrap();
+    let vb_a = to_viahop_board(&board_a, &HashSet::new(), Some(true)).unwrap();
+    assert!(
+        !has_via_ko_at(&vb_a, 5.0, 4.0),
+        "F.Cu 230 um pad with Contained 200/100 uVia must not get upfront pad via keepout"
+    );
+    assert!(
+        has_via_ko_at(&vb_a, 5.0, 8.5),
+        "B.Cu 230 um pad touched only by 250/125 THT must still get upfront pad via keepout"
+    );
+    let pf_a = run_preflight(&board_a, &HashSet::new()).unwrap();
+    assert!(
+        pf_a.sealed_pads.is_empty() && pf_a.blocked_nets.is_empty(),
+        "HDI microvia POFV pad must pass preflight unsealed: sealed={:?} blocked={:?}",
+        pf_a.sealed_pads,
+        pf_a.blocked_nets
+    );
+    let sum_a = route_board_ir(
+        &mut board_a,
+        &RouteOptions {
+            via_at_smd: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(sum_a.unconnected_pairs, 0);
+    let u1_pl = board_a
+        .placements
+        .iter()
+        .find(|p| p.refdes == "U1")
+        .unwrap();
+    let u1_shape =
+        boardc::shapes::pad_to_world_shape(&board_a.footprints["LEAD230"].pads[0], u1_pl, 16);
+    assert!(
+        board_a.vias.iter().any(|v| {
+            v.net == "SIG"
+                && u1_shape.contains_pt(v.pos)
+                && v.diameter == um(200.0)
+                && v.drill == um(100.0)
+                && v.layers == ("F.Cu".into(), "In1.Cu".into())
+        }),
+        "expected contained 200/100 F.Cu..In1.Cu uVia on U1: {:?}",
+        board_a.vias
+    );
+    let drc_a = check_board_drc(&board_a);
+    assert!(
+        drc_a.passed
+            && drc_a
+                .violations
+                .iter()
+                .all(|v| v.kind != ViolationKind::ViaAtSmd),
+        "HDI uVia route must finish with zero ViaAtSmd warnings/errors: {:?}",
+        drc_a.violations
+    );
+
+    // Part B: 1-N-1 HDI (uViaTop/Bot 200/100 + Buried 250/150) must not block outer 230 um pads.
+    let spec_b = BoardSpec {
+        name: "issue92_hdi_1n1".into(),
+        outline: rect_pts(0.0, 0.0, 20.0, 12.0),
+        layers,
+        footprints: BTreeMap::from([("LEAD230".into(), rect_pad_fp(um(230.0), um(600.0)))]),
+        placements: vec![
+            place_1pin("U1", "LEAD230", (5.0, 4.0), Side::Top, "SIG"),
+            place_1pin("U2", "LEAD230", (15.0, 4.0), Side::Bottom, "SIG"),
+        ],
+        rules: DesignRules {
+            via_spans: vec![
+                span("uViaTop", "F.Cu", "In1.Cu", 200.0, 100.0, true),
+                span("Buried", "In1.Cu", "In2.Cu", 250.0, 150.0, false),
+                span("uViaBot", "In2.Cu", "B.Cu", 200.0, 100.0, true),
+            ],
+            ..base_rules
+        },
+        ..Default::default()
+    };
+    let board_b = BoardIr::from_spec(&spec_b).unwrap();
+    let vb_b = to_viahop_board(&board_b, &HashSet::new(), Some(true)).unwrap();
+    assert!(
+        !has_via_ko_at(&vb_b, 5.0, 4.0) && !has_via_ko_at(&vb_b, 15.0, 4.0),
+        "1-N-1 Buried 250/150 span must not emit upfront pad via keepout on outer 230 um pads"
     );
 }

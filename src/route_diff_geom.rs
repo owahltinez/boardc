@@ -12,7 +12,7 @@ use crate::geom::{
 };
 use crate::ir::{BBoxNm, BoardIr, LayerKind, Nm, PadKind, Pt, Track, Via, same_named_net};
 use crate::poly_index::indexed_shape_edge_clearance;
-use crate::shapes::{PofvFit, ResolvedShape, check_pofv_fit};
+use crate::shapes::{ResolvedShape, check_pofv_fit};
 
 pub(crate) const DIRS: [(i64, i64); 8] = [
     (1, 0),
@@ -542,17 +542,9 @@ impl<'a> DiffScene<'a> {
                             pad.effective_nsmd_margin(cl, self.board.rules.mask_expansion_nm)
                         })
                         .max();
-                    let pofv_ok = match check_pofv_fit(&pad.shape, pos, dia, drill, eff_margin) {
-                        PofvFit::NotInPad => true,
-                        _ if !self.via_at_smd && pad.min_dim_nm < 1_500_000 => false,
-                        PofvFit::DrillBreakout { .. } => false,
-                        PofvFit::NsmdOverhang {
-                            breaches_mask: true,
-                            ..
-                        } if self.via_at_smd => false,
-                        PofvFit::Contained | PofvFit::NsmdOverhang { .. } => true,
-                    };
-                    if !pofv_ok {
+                    if !check_pofv_fit(&pad.shape, pos, dia, drill, eff_margin)
+                        .is_router_allowed(self.via_at_smd, pad.min_dim_nm)
+                    {
                         return false;
                     }
                 }

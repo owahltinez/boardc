@@ -261,7 +261,7 @@ fn write_routes_to_board(board: &mut BoardIr, vboard: &ViahopBoard, routes: &[Ne
             });
         }
     }
-    apply_post_route_via_spans(board, &target_nets, new_vias);
+    apply_post_route_via_spans(board, &target_nets, new_vias, vboard.via_at_smd);
 }
 
 const MAX_STUB_LEN_NM: Nm = 80_000;

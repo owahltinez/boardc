@@ -17,7 +17,9 @@ use crate::geom::{
     EPS_NM, GridQueryScratch, SpatialGrid as NmSpatialGrid, ensure_ccw, local_to_board,
     pad_copper_layers, pad_drill_world_shape, pad_to_world_shape, remap_layer_for_side,
 };
-use crate::ir::{BBoxNm, BoardIr, KeepoutKind, LayerKind, Nm, PadKind, Pt, nm_to_um, um};
+use crate::ir::{
+    BBoxNm, BoardIr, KeepoutKind, LayerKind, Nm, PadKind, Pt, ResolvedViaSpan, nm_to_um, um,
+};
 use crate::route_mask::collect_mask_guards;
 use crate::route_spans::{assign_net_span, net_can_switch};
 use crate::shapes::{PofvFit, ResolvedShape, max_inscribed_radius, pofv_fit_for_clearance};
@@ -234,13 +236,12 @@ fn build_net_rules(
 
 fn net_span_bounds(
     board: &BoardIr,
-    net_name: &str,
+    spans: &[ResolvedViaSpan],
     signal_layers: &[usize],
     num_layers: usize,
 ) -> (usize, usize, Nm, Nm) {
-    let spans = board.resolved_via_spans(net_name);
     let covers_all_sig =
-        |s: &crate::ir::ResolvedViaSpan| signal_layers.iter().all(|&sl| s.lo <= sl && sl <= s.hi);
+        |s: &ResolvedViaSpan| signal_layers.iter().all(|&sl| s.lo <= sl && sl <= s.hi);
     if let Some(s) = spans.iter().find(|s| covers_all_sig(s)) {
         (s.lo, s.hi, s.via_dia_nm, s.via_drill_nm)
     } else if spans.len() == 1 {
@@ -351,9 +352,13 @@ pub(crate) fn to_viahop_board_with_layers(
     }
 
     let is_net_ignored = |name: &str| board.is_net_ignored(name, ignored_nets);
-    let net_bounds: Vec<(usize, usize, Nm, Nm)> = net_names
+    let net_spans: Vec<Vec<ResolvedViaSpan>> = net_names
         .iter()
-        .map(|name| net_span_bounds(board, name, &signal_layers, num_layers))
+        .map(|name| board.resolved_via_spans_with(name, &layer_names))
+        .collect();
+    let net_bounds: Vec<(usize, usize, Nm, Nm)> = net_spans
+        .iter()
+        .map(|spans| net_span_bounds(board, spans, &signal_layers, num_layers))
         .collect();
     // Vias spanning non-contiguous active_layers still traverse intermediate layers in lo..=hi.
     let mut phase_via_layers = vec![active_layers.is_none(); num_layers];
@@ -700,7 +705,6 @@ pub(crate) fn to_viahop_board_with_layers(
             {
                 let pad_li = layer_shapes[0].0;
                 if active_span_lo_max <= pad_li && pad_li <= active_span_hi_min {
-                    let (_, _, net_dia, net_drill) = net_bounds[nid];
                     let mask_name = match layer_names[pad_li].as_str() {
                         "F.Cu" => Some("F.Mask"),
                         "B.Cu" => Some("B.Mask"),
@@ -714,25 +718,25 @@ pub(crate) fn to_viahop_board_with_layers(
                     let eff_margin = has_mask
                         .then(|| pad.mask_margin_nm.unwrap_or(board.rules.mask_expansion_nm))
                         .filter(|&m| m > 0);
-                    let fit = pofv_fit_for_clearance(
-                        max_inscribed_radius(&world_shape),
-                        net_dia,
-                        net_drill,
-                        eff_margin,
-                    );
-                    if matches!(
-                        fit,
-                        PofvFit::DrillBreakout { .. }
-                            | PofvFit::NsmdOverhang {
-                                breaches_mask: true,
-                                ..
-                            }
-                    ) && !board.vias.iter().any(|v| {
-                        (v.locked || v.net.is_empty() || is_net_ignored(&v.net))
-                            && (world_shape.dist_to_point(v.pos)
-                                <= (max_active_via_r + 10_000) as f64 + EPS_NM
-                                || world_shape.dist_to_circle(v.pos, v.diameter / 2) <= EPS_NM)
-                    }) {
+                    let pad_r = max_inscribed_radius(&world_shape);
+                    let any_span_contained = net_spans[nid].iter().any(|s| {
+                        s.lo <= pad_li
+                            && pad_li <= s.hi
+                            && pofv_fit_for_clearance(
+                                pad_r,
+                                s.via_dia_nm,
+                                s.via_drill_nm,
+                                eff_margin,
+                            ) == PofvFit::Contained
+                    });
+                    if !any_span_contained
+                        && !board.vias.iter().any(|v| {
+                            (v.locked || v.net.is_empty() || is_net_ignored(&v.net))
+                                && (world_shape.dist_to_point(v.pos)
+                                    <= (max_active_via_r + 10_000) as f64 + EPS_NM
+                                    || world_shape.dist_to_circle(v.pos, v.diameter / 2) <= EPS_NM)
+                        })
+                    {
                         keepouts.push(pad_via_keepout(&world_shape, vec![pad_li]));
                     }
                 }

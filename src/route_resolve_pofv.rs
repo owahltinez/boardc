@@ -46,16 +46,15 @@ pub(crate) fn find_host_smd_pad<'a>(
     pads.iter().find(matches_via)
 }
 
-fn via_fits_in_pad(pad: &PadItem, cand: Pt, via_r: Nm, drill_r: Nm, orig_pos: Pt) -> bool {
-    let cand_clr = shape_edge_clearance(&pad.shape, cand);
-    if cand_clr < drill_r as f64 - 0.1 {
-        return false;
-    }
-    let orig_clr = shape_edge_clearance(&pad.shape, orig_pos);
-    cand_clr >= (via_r as f64).min(orig_clr) - 0.1
+fn pad_via_nsmd_margin(board: &BoardIr, pad: &PadItem, via: &Via) -> Option<Nm> {
+    pad.layers
+        .iter()
+        .filter(|l| via.touches_layer(l, &board.layers))
+        .filter_map(|l| pad.effective_nsmd_margin(l, board.rules.mask_expansion_nm))
+        .max()
 }
 
-/// Generates interior safe POFV positions inside `pad` to fix drill breakout or mask breach.
+/// Generates interior contained POFV positions inside `pad` to fix breakout or overhang.
 pub(crate) fn generate_pofv_containment_candidates(
     board: &BoardIr,
     pad: &PadItem,
@@ -64,43 +63,28 @@ pub(crate) fn generate_pofv_containment_candidates(
 ) -> Vec<Pt> {
     let via = &board.vias[via_idx];
     let orig = via.pos;
-    let eff_margin = pad
-        .layers
-        .iter()
-        .filter(|l| via.touches_layer(l, &board.layers))
-        .filter_map(|l| pad.effective_nsmd_margin(l, board.rules.mask_expansion_nm))
-        .max();
-    if !matches!(
-        pofv_fit_for_clearance(
-            max_inscribed_radius(&pad.shape),
-            via.diameter,
-            via.drill,
-            eff_margin,
-        ),
-        PofvFit::Contained
-            | PofvFit::NsmdOverhang {
-                breaches_mask: false,
-                ..
-            }
-    ) {
+    let eff_margin = pad_via_nsmd_margin(board, pad, via);
+    if pofv_fit_for_clearance(
+        max_inscribed_radius(&pad.shape),
+        via.diameter,
+        via.drill,
+        eff_margin,
+    ) != PofvFit::Contained
+    {
         return Vec::new();
     }
     let mut seen: HashSet<Pt> = HashSet::new();
-    let mut ranked: Vec<(u8, u8, f64, Pt)> = Vec::new();
+    let mut ranked: Vec<(u8, f64, Pt)> = Vec::new();
     let mut push_cand = |p: Pt| {
         if p == orig || !seen.insert(p) {
             return;
         }
-        let tier = match check_pofv_fit(&pad.shape, p, via.diameter, via.drill, eff_margin) {
-            PofvFit::Contained => 0u8,
-            PofvFit::NsmdOverhang {
-                breaches_mask: false,
-                ..
-            } => 1u8,
-            _ => return,
-        };
+        if check_pofv_fit(&pad.shape, p, via.diameter, via.drill, eff_margin) != PofvFit::Contained
+        {
+            return;
+        }
         let not_center = u8::from(p != pad.center);
-        ranked.push((tier, not_center, p.dist(orig), p));
+        ranked.push((not_center, p.dist(orig), p));
     };
 
     push_cand(pad.center);
@@ -133,12 +117,8 @@ pub(crate) fn generate_pofv_containment_candidates(
         }
         y += step;
     }
-    ranked.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.total_cmp(&b.2))
-    });
-    ranked.into_iter().take(24).map(|(_, _, _, p)| p).collect()
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    ranked.into_iter().take(24).map(|(_, _, p)| p).collect()
 }
 
 fn conflict_geometry(
@@ -216,16 +196,23 @@ pub(crate) fn generate_pofv_relocation_candidates(
     grid_step_nm: Nm,
 ) -> Vec<Pt> {
     let via = &board.vias[via_idx];
-    let via_r = via.diameter / 2;
-    let drill_r = via.drill / 2;
+    let eff_margin = pad_via_nsmd_margin(board, pad, via);
     let orig = via.pos;
+    let min_clr = (via.diameter as f64 * 0.5).min(shape_edge_clearance(&pad.shape, orig)) - 0.1;
     let bb = pad.shape.bbox();
     let step = grid_step_nm.clamp(10_000, 100_000);
     let cgeom = conflict_geometry(board, cu_layers, voltage, via, target.as_ref());
 
     let mut cands: Vec<Pt> = Vec::new();
     let push_cand = |cands: &mut Vec<Pt>, p: Pt| {
-        if p != orig && via_fits_in_pad(pad, p, via_r, drill_r, orig) && !cands.contains(&p) {
+        if p == orig || cands.contains(&p) {
+            return;
+        }
+        let cand_clr = shape_edge_clearance(&pad.shape, p);
+        if cand_clr >= min_clr
+            && pofv_fit_for_clearance(cand_clr, via.diameter, via.drill, eff_margin)
+                == PofvFit::Contained
+        {
             cands.push(p);
         }
     };

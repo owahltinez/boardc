@@ -26,6 +26,7 @@ struct ConflictScore {
     unconnected_pairs: usize,
     copper_errors: usize,
     total_errors: usize,
+    pofv_warnings: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -320,8 +321,20 @@ impl ResolveCtx<'_> {
         let mut unconnected_pairs = 0usize;
         let mut copper_errors = 0usize;
         let mut total_errors = 0usize;
+        let mut pofv_warnings = 0usize;
         for v in &viols {
             if !self.is_effective_error(board, v) {
+                if v.severity == Severity::Warning
+                    && v.kind == ViolationKind::ViaAtSmd
+                    && unlocked_item_eligible(
+                        board,
+                        &v.item_a,
+                        self.eff_reroute.as_ref(),
+                        self.eff_ignored,
+                    )
+                {
+                    pofv_warnings += 1;
+                }
                 continue;
             }
             if v.kind == ViolationKind::OpenNet {
@@ -338,6 +351,7 @@ impl ResolveCtx<'_> {
                 unconnected_pairs,
                 copper_errors,
                 total_errors,
+                pofv_warnings,
             },
             viols,
         )
@@ -630,7 +644,7 @@ fn resolve_step0_pofv_conflicts(
     let mut tried_pofv: HashSet<(String, Pt)> = HashSet::new();
     while !ctx.stopped() {
         let target = cur_viols.iter().find_map(|v| {
-            if v.severity != Severity::Error || v.kind != ViolationKind::ViaAtSmd {
+            if v.kind != ViolationKind::ViaAtSmd {
                 return None;
             }
             let RoutedRef::Via(vi) = parse_routed_ref(&v.item_a)? else {
@@ -664,11 +678,9 @@ fn resolve_step0_pofv_conflicts(
                 let via_label = shifted_vi.map(|idx| format!("via#{idx}"));
                 let (mut cand_score, mut cand_viols) = ctx.evaluate(board);
                 let still_bad = via_label.as_deref().is_some_and(|lbl| {
-                    cand_viols.iter().any(|v| {
-                        v.severity == Severity::Error
-                            && v.kind == ViolationKind::ViaAtSmd
-                            && v.item_a == lbl
-                    })
+                    cand_viols
+                        .iter()
+                        .any(|v| v.kind == ViolationKind::ViaAtSmd && v.item_a == lbl)
                 });
                 if !still_bad && cand_score >= *cur_score {
                     let mut reroute_nets: HashSet<String> = HashSet::new();
@@ -769,7 +781,7 @@ pub(crate) fn resolve_post_route_conflicts(
     prune_if_dangling(&ctx, board, &mut cur_score, &mut cur_viols);
     if ctx.stopped()
         || (ctx.cfg.resume && ctx.cfg.max_passes == 0 && ctx.eff_reroute.is_none())
-        || cur_score.copper_errors == 0
+        || (cur_score.copper_errors == 0 && cur_score.pofv_warnings == 0)
     {
         return Ok(ctx.final_drc_errors(board, &cur_viols));
     }
@@ -791,6 +803,7 @@ pub(crate) fn resolve_post_route_conflicts(
         return Ok(ctx.final_drc_errors(board, &cur_viols));
     }
 
+    let score_before_step12 = cur_score;
     // Step 1: reroute conflicting track nets around frozen vias so mixed-profile halos take effect.
     let track_targets: HashSet<String> = collect_step1_targets(&ctx, board, &cur_viols)
         .into_iter()
@@ -883,22 +896,62 @@ pub(crate) fn resolve_post_route_conflicts(
             )?;
         }
     }
-    if cur_score.copper_errors == 0
-        || !has_actionable_conflict(&ctx, board, &cur_viols)
-        || ctx.stopped()
+    if cur_score.copper_errors > 0
+        && has_actionable_conflict(&ctx, board, &cur_viols)
+        && !ctx.stopped()
     {
-        return Ok(ctx.final_drc_errors(board, &cur_viols));
+        resolve_step2_pofv_nudges(
+            &ctx,
+            board,
+            grid_step_nm,
+            &mut cur_score,
+            &mut cur_viols,
+            acc,
+        )?;
     }
 
+    let has_actionable_pofv = cur_score.pofv_warnings > 0
+        || cur_viols.iter().any(|v| {
+            v.kind == ViolationKind::ViaAtSmd
+                && ctx.is_effective_error(board, v)
+                && unlocked_item_eligible(
+                    board,
+                    &v.item_a,
+                    ctx.eff_reroute.as_ref(),
+                    ctx.eff_ignored,
+                )
+        });
+    if cur_score != score_before_step12 && has_actionable_pofv && !ctx.stopped() {
+        resolve_step0_pofv_conflicts(
+            &ctx,
+            board,
+            grid_step_nm,
+            &mut cur_score,
+            &mut cur_viols,
+            acc,
+        )?;
+    }
+
+    Ok(ctx.final_drc_errors(board, &cur_viols))
+}
+
+fn resolve_step2_pofv_nudges(
+    ctx: &ResolveCtx<'_>,
+    board: &mut BoardIr,
+    grid_step_nm: Nm,
+    cur_score: &mut ConflictScore,
+    cur_viols: &mut Vec<Violation>,
+    acc: &mut PhaseAccum,
+) -> Result<(), String> {
     // Step 2: nudge unlocked off-grid POFV vias inside host SMD pads when tight corridors pinch.
-    let cu_layers = &static_ctx.cu_layers;
-    let pads = &static_ctx.pads;
+    let cu_layers = &ctx.static_ctx.cu_layers;
+    let pads = &ctx.static_ctx.pads;
     let vctx = VoltageCtx::new(board, cu_layers);
     let mut tried_vias: HashSet<(String, Pt)> = HashSet::new();
 
     for _ in 0..8 {
         if cur_score.copper_errors == 0
-            || !has_actionable_conflict(&ctx, board, &cur_viols)
+            || !has_actionable_conflict(ctx, board, cur_viols)
             || ctx.stopped()
         {
             break;
@@ -915,7 +968,7 @@ pub(crate) fn resolve_post_route_conflicts(
                     && let Some(via) = board.vias.get(vi)
                     && !via.locked
                     && !tried_vias.contains(&(via.net.clone(), via.pos))
-                    && net_is_eligible(board, eff_ignored, ctx.eff_reroute.as_ref(), &via.net)
+                    && net_is_eligible(board, ctx.eff_ignored, ctx.eff_reroute.as_ref(), &via.net)
                     && let Some(pad) = find_host_smd_pad(board, pads, vi, None)
                 {
                     let other_net = if via.net == v.net_a {
@@ -959,14 +1012,14 @@ pub(crate) fn resolve_post_route_conflicts(
             let snap_tracks = board.tracks.clone();
             let snap_vias = board.vias.clone();
             let via_net = board.vias[vi].net.clone();
-            let via_survived = shift_via_and_prune(&ctx, board, vi, &via_net, cand_pos).is_some();
+            let via_survived = shift_via_and_prune(ctx, board, vi, &via_net, cand_pos).is_some();
             let (mut cand_score, mut cand_viols) = ctx.evaluate(board);
             if cand_score.copper_errors > 0
-                && net_is_eligible(board, eff_ignored, ctx.eff_reroute.as_ref(), &other_net)
+                && net_is_eligible(board, ctx.eff_ignored, ctx.eff_reroute.as_ref(), &other_net)
                 && ctx.has_error_on_net(board, &cand_viols, &other_net)
             {
                 try_reroute_targets(
-                    &ctx,
+                    ctx,
                     board,
                     HashSet::from([other_net.clone()]),
                     None,
@@ -976,11 +1029,11 @@ pub(crate) fn resolve_post_route_conflicts(
                 )?;
             }
             if cand_score.copper_errors > 0
-                && net_is_eligible(board, eff_ignored, ctx.eff_reroute.as_ref(), &via_net)
+                && net_is_eligible(board, ctx.eff_ignored, ctx.eff_reroute.as_ref(), &via_net)
                 && ctx.has_error_on_net(board, &cand_viols, &via_net)
             {
                 try_reroute_targets(
-                    &ctx,
+                    ctx,
                     board,
                     HashSet::from([via_net.clone()]),
                     via_survived.then_some(RerouteHint::PinVia(via_net.as_str(), cand_pos)),
@@ -989,17 +1042,16 @@ pub(crate) fn resolve_post_route_conflicts(
                     acc,
                 )?;
             }
-            if cand_score < cur_score {
-                cur_score = cand_score;
-                cur_viols = cand_viols;
+            if cand_score < *cur_score {
+                *cur_score = cand_score;
+                *cur_viols = cand_viols;
                 break;
             }
             board.tracks = snap_tracks;
             board.vias = snap_vias;
         }
     }
-
-    Ok(ctx.final_drc_errors(board, &cur_viols))
+    Ok(())
 }
 
 #[cfg(test)]

@@ -414,6 +414,19 @@ pub(crate) enum PofvFit {
     },
 }
 
+impl PofvFit {
+    /// Returns whether a router or span gate allows placing a via with this POFV fit.
+    pub(crate) fn is_router_allowed(self, via_at_smd: bool, pad_min_dim_nm: Nm) -> bool {
+        match self {
+            Self::NotInPad => true,
+            _ if !via_at_smd && pad_min_dim_nm < 1_500_000 => false,
+            Self::Contained => true,
+            Self::DrillBreakout { .. } => false,
+            Self::NsmdOverhang { .. } => !via_at_smd,
+        }
+    }
+}
+
 /// Classifies POFV fit from a precomputed signed edge clearance (`edge_clr` > 0 inside).
 pub(crate) fn pofv_fit_for_clearance(
     edge_clr: f64,
