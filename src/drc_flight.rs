@@ -6,7 +6,7 @@ use crate::geom::{
     EPS_NM, closest_pt_on_segment, lerp_pt, pad_query_bbox, point_to_segment_dist,
     segment_pair_midpoint, segment_to_segment_dist, segments_intersect,
 };
-use crate::ir::{BBoxNm, BoardIr, MatchGroupRule, Nm, PadKind, Pt, Track, Via};
+use crate::ir::{BBoxNm, BoardIr, Nm, PadKind, Pt, Track, Via};
 use crate::poly_index::{IndexedPour, IndexedRing};
 use crate::shapes::ResolvedShape;
 
@@ -503,28 +503,25 @@ impl NetFlightGraph {
     }
 }
 
-/// Discovers target refdes list for a fly-by `MatchGroupRule`.
-pub(crate) fn discover_flyby_targets(
+/// Discovers target refdes list for a fly-by rule from explicit `to_refdes` or shared nets.
+pub(crate) fn discover_flyby_targets<'a>(
     board: &BoardIr,
     pads: &[PadItem],
-    rule: &MatchGroupRule,
+    src: &str,
+    to_refdes: &[String],
+    nets: impl IntoIterator<Item = &'a str>,
+    min_nets: usize,
 ) -> Vec<String> {
-    let Some(ref src) = rule.from_refdes else {
-        return Vec::new();
-    };
-    if !rule.to_refdes.is_empty() {
+    if !to_refdes.is_empty() {
         let mut seen = BTreeSet::new();
-        return rule
-            .to_refdes
+        return to_refdes
             .iter()
-            .filter(|d| d.as_str() != src.as_str() && seen.insert((*d).clone()))
+            .filter(|d| d.as_str() != src && seen.insert((*d).clone()))
             .cloned()
             .collect();
     }
-    let unique_nets: BTreeSet<&str> = rule
-        .nets
-        .iter()
-        .map(String::as_str)
+    let unique_nets: BTreeSet<&str> = nets
+        .into_iter()
         .filter(|n| !board.nets.get(*n).is_some_and(|nd| nd.ignore_route))
         .collect();
     let mut refdes_by_net: HashMap<&str, BTreeSet<&str>> = HashMap::new();
@@ -535,7 +532,7 @@ pub(crate) fn discover_flyby_targets(
             && pad.pl_idx < board.placements.len()
         {
             let rd = board.placements[pad.pl_idx].refdes.as_str();
-            if rd != src.as_str() {
+            if rd != src {
                 refdes_by_net
                     .entry(pad.net.as_str())
                     .or_default()
@@ -549,7 +546,6 @@ pub(crate) fn discover_flyby_targets(
             *counts.entry(rd).or_insert(0) += 1;
         }
     }
-    let min_nets = if rule.target_nm.is_some() { 1 } else { 2 };
     counts
         .into_iter()
         .filter(|&(_, c)| c >= min_nets)

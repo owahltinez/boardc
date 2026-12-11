@@ -294,9 +294,14 @@ fn validate_subcircuits(spec: &BoardSpec) -> Result<(), String> {
         }
         validate_net_names(&sub.nets)?;
         validate_nets(&sub.nets)?;
-        validate_diff_pairs(&sub.constraints.diff_pairs)?;
+        // Defer placement-existence checks to expansion when child instances can supply refdeses.
+        let direct_placements = sub
+            .instances
+            .is_empty()
+            .then_some(sub.placements.as_slice());
+        validate_diff_pairs(&sub.constraints.diff_pairs, direct_placements)?;
         validate_impedance_rules(&sub.constraints.impedance)?;
-        validate_match_groups(&sub.constraints.match_groups, &sub.placements)?;
+        validate_match_groups(&sub.constraints.match_groups, direct_placements)?;
         let mut seen_ports = HashSet::with_capacity(sub.ports.len());
         for port in &sub.ports {
             if port.trim().is_empty() || port != port.trim() {
@@ -437,10 +442,22 @@ fn expand_constraints(
         });
     }
     for r in &sub_constraints.diff_pairs {
+        let from_refdes = r
+            .from_refdes
+            .as_deref()
+            .map(|rf| resolve_local_ref(sub_name, "diff_pairs", rf, local_to_final))
+            .transpose()?;
+        let to_refdes = r
+            .to_refdes
+            .iter()
+            .map(|rf| resolve_local_ref(sub_name, "diff_pairs", rf, local_to_final))
+            .collect::<Result<Vec<_>, _>>()?;
         ctx.out.constraints.diff_pairs.push(DiffPairRule {
             name: join_prefix(eff_prefix, &r.name),
             pos_net: ctx.nets.resolve(&r.pos_net, eff_prefix, scope_ports)?,
             neg_net: ctx.nets.resolve(&r.neg_net, eff_prefix, scope_ports)?,
+            from_refdes,
+            to_refdes,
             ..r.clone()
         });
     }

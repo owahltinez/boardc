@@ -115,8 +115,8 @@ fn effective_match_groups(board: &BoardIr) -> Vec<MatchGroupRule> {
                 nets: vec![rule.pos_net.clone(), rule.neg_net.clone()],
                 tolerance_nm: tol,
                 target_nm: None,
-                from_refdes: None,
-                to_refdes: Vec::new(),
+                from_refdes: rule.from_refdes.clone(),
+                to_refdes: rule.to_refdes.clone(),
             });
         }
     }

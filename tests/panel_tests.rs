@@ -6,8 +6,8 @@ use std::process::Command;
 use boardc::drc::check_board_drc;
 use boardc::fab::{FabOptions, export_fab, render_ipc356};
 use boardc::ir::{
-    BoardIr, BoardSpec, FootprintSpec, ImpedanceRule, LayerDef, LayerKind, MatchGroupRule,
-    NetClass, Placement, PourSpec, Pt, Side, Track, Via, mm,
+    BoardIr, BoardSpec, DiffPairRule, FootprintSpec, ImpedanceRule, LayerDef, LayerKind,
+    MatchGroupRule, NetClass, Placement, PourSpec, Pt, Side, Track, Via, mm,
 };
 use boardc::panel::{PanelConfig, PanelMode, PanelReport, RailSides, panelize_board};
 use boardc::step::{StepOptions, export_board_step};
@@ -576,6 +576,17 @@ fn panelize_prefixes_flyby_match_group_refdes() {
         from_refdes: Some("R1".into()),
         to_refdes: vec!["R2".into()],
     });
+    board.constraints.diff_pairs.push(DiffPairRule {
+        name: "USB".into(),
+        pos_net: "SIG".into(),
+        neg_net: "GND".into(),
+        width_nm: Some(mm(0.25)),
+        gap_nm: Some(mm(1.25)),
+        max_skew_nm: Some(mm(0.5)),
+        from_refdes: Some("R1".into()),
+        to_refdes: vec!["R2".into()],
+        ..Default::default()
+    });
     let (panel, _) = panelize_board(
         &board,
         &PanelConfig {
@@ -587,18 +598,23 @@ fn panelize_prefixes_flyby_match_group_refdes() {
     )
     .unwrap();
     assert_eq!(panel.constraints.match_groups.len(), 2);
-    assert_eq!(panel.constraints.match_groups[0].name, "P1_FB");
-    assert_eq!(
-        panel.constraints.match_groups[0].from_refdes.as_deref(),
-        Some("P1_R1")
-    );
-    assert_eq!(panel.constraints.match_groups[0].to_refdes, vec!["P1_R2"]);
-    assert_eq!(panel.constraints.match_groups[1].name, "P2_FB");
-    assert_eq!(
-        panel.constraints.match_groups[1].from_refdes.as_deref(),
-        Some("P2_R1")
-    );
-    assert_eq!(panel.constraints.match_groups[1].to_refdes, vec!["P2_R2"]);
+    assert_eq!(panel.constraints.diff_pairs.len(), 2);
+    for (i, prefix) in ["P1", "P2"].into_iter().enumerate() {
+        let mg = &panel.constraints.match_groups[i];
+        assert_eq!(mg.name, format!("{prefix}_FB"));
+        assert_eq!(
+            mg.from_refdes.as_deref(),
+            Some(format!("{prefix}_R1").as_str())
+        );
+        assert_eq!(mg.to_refdes, vec![format!("{prefix}_R2")]);
+        let dp = &panel.constraints.diff_pairs[i];
+        assert_eq!(dp.name, format!("{prefix}_USB"));
+        assert_eq!(
+            dp.from_refdes.as_deref(),
+            Some(format!("{prefix}_R1").as_str())
+        );
+        assert_eq!(dp.to_refdes, vec![format!("{prefix}_R2")]);
+    }
     let drc = check_board_drc(&panel);
     assert!(drc.passed, "panel DRC failed: {:?}", drc.violations);
 }

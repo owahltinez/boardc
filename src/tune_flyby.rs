@@ -125,7 +125,15 @@ pub(crate) fn build_flyby_state<'a>(
         let Some(ref src) = rule.from_refdes else {
             continue;
         };
-        for dst in discover_flyby_targets(board, pads, rule) {
+        let min_nets = if rule.target_nm.is_some() { 1 } else { 2 };
+        for dst in discover_flyby_targets(
+            board,
+            pads,
+            src,
+            &rule.to_refdes,
+            rule.nets.iter().map(String::as_str),
+            min_nets,
+        ) {
             let mut seen_nets = BTreeSet::new();
             let mut nets = Vec::new();
             let mut init_lens = BTreeMap::new();
@@ -248,7 +256,8 @@ fn tune_flyby_net(
             if oi == goal.gi || !other.nets.iter().any(|n| n == net) {
                 continue;
             }
-            let same_pair = other.src == g_src && other.dst == g_dst;
+            let same_pair = (other.src == g_src && other.dst == g_dst)
+                || (other.src == g_dst && other.dst == g_src);
             let Some(os) = state
                 .graphs
                 .get(net)

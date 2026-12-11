@@ -1303,7 +1303,11 @@ pub struct MatchGroupRule {
     pub target_nm: Option<Nm>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_refdes: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "crate::spec_serde::deserialize_string_or_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub to_refdes: Vec<String>,
 }
 
@@ -1378,6 +1382,14 @@ pub struct DiffPairRule {
     pub gap_nm: Option<Nm>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_skew_nm: Option<Nm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_refdes: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::spec_serde::deserialize_string_or_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub to_refdes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap_tolerance_nm: Option<Nm>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

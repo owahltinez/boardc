@@ -165,21 +165,30 @@ pub(crate) fn deserialize_f64_or_vec<'de, D: serde::Deserializer<'de>>(
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum PinTargets {
+enum StringOrVec {
     One(String),
     Many(Vec<String>),
+}
+
+pub(crate) fn deserialize_string_or_vec<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Vec<String>, D::Error> {
+    Ok(match StringOrVec::deserialize(de)? {
+        StringOrVec::One(s) => vec![s],
+        StringOrVec::Many(vs) => vs,
+    })
 }
 
 pub(crate) fn deserialize_pin_names<'de, D: serde::Deserializer<'de>>(
     de: D,
 ) -> Result<BTreeMap<String, Vec<String>>, D::Error> {
-    let raw = BTreeMap::<String, PinTargets>::deserialize(de)?;
+    let raw = BTreeMap::<String, StringOrVec>::deserialize(de)?;
     Ok(raw
         .into_iter()
         .map(|(k, v)| {
             let list = match v {
-                PinTargets::One(s) => vec![s],
-                PinTargets::Many(vs) => vs,
+                StringOrVec::One(s) => vec![s],
+                StringOrVec::Many(vs) => vs,
             };
             (k, list)
         })

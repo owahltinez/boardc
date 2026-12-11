@@ -265,6 +265,8 @@ pub(crate) fn clone_constraints_prefixed(
         c.name = format!("{rp}{}", c.name);
         c.pos_net = prefix_net(&c.pos_net, np);
         c.neg_net = prefix_net(&c.neg_net, np);
+        c.from_refdes = c.from_refdes.as_ref().map(|rf| format!("{rp}{rf}"));
+        c.to_refdes = c.to_refdes.iter().map(|rf| format!("{rp}{rf}")).collect();
         dst.diff_pairs.push(c);
     }
 }

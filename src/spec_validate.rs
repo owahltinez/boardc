@@ -537,50 +537,42 @@ pub(crate) fn validate_nets(nets: &BTreeMap<String, NetDef>) -> Result<(), Strin
     Ok(())
 }
 
-pub(crate) fn validate_match_groups(
-    rules: &[MatchGroupRule],
-    placements: &[Placement],
+fn validate_flight_endpoints(
+    owner: &str,
+    from_refdes: Option<&str>,
+    to_refdes: &[String],
+    known_refs: Option<&HashSet<&str>>,
 ) -> Result<(), String> {
-    let known_refs: HashSet<&str> = if rules.iter().any(|r| r.from_refdes.is_some()) {
-        placements.iter().map(|p| p.refdes.as_str()).collect()
-    } else {
-        HashSet::new()
+    let Some(src) = from_refdes else {
+        if !to_refdes.is_empty() {
+            return Err(format!(
+                "{owner} cannot specify to_refdes without from_refdes"
+            ));
+        }
+        return Ok(());
     };
-    for r in rules {
-        let Some(ref src) = r.from_refdes else {
-            if !r.to_refdes.is_empty() {
+    let src_trimmed = src.trim();
+    if src_trimmed.is_empty() || src_trimmed != src {
+        return Err(format!(
+            "{owner} from_refdes '{src}' must be non-empty without leading/trailing whitespace"
+        ));
+    }
+    validate_trimmed_list(&format!("{owner} to_refdes"), to_refdes)?;
+    if to_refdes.iter().any(|dst| dst == src) {
+        return Err(format!(
+            "{owner} to_refdes cannot contain from_refdes '{src}'"
+        ));
+    }
+    if let Some(known) = known_refs {
+        if !known.contains(src) {
+            return Err(format!(
+                "{owner} from_refdes references unknown placement '{src}'"
+            ));
+        }
+        for dst in to_refdes {
+            if !known.contains(dst.as_str()) {
                 return Err(format!(
-                    "match_group '{}' cannot specify to_refdes without from_refdes",
-                    r.name
-                ));
-            }
-            continue;
-        };
-        let src_trimmed = src.trim();
-        if src_trimmed.is_empty() || src_trimmed != src {
-            return Err(format!(
-                "match_group '{}' from_refdes '{}' must be non-empty without leading/trailing whitespace",
-                r.name, src
-            ));
-        }
-        validate_trimmed_list(&format!("match_group '{}' to_refdes", r.name), &r.to_refdes)?;
-        if r.to_refdes.iter().any(|dst| dst == src) {
-            return Err(format!(
-                "match_group '{}' to_refdes cannot contain from_refdes '{}'",
-                r.name, src
-            ));
-        }
-        if !known_refs.contains(src.as_str()) {
-            return Err(format!(
-                "match_group '{}' from_refdes references unknown placement '{}'",
-                r.name, src
-            ));
-        }
-        for dst in &r.to_refdes {
-            if !known_refs.contains(dst.as_str()) {
-                return Err(format!(
-                    "match_group '{}' to_refdes references unknown placement '{}'",
-                    r.name, dst
+                    "{owner} to_refdes references unknown placement '{dst}'"
                 ));
             }
         }
@@ -588,9 +580,33 @@ pub(crate) fn validate_match_groups(
     Ok(())
 }
 
-pub(crate) fn validate_diff_pairs(rules: &[DiffPairRule]) -> Result<(), String> {
+pub(crate) fn validate_match_groups(
+    rules: &[MatchGroupRule],
+    placements: Option<&[Placement]>,
+) -> Result<(), String> {
+    let known_refs: Option<HashSet<&str>> = placements
+        .filter(|_| rules.iter().any(|r| r.from_refdes.is_some()))
+        .map(|pls| pls.iter().map(|p| p.refdes.as_str()).collect());
+    for r in rules {
+        validate_flight_endpoints(
+            &format!("match_group '{}'", r.name),
+            r.from_refdes.as_deref(),
+            &r.to_refdes,
+            known_refs.as_ref(),
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_diff_pairs(
+    rules: &[DiffPairRule],
+    placements: Option<&[Placement]>,
+) -> Result<(), String> {
     let mut seen_names: HashSet<&str> = HashSet::with_capacity(rules.len());
     let mut seen_nets: HashMap<&str, &str> = HashMap::with_capacity(rules.len() * 2);
+    let known_refs: Option<HashSet<&str>> = placements
+        .filter(|_| rules.iter().any(|r| r.from_refdes.is_some()))
+        .map(|pls| pls.iter().map(|p| p.refdes.as_str()).collect());
     for r in rules {
         let name = r.name.trim();
         if name.is_empty() {
@@ -660,6 +676,12 @@ pub(crate) fn validate_diff_pairs(rules: &[DiffPairRule]) -> Result<(), String> 
         }
         validate_trimmed_list(&format!("diff_pair '{name}' layers"), &r.layers)?;
         validate_trimmed_list(&format!("diff_pair '{name}' ref_layers"), &r.ref_layers)?;
+        validate_flight_endpoints(
+            &format!("diff_pair '{name}'"),
+            r.from_refdes.as_deref(),
+            &r.to_refdes,
+            known_refs.as_ref(),
+        )?;
     }
     Ok(())
 }
@@ -1032,9 +1054,9 @@ pub fn validate_board_ir_pins(ir: &BoardIr, path: &Path) -> Result<(), String> {
     validate_pours(&ir.pours).map_err(|e| format!("board IR '{}': {e}", path.display()))?;
     validate_net_classes(&ir.net_classes)
         .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
-    validate_diff_pairs(&ir.constraints.diff_pairs)
+    validate_diff_pairs(&ir.constraints.diff_pairs, Some(&ir.placements))
         .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
-    validate_match_groups(&ir.constraints.match_groups, &ir.placements)
+    validate_match_groups(&ir.constraints.match_groups, Some(&ir.placements))
         .map_err(|e| format!("board IR '{}': {e}", path.display()))?;
     validate_impedance_rules(&ir.constraints.impedance)
         .map_err(|e| format!("board IR '{}': {e}", path.display()))?;

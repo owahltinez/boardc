@@ -650,7 +650,7 @@ impl BoardIr {
         let expanded = expand_subcircuits(spec)?;
         validate_net_classes(&spec.net_classes)?;
         validate_nets(&spec.nets)?;
-        validate_diff_pairs(&expanded.constraints.diff_pairs)?;
+        validate_diff_pairs(&expanded.constraints.diff_pairs, Some(&expanded.placements))?;
         validate_impedance_rules(&expanded.constraints.impedance)?;
         let copper_layers: Vec<String> = layers.iter().map(|l| l.name.clone()).collect();
         validate_impedance_board_refs(
@@ -671,7 +671,7 @@ impl BoardIr {
         }
         let mut placements = expanded.placements;
         let mut nets = expanded.nets;
-        validate_match_groups(&expanded.constraints.match_groups, &placements)?;
+        validate_match_groups(&expanded.constraints.match_groups, Some(&placements))?;
 
         for p in &mut placements {
             if p.locked && p.unplaced {

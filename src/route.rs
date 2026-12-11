@@ -757,7 +757,7 @@ pub(crate) fn route_board_ir_inner(
     {
         return Err(format!("--reroute-pad-mm must be positive, got {pad_mm}"));
     }
-    validate_diff_pairs(&board.constraints.diff_pairs)?;
+    validate_diff_pairs(&board.constraints.diff_pairs, Some(&board.placements))?;
     validate_via_spans(
         &board.rules,
         &board.net_classes,
