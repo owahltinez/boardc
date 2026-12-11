@@ -40,6 +40,7 @@ fn make_4layer_board() -> BoardIr {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert(
@@ -55,6 +56,7 @@ fn make_4layer_board() -> BoardIr {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert(
@@ -68,6 +70,7 @@ fn make_4layer_board() -> BoardIr {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert(
@@ -91,6 +94,7 @@ fn make_4layer_board() -> BoardIr {
             models: Vec::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
         },
@@ -597,6 +601,7 @@ fn regression_cw_poly_mask_expands_and_blind_via_splits_drill_file() {
             models: Vec::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
         },
@@ -1292,6 +1297,7 @@ fn silkscreen_exact_mask_clipping_and_cli_subtract_soldermask() {
             models: Vec::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
         },
@@ -1317,6 +1323,7 @@ fn silkscreen_exact_mask_clipping_and_cli_subtract_soldermask() {
             models: Vec::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
         },
@@ -1345,6 +1352,7 @@ fn silkscreen_exact_mask_clipping_and_cli_subtract_soldermask() {
             models: Vec::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
         },
@@ -1889,6 +1897,7 @@ fn footprint_graphic_text_and_rotated_bottom_silk_coordinates() {
             models: Vec::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
             pin_types: Default::default(),
             pin_names: BTreeMap::new(),
         },

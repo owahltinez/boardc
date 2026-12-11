@@ -402,6 +402,10 @@ pub(crate) fn max_inscribed_radius(shape: &ResolvedShape) -> f64 {
 pub(crate) enum PofvFit {
     NotInPad,
     Contained,
+    RimClip {
+        edge_clr_nm: Nm,
+        overlap_nm: Nm,
+    },
     DrillBreakout {
         edge_clr_nm: Nm,
         breakout_nm: Nm,
@@ -419,9 +423,9 @@ impl PofvFit {
     pub(crate) fn is_router_allowed(self, via_at_smd: bool, pad_min_dim_nm: Nm) -> bool {
         match self {
             Self::NotInPad => true,
+            Self::RimClip { .. } | Self::DrillBreakout { .. } => false,
             _ if !via_at_smd && pad_min_dim_nm < 1_500_000 => false,
             Self::Contained => true,
-            Self::DrillBreakout { .. } => false,
             Self::NsmdOverhang { .. } => !via_at_smd,
         }
     }
@@ -435,8 +439,15 @@ pub(crate) fn pofv_fit_for_clearance(
     eff_nsmd_margin: Option<Nm>,
 ) -> PofvFit {
     let drill_r = via_drill as f64 * 0.5;
-    if edge_clr <= -drill_r + EPS_NM {
+    let via_r = via_dia as f64 * 0.5;
+    if edge_clr <= -via_r + EPS_NM {
         return PofvFit::NotInPad;
+    }
+    if edge_clr <= -drill_r + EPS_NM {
+        return PofvFit::RimClip {
+            edge_clr_nm: edge_clr.round() as Nm,
+            overlap_nm: (via_r + edge_clr).round() as Nm,
+        };
     }
     if edge_clr < drill_r - EPS_NM {
         return PofvFit::DrillBreakout {
@@ -444,17 +455,16 @@ pub(crate) fn pofv_fit_for_clearance(
             breakout_nm: (drill_r - edge_clr).round() as Nm,
         };
     }
-    if let Some(margin) = eff_nsmd_margin.filter(|&m| m > 0) {
-        let via_r = via_dia as f64 * 0.5;
-        if edge_clr < via_r - EPS_NM {
-            let overhang = via_r - edge_clr;
-            return PofvFit::NsmdOverhang {
-                edge_clr_nm: edge_clr.round() as Nm,
-                overhang_nm: overhang.round() as Nm,
-                mask_margin_nm: margin,
-                breaches_mask: overhang >= margin as f64 - EPS_NM,
-            };
-        }
+    if let Some(margin) = eff_nsmd_margin.filter(|&m| m > 0)
+        && edge_clr < via_r - EPS_NM
+    {
+        let overhang = via_r - edge_clr;
+        return PofvFit::NsmdOverhang {
+            edge_clr_nm: edge_clr.round() as Nm,
+            overhang_nm: overhang.round() as Nm,
+            mask_margin_nm: margin,
+            breaches_mask: overhang >= margin as f64 - EPS_NM,
+        };
     }
     PofvFit::Contained
 }
@@ -473,6 +483,74 @@ pub(crate) fn check_pofv_fit(
         via_drill,
         eff_mask_margin,
     )
+}
+
+/// Checks whether an external same-net via violates the solder-mask dam against an SMD pad's mask opening.
+pub(crate) fn check_external_smd_mask_dam(
+    pad_mask_shape: &ResolvedShape,
+    via_pos: Pt,
+    via_dia: Nm,
+    via_drill: Nm,
+    via_tented: bool,
+    board_mask_exp: Nm,
+    min_mask_bridge: Option<Nm>,
+) -> Option<(Nm, Nm)> {
+    let drill_r = via_drill / 2;
+    let via_r = if via_tented {
+        drill_r
+    } else {
+        ((via_dia + 2 * board_mask_exp) / 2).max(drill_r)
+    };
+    let dam = pad_mask_shape.dist_to_circle(via_pos, via_r);
+    if let Some(req) = min_mask_bridge.filter(|&v| v >= 0) {
+        return (dam < req as f64 - EPS_NM).then(|| (dam.max(0.0).round() as Nm, req));
+    }
+    (dam <= EPS_NM).then_some((0, 0))
+}
+
+/// Expands `shape` outward by Minkowski disk radius `delta_nm`.
+pub(crate) fn expand_resolved_shape(shape: &ResolvedShape, delta_nm: Nm) -> ResolvedShape {
+    if delta_nm <= 0 {
+        return shape.clone();
+    }
+    match shape {
+        ResolvedShape::Circle { center, radius } => ResolvedShape::Circle {
+            center: *center,
+            radius: radius.saturating_add(delta_nm),
+        },
+        ResolvedShape::Capsule { a, b, radius } => ResolvedShape::Capsule {
+            a: *a,
+            b: *b,
+            radius: radius.saturating_add(delta_nm),
+        },
+        ResolvedShape::RoundRect {
+            corners,
+            radius,
+            bbox,
+        } => ResolvedShape::RoundRect {
+            corners: *corners,
+            radius: radius.saturating_add(delta_nm),
+            bbox: bbox.expand(delta_nm),
+        },
+        ResolvedShape::Poly { verts, bbox } => {
+            if let Some(corners) = rect_corners(verts) {
+                return ResolvedShape::RoundRect {
+                    corners,
+                    radius: delta_nm,
+                    bbox: bbox.expand(delta_nm),
+                };
+            }
+            let paths = vec![pts_to_path64(verts)];
+            let out = crate::zone_scene::inflate_round_outer(&paths, delta_nm);
+            out.into_iter()
+                .max_by_key(Vec::len)
+                .filter(|p| p.len() >= 3)
+                .map(|p| {
+                    ResolvedShape::polygon(p.into_iter().map(|pt| Pt::new(pt.x, pt.y)).collect())
+                })
+                .unwrap_or_else(|| shape.clone())
+        }
+    }
 }
 
 pub fn rect_poly(width: Nm, height: Nm) -> Vec<Pt> {

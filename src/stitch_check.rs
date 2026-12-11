@@ -1,6 +1,6 @@
 use crate::drc_scene::{NetClearance, ply_spans_overlap, via_ply_span};
 use crate::electrical::is_outer_layer;
-use crate::geom::{EPS_NM, GridQueryScratch, pad_query_bbox, point_in_polygon};
+use crate::geom::{EPS_NM, GridQueryScratch, point_in_polygon};
 use crate::ir::{
     BBoxNm, BoardIr, Nm, PadKind, Pt, Via, ViaStitchMode, ViaStitchSpec, same_named_net,
 };
@@ -42,7 +42,7 @@ fn check_copper_clear(
     ctx.pad_grid.query_with(q_clr, scratch, cands);
     for &pi in cands.iter() {
         let pad = &ctx.pads[pi];
-        if !pad_query_bbox(pad.bbox, pad.drill_shape.as_ref()).intersects(q_clr) {
+        if !pad.via_query_bbox().intersects(q_clr) {
             continue;
         }
         let same = same_named_net(&pad.net, &spec.net);
@@ -85,10 +85,25 @@ fn check_copper_clear(
                 }
             }
         }
-        if pad.kind != PadKind::Npth && !pad.layers.is_empty() && pad.bbox.intersects(q_clr) {
+        if pad.kind != PadKind::Npth && !pad.layers.is_empty() {
             if same {
                 let req = spec.clearance_nm.unwrap_or(base_clr);
                 if pad.shape.dist_to_circle(pos, r) < req as f64 - EPS_NM {
+                    return false;
+                }
+                if pad.kind == PadKind::Smd
+                    && pad.layers.iter().any(|l| {
+                        pad.external_smd_mask_dam(
+                            l,
+                            pos,
+                            via_dia,
+                            via_drill,
+                            spec.tented,
+                            &board.rules,
+                        )
+                        .is_some()
+                    })
+                {
                     return false;
                 }
             } else {

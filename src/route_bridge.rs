@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::f64::consts::{FRAC_PI_2, TAU};
+use std::f64::consts::{FRAC_PI_2, SQRT_2, TAU};
 
 use viahop::Board as ViahopBoard;
 use viahop::board::{
@@ -8,11 +8,13 @@ use viahop::board::{
 use viahop::dsn::KeepoutKind as ViahopKeepoutKind;
 use viahop::geometry::{BBox, Point, Shape};
 
+use crate::drc_scene::pad_min_dim;
 use crate::drc_voltage::layer_mask_side_bit;
 use crate::electrical::{
     ConductorSurface, TraceThermalContext, compute_net_voltage_deltas, ipc2152_min_trace_width_nm,
     ipc2221_min_clearance_nm, is_outer_layer, net_min_current_width_nm, resolve_thermal_context,
 };
+use crate::fab_gerber::pad_world_shape_with_margin;
 use crate::geom::{
     EPS_NM, GridQueryScratch, SpatialGrid as NmSpatialGrid, ensure_ccw, local_to_board,
     pad_copper_layers, pad_drill_world_shape, pad_to_world_shape, remap_layer_for_side,
@@ -22,7 +24,9 @@ use crate::ir::{
 };
 use crate::route_mask::collect_mask_guards;
 use crate::route_spans::{assign_net_span, net_can_switch};
-use crate::shapes::{PofvFit, ResolvedShape, max_inscribed_radius, pofv_fit_for_clearance};
+use crate::shapes::{
+    PofvFit, ResolvedShape, expand_resolved_shape, max_inscribed_radius, pofv_fit_for_clearance,
+};
 
 #[inline]
 pub(crate) fn pt_to_viahop(p: Pt) -> Point {
@@ -126,6 +130,38 @@ fn drill_to_viahop(shape: &ResolvedShape, extra_um: f64) -> Shape {
         },
         other => other,
     }
+}
+
+const VIAHOP_KEEPOUT_SAFE_MARGIN_NM: Nm = 4_000;
+
+pub(crate) fn pad_via_keepout_shape(
+    pad_shape: &ResolvedShape,
+    pad_mask_shape: Option<&ResolvedShape>,
+    pad_mask_margin: Nm,
+    via_dia: Nm,
+    via_drill: Nm,
+    min_mask_bridge: Option<Nm>,
+    max_extra_from_copper: Option<Nm>,
+) -> ResolvedShape {
+    let Some(m_shape) = pad_mask_shape else {
+        return pad_shape.clone();
+    };
+    let need_from_mask = via_drill / 2 + min_mask_bridge.filter(|&v| v >= 0).unwrap_or(1_000);
+    let mask_delta = need_from_mask - (via_dia / 2 + VIAHOP_KEEPOUT_SAFE_MARGIN_NM);
+    let pad_margin_eff = if matches!(pad_shape, ResolvedShape::Poly { .. }) && pad_mask_margin > 0 {
+        (pad_mask_margin as f64 * SQRT_2).ceil() as Nm
+    } else {
+        pad_mask_margin
+    };
+    let total_ext = (pad_margin_eff + mask_delta).max(0);
+    if mask_delta >= 0
+        && pad_mask_margin >= 0
+        && max_extra_from_copper.is_none_or(|cap| total_ext <= cap)
+    {
+        return expand_resolved_shape(m_shape, mask_delta);
+    }
+    let capped_ext = max_extra_from_copper.map_or(total_ext, |cap| total_ext.min(cap.max(0)));
+    expand_resolved_shape(pad_shape, capped_ext)
 }
 
 pub(crate) fn pad_via_keepout(pad_shape: &ResolvedShape, layers: Vec<usize>) -> ResolvedKeepout {
@@ -534,9 +570,9 @@ pub(crate) fn to_viahop_board_with_layers(
     let mut min_active_via_smd = Nm::MAX;
     let mut min_active_via_r = Nm::MAX;
     let mut max_active_via_r = 0i64;
-    let mut active_span_lo_max = 0usize;
-    let mut active_span_hi_min = usize::MAX;
+    let mut first_active_via: Option<(Nm, Nm)> = None;
     let mut net_pad_clrs = Vec::with_capacity(net_names.len());
+    let mut net_via_smd_clrs = vec![0i64; net_names.len()];
     for (id, name) in net_names.iter().enumerate() {
         let class_name = board.nets.get(name).map_or("Default", |d| d.class.as_str());
         let nc = board.net_classes.get(class_name);
@@ -548,7 +584,7 @@ pub(crate) fn to_viahop_board_with_layers(
         if is_net_ignored(name) {
             continue;
         }
-        let (lo, hi, via_dia_nm, _) = net_bounds[id];
+        let (_, _, via_dia_nm, _) = net_bounds[id];
         let via_r = via_dia_nm.max(0) / 2;
         let v_vv = v_floor(id, surf_via_via);
         let via_clr = match board.rules.via_to_via_nm {
@@ -562,11 +598,11 @@ pub(crate) fn to_viahop_board_with_layers(
             Some(ov) => ov.max(0).max(base_clr).max(v_vs),
             None => base_clr.max(v_vs),
         };
+        net_via_smd_clrs[id] = via_smd_clr;
+        first_active_via.get_or_insert((via_r, via_smd_clr));
         min_active_via_smd = min_active_via_smd.min(via_smd_clr);
         min_active_via_r = min_active_via_r.min(via_r);
         max_active_via_r = max_active_via_r.max(via_r);
-        active_span_lo_max = active_span_lo_max.max(lo);
-        active_span_hi_min = active_span_hi_min.min(hi);
         let net_min = clr.min(via_clr).min(via_smd_clr);
         min_routable_clr = if saw_active_net {
             min_routable_clr.min(net_min)
@@ -575,17 +611,43 @@ pub(crate) fn to_viahop_board_with_layers(
             net_min
         };
     }
-    let upfront_via_ko_safe =
-        saw_active_net && max_active_via_r - min_active_via_r + 10_000 <= min_active_via_smd;
+    let (def_via_r, def_via_smd) = first_active_via.unwrap_or((0, 0));
+    let max_safe_extra = if saw_active_net {
+        min_active_via_smd
+            .saturating_sub(max_active_via_r.saturating_sub(min_active_via_r))
+            .saturating_sub(10_000)
+    } else {
+        -1
+    };
     let hole_extra_um =
         nm_to_um((board.rules.effective_hole_clearance_nm().max(0) - min_routable_clr).max(0));
 
-    let eff_via_at_smd = via_at_smd.unwrap_or(board.rules.via_at_smd);
+    let eff_board_via_at_smd = via_at_smd.unwrap_or(board.rules.via_at_smd);
+    let viahop_via_at_smd = if board.placements.is_empty() {
+        eff_board_via_at_smd
+    } else {
+        board
+            .placements
+            .iter()
+            .any(|pl| board.effective_placement_via_at_smd_with(pl, eff_board_via_at_smd))
+    };
     let has_current_rules = board.has_current_rules();
     let mut pads = Vec::new();
     let mut pad_geom: Vec<(PadKind, ResolvedShape, BBoxNm)> = Vec::new();
     let mut net_pad_ids = vec![Vec::new(); net_names.len()];
     let mut keepouts = Vec::new();
+    let mut pofv_pad_centers: Vec<(usize, Pt)> = Vec::new();
+    struct PendingPadViaKo {
+        pad_li: usize,
+        world_shape: ResolvedShape,
+        pad_mask_shape: Option<ResolvedShape>,
+        pad_mask_margin: Nm,
+        net_via_dia: Nm,
+        net_via_drill: Nm,
+        cap: Nm,
+        fallback_cap: Option<Nm>,
+    }
+    let mut pending_pad_kos: Vec<PendingPadViaKo> = Vec::new();
 
     for cutout in &board.cutouts {
         push_keepout(
@@ -614,6 +676,7 @@ pub(crate) fn to_viahop_board_with_layers(
         let Some(fp) = board.footprints.get(&pl.footprint) else {
             continue;
         };
+        let pl_via_at_smd = board.effective_placement_via_at_smd_with(pl, eff_board_via_at_smd);
         for ko in &fp.keepouts {
             let remapped: Vec<String> = ko
                 .layers
@@ -697,14 +760,17 @@ pub(crate) fn to_viahop_board_with_layers(
                 continue;
             }
             let is_smd = pad.kind == PadKind::Smd && layer_shapes.len() == 1;
-            if eff_via_at_smd
-                && is_smd
-                && upfront_via_ko_safe
+            if is_smd
                 && let Some(nid) = net_id
                 && !is_net_ignored(&net_names[nid])
             {
                 let pad_li = layer_shapes[0].0;
-                if active_span_lo_max <= pad_li && pad_li <= active_span_hi_min {
+                let pad_touched_by_span = phase_via_layers[pad_li]
+                    && ((net_bounds[nid].0 <= pad_li && pad_li <= net_bounds[nid].1)
+                        || net_spans[nid]
+                            .iter()
+                            .any(|s| s.lo <= pad_li && pad_li <= s.hi));
+                if pad_touched_by_span {
                     let mask_name = match layer_names[pad_li].as_str() {
                         "F.Cu" => Some("F.Mask"),
                         "B.Cu" => Some("B.Mask"),
@@ -715,29 +781,75 @@ pub(crate) fn to_viahop_board_with_layers(
                             .iter()
                             .any(|raw| raw == "*.Mask" || remap_layer_for_side(raw, pl.side) == mn)
                     });
-                    let eff_margin = has_mask
-                        .then(|| pad.mask_margin_nm.unwrap_or(board.rules.mask_expansion_nm))
-                        .filter(|&m| m > 0);
-                    let pad_r = max_inscribed_radius(&world_shape);
-                    let any_span_contained = net_spans[nid].iter().any(|s| {
-                        s.lo <= pad_li
-                            && pad_li <= s.hi
-                            && pofv_fit_for_clearance(
-                                pad_r,
-                                s.via_dia_nm,
-                                s.via_drill_nm,
-                                eff_margin,
-                            ) == PofvFit::Contained
-                    });
-                    if !any_span_contained
-                        && !board.vias.iter().any(|v| {
-                            (v.locked || v.net.is_empty() || is_net_ignored(&v.net))
-                                && (world_shape.dist_to_point(v.pos)
-                                    <= (max_active_via_r + 10_000) as f64 + EPS_NM
-                                    || world_shape.dist_to_circle(v.pos, v.diameter / 2) <= EPS_NM)
-                        })
+                    let pad_mask_margin =
+                        pad.mask_margin_nm.unwrap_or(board.rules.mask_expansion_nm);
+                    let (_, _, net_via_dia, net_via_drill) = net_bounds[nid];
+                    let pad_margin_eff = if matches!(world_shape, ResolvedShape::Poly { .. })
+                        && pad_mask_margin > 0
                     {
-                        keepouts.push(pad_via_keepout(&world_shape, vec![pad_li]));
+                        (pad_mask_margin as f64 * SQRT_2).ceil() as Nm
+                    } else {
+                        pad_mask_margin
+                    };
+                    let need_from_mask = net_via_drill / 2
+                        + board
+                            .rules
+                            .min_mask_bridge_nm
+                            .filter(|&v| v >= 0)
+                            .unwrap_or(1_000);
+                    let dam_reach = pad_margin_eff + need_from_mask;
+                    let built_in_reach = def_via_r + net_via_smd_clrs[nid].max(def_via_smd);
+                    let needs_dam_beyond_builtin = has_mask && dam_reach > built_in_reach;
+                    let base_cap = max_safe_extra.max(0);
+                    let dam_cap = (dam_reach - max_active_via_r - VIAHOP_KEEPOUT_SAFE_MARGIN_NM)
+                        .max(base_cap);
+                    let queue_ko = if viahop_via_at_smd {
+                        let eff_margin = has_mask.then_some(pad_mask_margin).filter(|&m| m > 0);
+                        let pad_allows_pofv =
+                            pl_via_at_smd || pad_min_dim(&pad.shape, &world_shape) >= 1_500_000;
+                        let pad_r = max_inscribed_radius(&world_shape);
+                        let any_span_contained = pad_allows_pofv
+                            && net_spans[nid].iter().any(|s| {
+                                s.lo <= pad_li
+                                    && pad_li <= s.hi
+                                    && pofv_fit_for_clearance(
+                                        pad_r,
+                                        s.via_dia_nm,
+                                        s.via_drill_nm,
+                                        eff_margin,
+                                    ) == PofvFit::Contained
+                            });
+                        if any_span_contained {
+                            let center_nm =
+                                local_to_board(pad.pos, pl.pos.x, pl.pos.y, pl.rot_deg, pl.side);
+                            pofv_pad_centers.push((pad_li, center_nm));
+                            None
+                        } else if max_safe_extra < 0 && pad_allows_pofv {
+                            None
+                        } else if needs_dam_beyond_builtin {
+                            Some((dam_cap, (dam_cap > base_cap).then_some(base_cap)))
+                        } else {
+                            Some((base_cap, None))
+                        }
+                    } else if needs_dam_beyond_builtin {
+                        Some((dam_cap, None))
+                    } else {
+                        None
+                    };
+                    if let Some((cap, fallback_cap)) = queue_ko {
+                        let pad_mask_shape = has_mask
+                            .then(|| pad_world_shape_with_margin(pad, pl, pad_mask_margin))
+                            .flatten();
+                        pending_pad_kos.push(PendingPadViaKo {
+                            pad_li,
+                            world_shape: world_shape.clone(),
+                            pad_mask_shape,
+                            pad_mask_margin,
+                            net_via_dia,
+                            net_via_drill,
+                            cap,
+                            fallback_cap,
+                        });
                     }
                 }
             }
@@ -770,6 +882,55 @@ pub(crate) fn to_viahop_board_with_layers(
                 is_through_hole,
                 max_radius,
             });
+        }
+    }
+
+    let conflicts_fixed_via = |shape: &ResolvedShape, pad_li: usize| {
+        board.vias.iter().any(|v| {
+            let is_fixed = v.locked || v.net.is_empty() || is_net_ignored(&v.net);
+            if !is_fixed {
+                return false;
+            }
+            let touches_pad_layer =
+                via_spanned_indices(&v.layers, &layer_name_to_idx, num_layers).contains(&pad_li);
+            let blocks_active_fixed = v.locked
+                && !v.net.is_empty()
+                && !is_net_ignored(&v.net)
+                && shape.dist_to_point(v.pos) <= (max_active_via_r + 10_000) as f64 + EPS_NM;
+            blocks_active_fixed
+                || (touches_pad_layer && shape.dist_to_circle(v.pos, v.diameter / 2) <= EPS_NM)
+        })
+    };
+    let blocks_pofv_pad = |shape: &ResolvedShape| {
+        pofv_pad_centers
+            .iter()
+            .any(|&(_, c)| shape.dist_to_point(c) <= (max_active_via_r + 10_000) as f64 + EPS_NM)
+    };
+    for p in pending_pad_kos {
+        let mut ko_shape = pad_via_keepout_shape(
+            &p.world_shape,
+            p.pad_mask_shape.as_ref(),
+            p.pad_mask_margin,
+            p.net_via_dia,
+            p.net_via_drill,
+            board.rules.min_mask_bridge_nm,
+            Some(p.cap),
+        );
+        let needs_fallback = p.fallback_cap.is_some()
+            && (blocks_pofv_pad(&ko_shape) || conflicts_fixed_via(&ko_shape, p.pad_li));
+        if needs_fallback && let Some(fb) = p.fallback_cap {
+            ko_shape = pad_via_keepout_shape(
+                &p.world_shape,
+                p.pad_mask_shape.as_ref(),
+                p.pad_mask_margin,
+                p.net_via_dia,
+                p.net_via_drill,
+                board.rules.min_mask_bridge_nm,
+                Some(fb),
+            );
+        }
+        if !conflicts_fixed_via(&ko_shape, p.pad_li) {
+            keepouts.push(pad_via_keepout(&ko_shape, vec![p.pad_li]));
         }
     }
 
@@ -1101,7 +1262,7 @@ pub(crate) fn to_viahop_board_with_layers(
         planes,
         nets,
         net_name_to_id,
-        via_at_smd: eff_via_at_smd,
+        via_at_smd: viahop_via_at_smd,
         hole_to_hole_um,
         edge_clearance_um,
         max_net_clearance,
@@ -1162,6 +1323,7 @@ mod tests {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         }
     }
 

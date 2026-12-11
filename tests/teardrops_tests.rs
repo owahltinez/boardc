@@ -59,6 +59,7 @@ fn smd_fp_spec(shape: PadShape) -> FootprintSpec {
         models: Vec::new(),
         height_nm: None,
         cpl_offset_nm: None,
+        via_at_smd: None,
         pin_types: BTreeMap::new(),
         pin_names: BTreeMap::new(),
     }
@@ -74,6 +75,7 @@ fn smd_fp_def(name: &str, shape: PadShape) -> FootprintDef {
         models: Vec::new(),
         height_nm: None,
         cpl_offset_nm: None,
+        via_at_smd: None,
         pin_types: BTreeMap::new(),
         pin_labels: BTreeMap::new(),
     }
@@ -160,6 +162,7 @@ fn teardrops_geometry_passthrough_shrink_and_too_wide() {
             models: Vec::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
         },

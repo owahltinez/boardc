@@ -197,7 +197,12 @@ fn is_target_routable_net(
     targets.is_none_or(|t| t.contains(net) || t.contains(info.class_name.as_str()))
 }
 
-fn write_routes_to_board(board: &mut BoardIr, vboard: &ViahopBoard, routes: &[NetRoute]) {
+fn write_routes_to_board(
+    board: &mut BoardIr,
+    vboard: &ViahopBoard,
+    routes: &[NetRoute],
+    via_at_smd_ov: Option<bool>,
+) {
     // Always preserve locked, no-net, and ignored-net copper (passed as fixed obstacles to viahop).
     board
         .tracks
@@ -261,7 +266,8 @@ fn write_routes_to_board(board: &mut BoardIr, vboard: &ViahopBoard, routes: &[Ne
             });
         }
     }
-    apply_post_route_via_spans(board, &target_nets, new_vias, vboard.via_at_smd);
+    let eff_board_via_at_smd = via_at_smd_ov.unwrap_or(board.rules.via_at_smd);
+    apply_post_route_via_spans(board, &target_nets, new_vias, eff_board_via_at_smd);
 }
 
 const MAX_STUB_LEN_NM: Nm = 80_000;
@@ -645,7 +651,7 @@ pub(crate) fn run_viahop_phase(
         stop_flag,
     };
     let result = route_board(vboard, &rcfg);
-    write_routes_to_board(board, vboard, &result.routes);
+    write_routes_to_board(board, vboard, &result.routes, cfg.via_at_smd);
     let prune_targets = expand_net_filter(board, reroute_nets.as_ref());
     prune_dead_end_stubs_on_board(
         board,
@@ -1002,7 +1008,7 @@ pub(crate) fn route_board_ir_inner(
     } else {
         if !stopped_by_diff {
             if !cfg.resume && eff_reroute.is_none() {
-                write_routes_to_board(board, vboard, &[]);
+                write_routes_to_board(board, vboard, &[], cfg.via_at_smd);
             }
             prune_dead_end_stubs_on_board(
                 board,

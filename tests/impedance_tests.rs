@@ -570,6 +570,7 @@ fn drc_plane_split_crossing_void_split_and_launch_antipad_exemption() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     spec.placements.push(Placement {
@@ -731,6 +732,7 @@ fn subcircuit_expansion_and_pipeline_cache_invalidation_on_er() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     spec.placements.extend([
@@ -972,6 +974,7 @@ fn roast_drc_plane_split_antipads_slots_vertex_and_explicit_refs() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     spec.placements.push(Placement {
@@ -2473,6 +2476,7 @@ fn roast_stacked_hdi_microvia_and_pofv_via_in_pad_plane_hops() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     pofv.placements.push(Placement {
@@ -2699,6 +2703,7 @@ fn roast_direct_split_plus_via_hop_and_same_layer_t_junction() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     tj.placements.push(Placement {

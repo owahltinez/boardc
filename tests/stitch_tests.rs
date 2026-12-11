@@ -8,7 +8,7 @@ use boardc::fab::{FabOptions, export_fab};
 use boardc::ir::{
     BoardIr, BoardSpec, DesignRules, FilledPour, FootprintSpec, Graphic, Keepout, KeepoutKind,
     LayerDef, LayerKind, MaxViasRule, PadDef, PadKind, PadShape, Placement, PourPoly, PourSpec, Pt,
-    Side, Track, Via, ViaStitchMode, ViaStitchSpec, mm, save_board_json,
+    Side, Track, Via, ViaStitchMode, ViaStitchSpec, mm, save_board_json, um,
 };
 use boardc::pipeline::{BuildOptions, StageKind, compile_board};
 use boardc::stitch::{stitch_vias, stitch_vias_with_options};
@@ -96,6 +96,7 @@ fn two_layer_pour_board(name: &str, outline: Vec<Pt>) -> BoardIr {
             models: Vec::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
         },
@@ -490,6 +491,7 @@ fn pipeline_caching_and_cli_stitch_validation() {
                 models: Vec::new(),
                 height_nm: None,
                 cpl_offset_nm: None,
+                via_at_smd: None,
                 pin_types: BTreeMap::new(),
                 pin_names: BTreeMap::new(),
             },
@@ -586,4 +588,81 @@ fn pipeline_caching_and_cli_stitch_validation() {
         ..Default::default()
     }];
     assert!(BoardIr::from_spec(&bad).is_err());
+}
+
+#[test]
+fn issue97_same_net_stitching_via_respects_smd_mask_dam() {
+    let smd_gnd_fp = FootprintSpec::Custom {
+        pads: vec![PadDef {
+            name: "1".into(),
+            kind: PadKind::Smd,
+            shape: PadShape::Rect {
+                width: mm(1.0),
+                height: mm(1.0),
+            },
+            pos: Pt::new(0, 0),
+            rot_deg: 0.0,
+            drill_nm: None,
+            drill_size_nm: None,
+            layers: vec!["F.Cu".into(), "F.Mask".into()],
+            mask_margin_nm: None,
+            paste_margin_nm: None,
+        }],
+        courtyard: Vec::new(),
+        graphics: Vec::new(),
+        keepouts: Vec::new(),
+        models: Vec::new(),
+        height_nm: None,
+        cpl_offset_nm: None,
+        via_at_smd: None,
+        pin_types: BTreeMap::new(),
+        pin_names: BTreeMap::new(),
+    };
+
+    for (label, tented, min_bridge, mask_exp_um) in [
+        ("tented_bridge", true, Some(um(250.0)), 50.0),
+        ("untented_default", false, None, 200.0),
+    ] {
+        let mut board = two_layer_pour_board(label, rect_pts(0.0, 0.0, 16.0, 16.0));
+        board.rules.clearance_nm = um(80.0);
+        board.rules.via_dia_nm = um(300.0);
+        board.rules.via_drill_nm = um(150.0);
+        board.rules.min_annular_ring_nm = um(50.0);
+        board.rules.mask_expansion_nm = um(mask_exp_um);
+        board.rules.min_mask_bridge_nm = min_bridge;
+        board
+            .footprints
+            .insert("GND_PAD".into(), smd_gnd_fp.resolve("GND_PAD").unwrap());
+        board
+            .placements
+            .push(place("U1", "GND_PAD", 8.0, 8.0, "GND"));
+        board.via_stitching.push(ViaStitchSpec {
+            net: "GND".into(),
+            mode: ViaStitchMode::Grid,
+            pitch_nm: um(350.0),
+            via_dia_nm: Some(um(300.0)),
+            via_drill_nm: Some(um(150.0)),
+            clearance_nm: Some(um(50.0)),
+            tented,
+            region: rect_pts(6.0, 6.0, 10.0, 10.0),
+            ..Default::default()
+        });
+        let rep = stitch_vias(&mut board).unwrap();
+        assert!(rep.total_vias_added > 0, "{label}: expected stitching vias");
+        assert!(
+            rep.specs[0].skipped_clearance > 0,
+            "{label}: expected mask-dam candidates near SMD pad to be rejected"
+        );
+        fill_zones(&mut board);
+        let drc = check_board_drc(&board);
+        assert!(
+            drc.passed
+                && drc
+                    .violations
+                    .iter()
+                    .all(|v| v.kind != ViolationKind::ViaAtSmd),
+            "{label} stitching produced DRC violations: {:?}",
+            drc.violations
+        );
+    }
 }

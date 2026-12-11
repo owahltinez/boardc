@@ -1,18 +1,18 @@
 use crate::drc_layout::keepout_matches_layer;
 use crate::drc_mask::MaskIndex;
 use crate::drc_scene::{
-    BoardEdgeIndex, KeepoutItem, PadItem, PourItem, collect_keepouts, collect_pads, collect_pours,
-    compute_max_clearance, ply_spans_overlap, via_ply_span,
+    BoardEdgeIndex, KeepoutItem, PadItem, PourItem, collect_keepouts, collect_pads_with_via_at_smd,
+    collect_pours, compute_max_clearance, ply_spans_overlap, via_ply_span,
 };
 use crate::drc_voltage::VoltageCtx;
 use crate::electrical::ConductorSurface;
 use crate::geom::{
-    EPS_NM, GridQueryScratch, SpatialGrid, pad_query_bbox, point_in_polygon, point_to_segment_dist,
+    EPS_NM, GridQueryScratch, SpatialGrid, point_in_polygon, point_to_segment_dist,
     segment_to_segment_dist, segments_intersect,
 };
 use crate::ir::{BBoxNm, BoardIr, LayerKind, Nm, PadKind, Pt, Track, Via, same_named_net};
 use crate::poly_index::indexed_shape_edge_clearance;
-use crate::shapes::{ResolvedShape, check_pofv_fit};
+use crate::shapes::ResolvedShape;
 
 pub(crate) const DIRS: [(i64, i64); 8] = [
     (1, 0),
@@ -121,7 +121,6 @@ pub(crate) struct DiffScene<'a> {
     pub mask_to_copper: Option<Nm>,
     top_masks: Option<MaskIndex>,
     bot_masks: Option<MaskIndex>,
-    pub via_at_smd: bool,
     pub max_clr: Nm,
     scratch: GridQueryScratch,
     cands: Vec<usize>,
@@ -144,7 +143,8 @@ impl<'a> DiffScene<'a> {
         if signal_layers.is_empty() {
             signal_layers = cu_layers.to_vec();
         }
-        let pads = collect_pads(board, cu_layers);
+        let eff_via_at_smd = via_at_smd.unwrap_or(board.rules.via_at_smd);
+        let pads = collect_pads_with_via_at_smd(board, cu_layers, eff_via_at_smd);
         let keepouts = collect_keepouts(board);
         // Only dedicated LayerKind::Plane pours can constrain tracks; signal pours refill around routes.
         let has_plane_sig = signal_layers.iter().any(|sl| {
@@ -166,7 +166,8 @@ impl<'a> DiffScene<'a> {
         };
         let voltage = VoltageCtx::new(board, cu_layers);
         let max_clr = compute_max_clearance(board, &plane_pours)
-            .max(voltage.as_ref().map_or(0, |v| v.max_v_clr_nm));
+            .max(voltage.as_ref().map_or(0, |v| v.max_v_clr_nm))
+            .max(board.rules.smd_mask_dam_reach_nm());
         let (mask_to_copper, top_masks, bot_masks) =
             MaskIndex::build_pair(board, cu_layers, &pads, None);
         Self {
@@ -175,11 +176,7 @@ impl<'a> DiffScene<'a> {
             signal_layers,
             voltage,
             edge_idx: BoardEdgeIndex::new(board),
-            pad_grid: SpatialGrid::new(
-                pads.iter()
-                    .map(|p| pad_query_bbox(p.bbox, p.drill_shape.as_ref())),
-                2_000_000,
-            ),
+            pad_grid: SpatialGrid::new(pads.iter().map(PadItem::via_query_bbox), 2_000_000),
             pads,
             keepout_grid: SpatialGrid::new(keepouts.iter().map(|k| k.bbox), 2_000_000),
             keepouts,
@@ -191,7 +188,6 @@ impl<'a> DiffScene<'a> {
             mask_to_copper,
             top_masks,
             bot_masks,
-            via_at_smd: via_at_smd.unwrap_or(board.rules.via_at_smd),
             max_clr,
             scratch: GridQueryScratch::default(),
             cands: Vec::new(),
@@ -530,26 +526,15 @@ impl<'a> DiffScene<'a> {
                 }
                 continue;
             }
-            let shares_cu = span_layers
-                .iter()
-                .any(|cl| pad.layers.iter().any(|l| l == cl));
             if same_named_net(net, &pad.net) {
-                if shares_cu && pad.kind == PadKind::Smd {
-                    let eff_margin = span_layers
-                        .iter()
-                        .filter(|cl| pad.layers.iter().any(|l| l == *cl))
-                        .filter_map(|cl| {
-                            pad.effective_nsmd_margin(cl, self.board.rules.mask_expansion_nm)
-                        })
-                        .max();
-                    if !check_pofv_fit(&pad.shape, pos, dia, drill, eff_margin)
-                        .is_router_allowed(self.via_at_smd, pad.min_dim_nm)
-                    {
-                        return false;
-                    }
+                if !pad.allows_same_net_via(span_layers, pos, dia, drill, true, &self.board.rules) {
+                    return false;
                 }
                 continue;
             }
+            let shares_cu = span_layers
+                .iter()
+                .any(|cl| pad.layers.iter().any(|l| l == cl));
             let d_req = self.board.pair_clearance(net, &pad.net, None).max(hole_clr);
             if shares_cu {
                 let rule_ov = (pad.kind == PadKind::Smd)

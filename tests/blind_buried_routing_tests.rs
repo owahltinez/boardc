@@ -140,6 +140,7 @@ fn smd_2pin_fp(pad_w: i64, pad_h: i64, span: i64) -> FootprintSpec {
         pin_names: BTreeMap::new(),
         height_nm: None,
         cpl_offset_nm: None,
+        via_at_smd: None,
     }
 }
 
@@ -648,6 +649,7 @@ fn one_layer_board_hole_to_hole_drc_catches_overlapping_holes() {
                 pin_names: BTreeMap::new(),
                 height_nm: None,
                 cpl_offset_nm: None,
+                via_at_smd: None,
             },
         )]),
         placements: vec![

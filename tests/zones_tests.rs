@@ -58,6 +58,7 @@ fn single_pad_fp(size_mm: f64, kind: PadKind, layers: Vec<&str>) -> FootprintSpe
         pin_names: BTreeMap::new(),
         height_nm: None,
         cpl_offset_nm: None,
+        via_at_smd: None,
     }
 }
 
@@ -669,6 +670,7 @@ fn cli_zones_writes_filled_board_and_report_json() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     let mut c1_nets = BTreeMap::new();
@@ -1363,6 +1365,7 @@ fn narrow_neck_deduplicates_terminal_touching_multiple_opened_polygons() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
 
@@ -2343,6 +2346,7 @@ fn narrow_neck_straddling_pad_with_third_terminal_behind_real_neck() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     let (_, necks) = fill_single_island_necks(&spec);

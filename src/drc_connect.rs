@@ -380,6 +380,7 @@ mod tests {
                 models: Vec::new(),
                 height_nm: None,
                 cpl_offset_nm: None,
+                via_at_smd: None,
                 pin_types: Default::default(),
                 pin_labels: Default::default(),
             },

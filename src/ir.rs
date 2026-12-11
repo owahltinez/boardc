@@ -706,6 +706,8 @@ pub struct FootprintDef {
     pub height_nm: Option<Nm>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpl_offset_nm: Option<Pt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_at_smd: Option<bool>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pin_types: BTreeMap<String, PinType>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -754,6 +756,8 @@ pub struct Placement {
     pub height_nm: Option<Nm>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpl_offset_nm: Option<Pt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_at_smd: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -800,6 +804,8 @@ struct PlacementRaw {
     height_nm: Option<Nm>,
     #[serde(default)]
     cpl_offset_nm: Option<Pt>,
+    #[serde(default)]
+    via_at_smd: Option<bool>,
 }
 
 impl<'de> Deserialize<'de> for Placement {
@@ -832,6 +838,7 @@ impl<'de> Deserialize<'de> for Placement {
             cpl_rotation_offset_deg: raw.cpl_rotation_offset_deg,
             height_nm: raw.height_nm,
             cpl_offset_nm: raw.cpl_offset_nm,
+            via_at_smd: raw.via_at_smd,
         })
     }
 }
@@ -1242,6 +1249,13 @@ impl DesignRules {
     pub fn effective_hole_clearance_nm(&self) -> Nm {
         self.hole_clearance_nm.unwrap_or(self.clearance_nm)
     }
+
+    pub(crate) fn smd_mask_dam_reach_nm(&self) -> Nm {
+        self.min_mask_bridge_nm
+            .filter(|&v| v >= 0)
+            .unwrap_or(0)
+            .saturating_add(self.mask_expansion_nm.max(0))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1569,7 +1583,30 @@ impl BoardIr {
     }
 
     pub fn pofv_enabled(&self) -> bool {
-        self.stackup.pofv || self.rules.via_at_smd
+        self.stackup.pofv
+            || self.rules.via_at_smd
+            || self
+                .placements
+                .iter()
+                .any(|pl| self.effective_placement_via_at_smd(pl))
+    }
+
+    pub fn effective_placement_via_at_smd_with(
+        &self,
+        pl: &Placement,
+        board_via_at_smd: bool,
+    ) -> bool {
+        pl.via_at_smd
+            .or_else(|| {
+                self.footprints
+                    .get(&pl.footprint)
+                    .and_then(|fp| fp.via_at_smd)
+            })
+            .unwrap_or(board_via_at_smd)
+    }
+
+    pub fn effective_placement_via_at_smd(&self, pl: &Placement) -> bool {
+        self.effective_placement_via_at_smd_with(pl, self.rules.via_at_smd)
     }
 
     pub fn has_vscore(&self) -> bool {

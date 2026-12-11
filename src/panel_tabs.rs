@@ -448,6 +448,7 @@ pub(crate) fn mouse_bite_footprint(name: &str, drill_nm: Nm) -> FootprintDef {
         models: Vec::new(),
         height_nm: Some(0),
         cpl_offset_nm: None,
+        via_at_smd: None,
         pin_types: Default::default(),
         pin_labels: Default::default(),
     }

@@ -50,6 +50,7 @@ fn custom_fp(pads: Vec<PadDef>) -> FootprintSpec {
         pin_names: BTreeMap::new(),
         height_nm: None,
         cpl_offset_nm: None,
+        via_at_smd: None,
     }
 }
 
@@ -129,6 +130,7 @@ fn build_2layer_board() -> BoardIr {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert(
@@ -144,6 +146,7 @@ fn build_2layer_board() -> BoardIr {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
 
@@ -237,6 +240,7 @@ fn route_4layer_board_ir_with_inner_planes_clean_drc() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     let mut nets = BTreeMap::new();
@@ -461,6 +465,7 @@ fn length_constraints_propagate_to_viahop() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     let mut net_classes = BTreeMap::new();
@@ -585,6 +590,7 @@ fn preflight_catches_courtyard_cap_proximity_pinched_zone_and_sealed_bga_fast() 
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert(
@@ -601,6 +607,7 @@ fn preflight_catches_courtyard_cap_proximity_pinched_zone_and_sealed_bga_fast() 
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert("PAD".into(), term_fp(mm(0.4), &["F.Cu"]));
@@ -1174,6 +1181,7 @@ fn route_bottom_side_bga_and_dense_4layer_bga_with_mask_to_copper() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert("TERM".into(), term_fp(mm(0.3), &["F.Cu", "F.Mask"]));
@@ -3403,6 +3411,7 @@ fn issue83_tht_plus_tight_smd_keeps_500ma_off_half_oz_inner_layers() {
         pin_names: BTreeMap::new(),
         height_nm: None,
         cpl_offset_nm: None,
+        via_at_smd: None,
     }
     .resolve("THT1")
     .unwrap();
@@ -3476,6 +3485,7 @@ fn issue83_asymmetric_600ma_picks_bcu_width_and_excludes_half_oz_inner() {
         pin_names: BTreeMap::new(),
         height_nm: None,
         cpl_offset_nm: None,
+        via_at_smd: None,
     }
     .resolve("PITCH05")
     .unwrap();
@@ -3610,6 +3620,7 @@ fn issue84_fine_pitch_wson_qfn_routes_via_at_smd_with_zero_drill_breakouts() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert("TERM".into(), term_fp(um(500.0), &["B.Cu", "B.Mask"]));
@@ -3926,6 +3937,7 @@ fn issue84_narrow_roundrect_and_circle_pofv_guard_and_mixed_blind_via_isolation(
         pin_names: BTreeMap::new(),
         height_nm: None,
         cpl_offset_nm: None,
+        via_at_smd: None,
     };
     let mut fps_b = BTreeMap::new();
     fps_b.insert(
@@ -4566,5 +4578,794 @@ fn issue92_hdi_via_spans_do_not_block_contained_outer_nsmd_pads() {
     assert!(
         !has_via_ko_at(&vb_b, 5.0, 4.0) && !has_via_ko_at(&vb_b, 15.0, 4.0),
         "1-N-1 Buried 250/150 span must not emit upfront pad via keepout on outer 230 um pads"
+    );
+}
+
+#[test]
+fn issue97_scoped_via_at_smd_routing_preflight_and_rim_mask_dam_prevention() {
+    let ko = |kind: KeepoutKind, layers: &[&str], (x0, y0, x1, y1): (f64, f64, f64, f64)| Keepout {
+        kind,
+        layers: layers.iter().map(|&s| s.into()).collect(),
+        poly: rect_pts(x0, y0, x1, y1),
+        max_height_nm: None,
+    };
+    let rect_fp = |w_um: f64, h_um: f64, via_at_smd: Option<bool>| FootprintSpec::Custom {
+        pads: vec![PadDef {
+            name: "1".into(),
+            kind: PadKind::Smd,
+            shape: PadShape::Rect {
+                width: um(w_um),
+                height: um(h_um),
+            },
+            pos: Pt::new(0, 0),
+            rot_deg: 0.0,
+            drill_nm: None,
+            drill_size_nm: None,
+            layers: vec!["F.Cu".into(), "F.Mask".into()],
+            mask_margin_nm: None,
+            paste_margin_nm: None,
+        }],
+        courtyard: Vec::new(),
+        graphics: Vec::new(),
+        keepouts: Vec::new(),
+        models: Vec::new(),
+        height_nm: None,
+        cpl_offset_nm: None,
+        via_at_smd,
+        pin_types: Default::default(),
+        pin_names: BTreeMap::new(),
+    };
+    let bot_term = FootprintSpec::Custom {
+        pads: vec![PadDef {
+            name: "1".into(),
+            kind: PadKind::Smd,
+            shape: PadShape::Circle {
+                diameter: um(600.0),
+            },
+            pos: Pt::new(0, 0),
+            rot_deg: 0.0,
+            drill_nm: None,
+            drill_size_nm: None,
+            layers: vec!["B.Cu".into(), "B.Mask".into()],
+            mask_margin_nm: None,
+            paste_margin_nm: None,
+        }],
+        courtyard: Vec::new(),
+        graphics: Vec::new(),
+        keepouts: Vec::new(),
+        models: Vec::new(),
+        height_nm: None,
+        cpl_offset_nm: None,
+        via_at_smd: None,
+        pin_types: Default::default(),
+        pin_names: BTreeMap::new(),
+    };
+    let layers = vec![
+        layer_sig("F.Cu", Some(Side::Top)),
+        layer_sig("B.Cu", Some(Side::Bottom)),
+    ];
+    let base_rules = DesignRules {
+        track_width_nm: um(100.0),
+        clearance_nm: um(90.0),
+        via_dia_nm: um(250.0),
+        via_drill_nm: um(150.0),
+        min_annular_ring_nm: um(50.0),
+        hole_to_hole_nm: um(150.0),
+        edge_clearance_nm: um(300.0),
+        mask_expansion_nm: um(25.0),
+        min_mask_bridge_nm: Some(um(80.0)),
+        via_at_smd: false,
+        ..Default::default()
+    };
+
+    // Part A: rules.via_at_smd=false, BGA_PAD opts in (boxed on F.Cu), SOT/WSON stay protected against POFV, rim-clip, and mask-dam.
+    let spec_a = BoardSpec {
+        name: "issue97_opt_in".into(),
+        outline: rect_pts(0.0, 0.0, 24.0, 18.0),
+        layers: layers.clone(),
+        footprints: BTreeMap::from([
+            ("BGA_PAD".into(), rect_fp(320.0, 320.0, Some(true))),
+            ("SOT_PAD".into(), rect_fp(600.0, 1000.0, None)),
+            ("WSON_PAD".into(), rect_fp(250.0, 500.0, None)),
+            ("BOT".into(), bot_term.clone()),
+        ]),
+        placements: vec![
+            place_1pin("U_BGA", "BGA_PAD", (5.0, 4.0), Side::Top, "NBGA"),
+            place_1pin("B_BGA", "BOT", (18.0, 4.0), Side::Top, "NBGA"),
+            place_1pin("U_SOT", "SOT_PAD", (5.0, 9.0), Side::Top, "NSOT"),
+            place_1pin("B_SOT", "BOT", (18.0, 9.0), Side::Top, "NSOT"),
+            place_1pin("U_WSON", "WSON_PAD", (5.0, 14.0), Side::Top, "NWSON"),
+            place_1pin("B_WSON", "BOT", (18.0, 14.0), Side::Top, "NWSON"),
+        ],
+        keepouts: vec![
+            // Box U_BGA on F.Cu so it must escape via POFV straight down.
+            ko(KeepoutKind::Track, &["F.Cu"], (4.2, 3.2, 4.75, 4.8)),
+            ko(KeepoutKind::Track, &["F.Cu"], (5.25, 3.2, 5.8, 4.8)),
+            ko(KeepoutKind::Track, &["F.Cu"], (4.75, 3.2, 5.25, 3.75)),
+            ko(KeepoutKind::Track, &["F.Cu"], (4.75, 4.25, 5.25, 4.8)),
+            ko(KeepoutKind::Track, &["F.Cu"], (10.0, 0.0, 13.0, 18.0)),
+            ko(KeepoutKind::Via, &["F.Cu", "B.Cu"], (17.0, 2.0, 19.0, 16.0)),
+        ],
+        rules: base_rules.clone(),
+        ..Default::default()
+    };
+    let mut board_a = BoardIr::from_spec(&spec_a).unwrap();
+    let vb_a = to_viahop_board(&board_a, &HashSet::new(), None).unwrap();
+    assert!(
+        vb_a.via_at_smd,
+        "per-footprint opt-in must enable viahop via_at_smd"
+    );
+    let pf_a = run_preflight(&board_a, &HashSet::new()).unwrap();
+    assert!(
+        pf_a.sealed_pads.is_empty() && pf_a.blocked_nets.is_empty(),
+        "BGA opt-in pad must pass preflight unsealed: {:?}",
+        pf_a
+    );
+    let sum_a = route_board_ir(&mut board_a, &RouteOptions::default()).unwrap();
+    assert_eq!(sum_a.unconnected_pairs, 0);
+    let pad_shape = |b: &BoardIr, rd: &str| {
+        let pl = b.placements.iter().find(|p| p.refdes == rd).unwrap();
+        boardc::shapes::pad_to_world_shape(&b.footprints[&pl.footprint].pads[0], pl, 16)
+    };
+    let bga_sh = pad_shape(&board_a, "U_BGA");
+    let sot_sh = pad_shape(&board_a, "U_SOT");
+    let wson_sh = pad_shape(&board_a, "U_WSON");
+    assert!(
+        board_a
+            .vias
+            .iter()
+            .any(|v| v.net == "NBGA" && bga_sh.contains_pt(v.pos)),
+        "expected POFV via inside U_BGA: {:?}",
+        board_a.vias
+    );
+    assert!(
+        board_a
+            .vias
+            .iter()
+            .filter(|v| v.net == "NSOT")
+            .all(|v| sot_sh.dist_to_circle(v.pos, v.diameter / 2) > 0.0),
+        "NSOT via must stay completely outside SOT pad: {:?}",
+        board_a.vias
+    );
+    assert!(
+        board_a
+            .vias
+            .iter()
+            .filter(|v| v.net == "NWSON")
+            .all(|v| wson_sh.dist_to_circle(v.pos, v.diameter / 2) > 0.0),
+        "NWSON via must stay completely outside WSON pad: {:?}",
+        board_a.vias
+    );
+    let drc_a = check_board_drc(&board_a);
+    assert!(
+        drc_a.passed
+            && drc_a
+                .violations
+                .iter()
+                .all(|v| v.kind != ViolationKind::ViaAtSmd),
+        "Part A must pass DRC with zero ViaAtSmd: {:?}",
+        drc_a.violations
+    );
+
+    // Part B: rules.via_at_smd=true with footprint opt-out (WSON_OFF) and placement override (U_OV=true).
+    let mut pl_ov = place_1pin("U_OV", "SOT_OFF", (5.0, 12.0), Side::Top, "NOV");
+    pl_ov.via_at_smd = Some(true);
+    let spec_b = BoardSpec {
+        name: "issue97_opt_out".into(),
+        outline: rect_pts(0.0, 0.0, 24.0, 16.0),
+        layers,
+        footprints: BTreeMap::from([
+            ("SOT_OFF".into(), rect_fp(600.0, 1000.0, Some(false))),
+            ("BOT".into(), bot_term),
+        ]),
+        placements: vec![
+            place_1pin("U_OFF", "SOT_OFF", (5.0, 5.0), Side::Top, "NOFF"),
+            place_1pin("B_OFF", "BOT", (18.0, 5.0), Side::Top, "NOFF"),
+            pl_ov,
+            place_1pin("B_OV", "BOT", (18.0, 12.0), Side::Top, "NOV"),
+        ],
+        keepouts: vec![
+            // Box U_OV on F.Cu so placement via_at_smd=true overrides footprint via_at_smd=false.
+            ko(KeepoutKind::Track, &["F.Cu"], (4.0, 10.8, 4.55, 13.2)),
+            ko(KeepoutKind::Track, &["F.Cu"], (5.45, 10.8, 6.0, 13.2)),
+            ko(KeepoutKind::Track, &["F.Cu"], (4.55, 10.8, 5.45, 11.35)),
+            ko(KeepoutKind::Track, &["F.Cu"], (4.55, 12.65, 5.45, 13.2)),
+            ko(KeepoutKind::Track, &["F.Cu"], (10.0, 0.0, 13.0, 16.0)),
+            ko(KeepoutKind::Via, &["F.Cu", "B.Cu"], (17.0, 2.0, 19.0, 14.0)),
+        ],
+        rules: DesignRules {
+            via_at_smd: true,
+            ..base_rules
+        },
+        ..Default::default()
+    };
+    let mut board_b = BoardIr::from_spec(&spec_b).unwrap();
+    let sum_b = route_board_ir(&mut board_b, &RouteOptions::default()).unwrap();
+    assert_eq!(sum_b.unconnected_pairs, 0);
+    let off_sh = pad_shape(&board_b, "U_OFF");
+    let ov_sh = pad_shape(&board_b, "U_OV");
+    assert!(
+        board_b
+            .vias
+            .iter()
+            .filter(|v| v.net == "NOFF")
+            .all(|v| off_sh.dist_to_circle(v.pos, v.diameter / 2) > 0.0),
+        "footprint via_at_smd=false must forbid POFV on U_OFF: {:?}",
+        board_b.vias
+    );
+    assert!(
+        board_b
+            .vias
+            .iter()
+            .any(|v| v.net == "NOV" && ov_sh.contains_pt(v.pos)),
+        "placement via_at_smd=true must override footprint via_at_smd=false on U_OV: {:?}",
+        board_b.vias
+    );
+    let drc_b = check_board_drc(&board_b);
+    assert!(
+        drc_b.passed
+            && drc_b
+                .violations
+                .iter()
+                .all(|v| v.kind != ViolationKind::ViaAtSmd),
+        "Part B must pass DRC with zero ViaAtSmd: {:?}",
+        drc_b.violations
+    );
+}
+
+#[test]
+fn issue97_hdi_blind_mixed_via_and_large_mask_bridge_keepouts() {
+    let ko = |kind: KeepoutKind, layers: &[&str], (x0, y0, x1, y1): (f64, f64, f64, f64)| Keepout {
+        kind,
+        layers: layers.iter().map(|&s| s.into()).collect(),
+        poly: rect_pts(x0, y0, x1, y1),
+        max_height_nm: None,
+    };
+    let rect_fp =
+        |w_um: f64, h_um: f64, layer: &str, mask: &str, vas: Option<bool>| FootprintSpec::Custom {
+            pads: vec![PadDef {
+                name: "1".into(),
+                kind: PadKind::Smd,
+                shape: PadShape::Rect {
+                    width: um(w_um),
+                    height: um(h_um),
+                },
+                pos: Pt::new(0, 0),
+                rot_deg: 0.0,
+                drill_nm: None,
+                drill_size_nm: None,
+                layers: vec![layer.into(), mask.into()],
+                mask_margin_nm: None,
+                paste_margin_nm: None,
+            }],
+            courtyard: Vec::new(),
+            graphics: Vec::new(),
+            keepouts: Vec::new(),
+            models: Vec::new(),
+            height_nm: None,
+            cpl_offset_nm: None,
+            via_at_smd: vas,
+            pin_types: Default::default(),
+            pin_names: BTreeMap::new(),
+        };
+    let has_via_ko_at = |vb: &viahop::Board, x_mm: f64, y_mm: f64, layer_idx: usize| {
+        let p = viahop::geometry::Point::new(x_mm * 1000.0, y_mm * 1000.0);
+        vb.keepouts.iter().any(|k| {
+            k.kind == viahop::dsn::KeepoutKind::Via
+                && k.layers.contains(&layer_idx)
+                && k.shape.dist_to_circle(p, 0.0) <= 0.0
+        })
+    };
+    let pad_shape = |b: &BoardIr, rd: &str| {
+        let pl = b.placements.iter().find(|p| p.refdes == rd).unwrap();
+        boardc::shapes::pad_to_world_shape(&b.footprints[&pl.footprint].pads[0], pl, 16)
+    };
+
+    // Part A: HDI blind spans (F.Cu..In1.Cu and In2.Cu..B.Cu) with single-footprint BGA opt-in still protect F.Cu and B.Cu non-POFV pads.
+    let spec_hdi = BoardSpec {
+        name: "issue97_hdi_scoped".into(),
+        outline: rect_pts(0.0, 0.0, 24.0, 18.0),
+        layers: vec![
+            layer_sig("F.Cu", Some(Side::Top)),
+            layer_sig("In1.Cu", None),
+            layer_sig("In2.Cu", None),
+            layer_sig("B.Cu", Some(Side::Bottom)),
+        ],
+        footprints: BTreeMap::from([
+            (
+                "BGA_FP".into(),
+                rect_fp(320.0, 320.0, "F.Cu", "F.Mask", Some(true)),
+            ),
+            (
+                "SOT_TOP".into(),
+                rect_fp(600.0, 1000.0, "F.Cu", "F.Mask", None),
+            ),
+            (
+                "SOT_BOT".into(),
+                rect_fp(600.0, 1000.0, "B.Cu", "B.Mask", None),
+            ),
+            ("IN1_TERM".into(), term_fp(um(500.0), &["In1.Cu"])),
+            ("IN2_TERM".into(), term_fp(um(500.0), &["In2.Cu"])),
+        ]),
+        placements: vec![
+            place_1pin("U_BGA", "BGA_FP", (5.0, 4.0), Side::Top, "NBGA"),
+            place_1pin("I_BGA", "IN1_TERM", (18.0, 4.0), Side::Top, "NBGA"),
+            place_1pin("U_SOT_T", "SOT_TOP", (5.0, 9.0), Side::Top, "NTOP"),
+            place_1pin("I_SOT_T", "IN1_TERM", (18.0, 9.0), Side::Top, "NTOP"),
+            place_1pin("U_SOT_B", "SOT_BOT", (5.0, 14.0), Side::Top, "NBOT"),
+            place_1pin("I_SOT_B", "IN2_TERM", (18.0, 14.0), Side::Top, "NBOT"),
+        ],
+        keepouts: vec![
+            ko(KeepoutKind::Track, &["F.Cu"], (4.2, 3.2, 4.75, 4.8)),
+            ko(KeepoutKind::Track, &["F.Cu"], (5.25, 3.2, 5.8, 4.8)),
+            ko(KeepoutKind::Track, &["F.Cu"], (4.75, 3.2, 5.25, 3.75)),
+            ko(KeepoutKind::Track, &["F.Cu"], (4.75, 4.25, 5.25, 4.8)),
+            ko(
+                KeepoutKind::Track,
+                &["F.Cu", "B.Cu"],
+                (10.0, 0.0, 13.0, 18.0),
+            ),
+        ],
+        net_classes: BTreeMap::from([
+            (
+                "TopBlind".into(),
+                NetClass {
+                    name: "TopBlind".into(),
+                    track_width_nm: um(100.0),
+                    clearance_nm: um(90.0),
+                    via_dia_nm: um(200.0),
+                    via_drill_nm: um(100.0),
+                    diff_pair_width_nm: None,
+                    diff_pair_gap_nm: None,
+                    via_layers: Some(("F.Cu".into(), "In1.Cu".into())),
+                    max_current_ma: None,
+                    max_temp_rise_c: None,
+                    voltage_v: None,
+                    min_voltage_v: None,
+                },
+            ),
+            (
+                "BotBlind".into(),
+                NetClass {
+                    name: "BotBlind".into(),
+                    track_width_nm: um(100.0),
+                    clearance_nm: um(90.0),
+                    via_dia_nm: um(200.0),
+                    via_drill_nm: um(100.0),
+                    diff_pair_width_nm: None,
+                    diff_pair_gap_nm: None,
+                    via_layers: Some(("In2.Cu".into(), "B.Cu".into())),
+                    max_current_ma: None,
+                    max_temp_rise_c: None,
+                    voltage_v: None,
+                    min_voltage_v: None,
+                },
+            ),
+        ]),
+        nets: BTreeMap::from([
+            (
+                "NBGA".into(),
+                NetDef {
+                    class: "TopBlind".into(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "NTOP".into(),
+                NetDef {
+                    class: "TopBlind".into(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "NBOT".into(),
+                NetDef {
+                    class: "BotBlind".into(),
+                    ..Default::default()
+                },
+            ),
+        ]),
+        rules: DesignRules {
+            track_width_nm: um(100.0),
+            clearance_nm: um(90.0),
+            via_dia_nm: um(250.0),
+            via_drill_nm: um(150.0),
+            min_annular_ring_nm: um(50.0),
+            hole_to_hole_nm: um(150.0),
+            edge_clearance_nm: um(300.0),
+            mask_expansion_nm: um(25.0),
+            via_at_smd: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut board_hdi = BoardIr::from_spec(&spec_hdi).unwrap();
+    let vb_hdi = to_viahop_board(&board_hdi, &HashSet::new(), None).unwrap();
+    assert!(vb_hdi.via_at_smd);
+    assert!(!has_via_ko_at(&vb_hdi, 5.0, 4.0, 0));
+    assert!(
+        has_via_ko_at(&vb_hdi, 5.0, 9.0, 0),
+        "HDI blind spans must not drop F.Cu pad_via_keepout on via_at_smd=false pad"
+    );
+    assert!(
+        has_via_ko_at(&vb_hdi, 5.0, 14.0, 3),
+        "HDI blind spans must not drop B.Cu pad_via_keepout on via_at_smd=false pad"
+    );
+    let sum_hdi = route_board_ir(&mut board_hdi, &RouteOptions::default()).unwrap();
+    assert_eq!(sum_hdi.unconnected_pairs, 0);
+    let bga_sh = pad_shape(&board_hdi, "U_BGA");
+    assert!(
+        board_hdi
+            .vias
+            .iter()
+            .any(|v| v.net == "NBGA" && bga_sh.contains_pt(v.pos))
+    );
+    let drc_hdi = check_board_drc(&board_hdi);
+    assert!(
+        drc_hdi.passed
+            && drc_hdi
+                .violations
+                .iter()
+                .all(|v| v.kind != ViolationKind::ViaAtSmd),
+        "HDI scoped routing failed DRC: {:?}",
+        drc_hdi.violations
+    );
+
+    // Part B: Mixed-via-size board (max_safe_extra < 0) with single-footprint BGA opt-in still protects via_at_smd=false pads.
+    let spec_mix = BoardSpec {
+        name: "issue97_mixed_via_scoped".into(),
+        outline: rect_pts(0.0, 0.0, 24.0, 18.0),
+        layers: vec![
+            layer_sig("F.Cu", Some(Side::Top)),
+            layer_sig("B.Cu", Some(Side::Bottom)),
+        ],
+        footprints: BTreeMap::from([
+            (
+                "BGA_FP".into(),
+                rect_fp(320.0, 320.0, "F.Cu", "F.Mask", Some(true)),
+            ),
+            (
+                "SOT_FP".into(),
+                rect_fp(600.0, 1000.0, "F.Cu", "F.Mask", None),
+            ),
+            ("BOT".into(), term_fp(um(600.0), &["B.Cu", "B.Mask"])),
+        ]),
+        placements: vec![
+            place_1pin("U_BGA", "BGA_FP", (5.0, 4.0), Side::Top, "NBGA"),
+            place_1pin("B_BGA", "BOT", (18.0, 4.0), Side::Top, "NBGA"),
+            place_1pin("U_SOT", "SOT_FP", (5.0, 9.0), Side::Top, "NSOT"),
+            place_1pin("B_SOT", "BOT", (18.0, 9.0), Side::Top, "NSOT"),
+            place_1pin("U_BIG", "SOT_FP", (5.0, 14.0), Side::Top, "NBIG"),
+            place_1pin("B_BIG", "BOT", (18.0, 14.0), Side::Top, "NBIG"),
+        ],
+        keepouts: vec![
+            ko(KeepoutKind::Track, &["F.Cu"], (4.2, 3.2, 4.75, 4.8)),
+            ko(KeepoutKind::Track, &["F.Cu"], (5.25, 3.2, 5.8, 4.8)),
+            ko(KeepoutKind::Track, &["F.Cu"], (4.75, 3.2, 5.25, 3.75)),
+            ko(KeepoutKind::Track, &["F.Cu"], (4.75, 4.25, 5.25, 4.8)),
+            ko(KeepoutKind::Track, &["F.Cu"], (10.0, 0.0, 13.0, 18.0)),
+            ko(KeepoutKind::Via, &["F.Cu", "B.Cu"], (17.0, 2.0, 19.0, 16.0)),
+        ],
+        net_classes: BTreeMap::from([(
+            "BigClass".into(),
+            NetClass {
+                name: "BigClass".into(),
+                track_width_nm: um(120.0),
+                clearance_nm: um(90.0),
+                via_dia_nm: um(500.0),
+                via_drill_nm: um(250.0),
+                diff_pair_width_nm: None,
+                diff_pair_gap_nm: None,
+                via_layers: None,
+                max_current_ma: None,
+                max_temp_rise_c: None,
+                voltage_v: None,
+                min_voltage_v: None,
+            },
+        )]),
+        nets: BTreeMap::from([(
+            "NBIG".into(),
+            NetDef {
+                class: "BigClass".into(),
+                ..Default::default()
+            },
+        )]),
+        rules: DesignRules {
+            track_width_nm: um(100.0),
+            clearance_nm: um(90.0),
+            via_dia_nm: um(200.0),
+            via_drill_nm: um(100.0),
+            min_annular_ring_nm: um(50.0),
+            hole_to_hole_nm: um(150.0),
+            edge_clearance_nm: um(300.0),
+            mask_expansion_nm: um(25.0),
+            via_at_smd: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut board_mix = BoardIr::from_spec(&spec_mix).unwrap();
+    let vb_mix = to_viahop_board(&board_mix, &HashSet::new(), None).unwrap();
+    assert!(vb_mix.via_at_smd);
+    assert!(!has_via_ko_at(&vb_mix, 5.0, 4.0, 0));
+    assert!(
+        has_via_ko_at(&vb_mix, 5.0, 9.0, 0) && has_via_ko_at(&vb_mix, 5.0, 14.0, 0),
+        "mixed-via board must still protect via_at_smd=false pads"
+    );
+    let sum_mix = route_board_ir(&mut board_mix, &RouteOptions::default()).unwrap();
+    assert_eq!(sum_mix.unconnected_pairs, 0);
+    let sot_sh = pad_shape(&board_mix, "U_SOT");
+    assert!(
+        board_mix
+            .vias
+            .iter()
+            .filter(|v| v.net == "NSOT")
+            .all(|v| sot_sh.dist_to_circle(v.pos, v.diameter / 2) > 0.0)
+    );
+    let drc_mix = check_board_drc(&board_mix);
+    assert!(
+        drc_mix.passed
+            && drc_mix
+                .violations
+                .iter()
+                .all(|v| v.kind != ViolationKind::ViaAtSmd),
+        "mixed-via scoped routing failed DRC: {:?}",
+        drc_mix.violations
+    );
+
+    // Part C: viahop_via_at_smd=false with min_mask_bridge_nm > via_to_smd_nm emits upfront mask-dam keepout.
+    let spec_dam = BoardSpec {
+        name: "issue97_no_pofv_large_bridge".into(),
+        outline: rect_pts(0.0, 0.0, 24.0, 14.0),
+        layers: vec![
+            layer_sig("F.Cu", Some(Side::Top)),
+            layer_sig("B.Cu", Some(Side::Bottom)),
+        ],
+        footprints: BTreeMap::from([
+            (
+                "SOT_FP".into(),
+                rect_fp(600.0, 1000.0, "F.Cu", "F.Mask", None),
+            ),
+            ("BOT".into(), term_fp(um(600.0), &["B.Cu", "B.Mask"])),
+        ]),
+        placements: vec![
+            place_1pin("U_SOT", "SOT_FP", (5.0, 7.0), Side::Top, "SIG"),
+            place_1pin("B_SOT", "BOT", (18.0, 7.0), Side::Top, "SIG"),
+        ],
+        keepouts: vec![
+            ko(KeepoutKind::Track, &["F.Cu"], (10.0, 0.0, 13.0, 14.0)),
+            ko(KeepoutKind::Via, &["F.Cu", "B.Cu"], (17.0, 2.0, 19.0, 12.0)),
+        ],
+        rules: DesignRules {
+            track_width_nm: um(100.0),
+            clearance_nm: um(90.0),
+            via_dia_nm: um(250.0),
+            via_drill_nm: um(150.0),
+            min_annular_ring_nm: um(50.0),
+            hole_to_hole_nm: um(150.0),
+            edge_clearance_nm: um(300.0),
+            mask_expansion_nm: um(30.0),
+            min_mask_bridge_nm: Some(um(200.0)),
+            via_at_smd: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut board_dam = BoardIr::from_spec(&spec_dam).unwrap();
+    let vb_dam = to_viahop_board(&board_dam, &HashSet::new(), None).unwrap();
+    assert!(!vb_dam.via_at_smd);
+    let sig_id = vb_dam.net_name_to_id["SIG"];
+    // Pad right edge is x=5.300, mask x=5.330; via at x=5.550 clears copper by 125 um (> 90 um via_to_smd) but dam is 145 um < 200 um.
+    assert!(
+        !vb_dam.check_via_static(sig_id, viahop::geometry::Point::new(5550.0, 7000.0), 0.0),
+        "upfront mask-dam keepout must reject via inside 200 um dam band when via_at_smd=false"
+    );
+    let sum_dam = route_board_ir(&mut board_dam, &RouteOptions::default()).unwrap();
+    assert_eq!(sum_dam.unconnected_pairs, 0);
+    let drc_dam = check_board_drc(&board_dam);
+    assert!(
+        drc_dam.passed
+            && drc_dam
+                .violations
+                .iter()
+                .all(|v| v.kind != ViolationKind::ViaAtSmd),
+        "large min_mask_bridge routing failed DRC: {:?}",
+        drc_dam.violations
+    );
+}
+
+#[test]
+fn issue97_route_options_via_at_smd_respects_scoped_overrides() {
+    let ko = |kind: KeepoutKind, layers: &[&str], (x0, y0, x1, y1): (f64, f64, f64, f64)| Keepout {
+        kind,
+        layers: layers.iter().map(|&s| s.into()).collect(),
+        poly: rect_pts(x0, y0, x1, y1),
+        max_height_nm: None,
+    };
+    let rect_fp = |w_um: f64, h_um: f64, vas: Option<bool>| FootprintSpec::Custom {
+        pads: vec![PadDef {
+            name: "1".into(),
+            kind: PadKind::Smd,
+            shape: PadShape::Rect {
+                width: um(w_um),
+                height: um(h_um),
+            },
+            pos: Pt::new(0, 0),
+            rot_deg: 0.0,
+            drill_nm: None,
+            drill_size_nm: None,
+            layers: vec!["F.Cu".into(), "F.Mask".into()],
+            mask_margin_nm: None,
+            paste_margin_nm: None,
+        }],
+        courtyard: Vec::new(),
+        graphics: Vec::new(),
+        keepouts: Vec::new(),
+        models: Vec::new(),
+        height_nm: None,
+        cpl_offset_nm: None,
+        via_at_smd: vas,
+        pin_types: Default::default(),
+        pin_names: BTreeMap::new(),
+    };
+    let pad_shape = |b: &BoardIr, rd: &str| {
+        let pl = b.placements.iter().find(|p| p.refdes == rd).unwrap();
+        boardc::shapes::pad_to_world_shape(&b.footprints[&pl.footprint].pads[0], pl, 16)
+    };
+    let layers = vec![
+        layer_sig("F.Cu", Some(Side::Top)),
+        layer_sig("B.Cu", Some(Side::Bottom)),
+    ];
+    let base_rules = DesignRules {
+        track_width_nm: um(100.0),
+        clearance_nm: um(90.0),
+        via_dia_nm: um(250.0),
+        via_drill_nm: um(150.0),
+        min_annular_ring_nm: um(50.0),
+        hole_to_hole_nm: um(150.0),
+        edge_clearance_nm: um(300.0),
+        mask_expansion_nm: um(25.0),
+        ..Default::default()
+    };
+
+    // RouteOptions via_at_smd=Some(true) enables unset pad (U_DEF) while honoring fp/placement opt-outs.
+    let mut pl_off = place_1pin("U_PL_OFF", "FP_ON", (5.0, 14.0), Side::Top, "NPLOFF");
+    pl_off.via_at_smd = Some(false);
+    let spec_true = BoardSpec {
+        name: "issue97_ro_true".into(),
+        outline: rect_pts(0.0, 0.0, 24.0, 18.0),
+        layers: layers.clone(),
+        footprints: BTreeMap::from([
+            ("FP_DEF".into(), rect_fp(400.0, 400.0, None)),
+            ("FP_OFF".into(), rect_fp(600.0, 1000.0, Some(false))),
+            ("FP_ON".into(), rect_fp(600.0, 1000.0, Some(true))),
+            ("BOT".into(), term_fp(um(600.0), &["B.Cu", "B.Mask"])),
+        ]),
+        placements: vec![
+            place_1pin("U_DEF", "FP_DEF", (5.0, 4.0), Side::Top, "NDEF"),
+            place_1pin("B_DEF", "BOT", (18.0, 4.0), Side::Top, "NDEF"),
+            place_1pin("U_FP_OFF", "FP_OFF", (5.0, 9.0), Side::Top, "NFPOFF"),
+            place_1pin("B_FP_OFF", "BOT", (18.0, 9.0), Side::Top, "NFPOFF"),
+            pl_off,
+            place_1pin("B_PL_OFF", "BOT", (18.0, 14.0), Side::Top, "NPLOFF"),
+        ],
+        keepouts: vec![
+            ko(KeepoutKind::Track, &["F.Cu"], (4.2, 3.2, 4.7, 4.8)),
+            ko(KeepoutKind::Track, &["F.Cu"], (5.3, 3.2, 5.8, 4.8)),
+            ko(KeepoutKind::Track, &["F.Cu"], (4.7, 3.2, 5.3, 3.7)),
+            ko(KeepoutKind::Track, &["F.Cu"], (4.7, 4.3, 5.3, 4.8)),
+            ko(KeepoutKind::Track, &["F.Cu"], (10.0, 0.0, 13.0, 18.0)),
+            ko(KeepoutKind::Via, &["F.Cu", "B.Cu"], (17.0, 2.0, 19.0, 16.0)),
+        ],
+        rules: DesignRules {
+            via_at_smd: false,
+            ..base_rules.clone()
+        },
+        ..Default::default()
+    };
+    let mut b_true = BoardIr::from_spec(&spec_true).unwrap();
+    let s_true = route_board_ir(
+        &mut b_true,
+        &RouteOptions {
+            via_at_smd: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(s_true.unconnected_pairs, 0);
+    let def_sh = pad_shape(&b_true, "U_DEF");
+    let fp_off_sh = pad_shape(&b_true, "U_FP_OFF");
+    let pl_off_sh = pad_shape(&b_true, "U_PL_OFF");
+    assert!(
+        b_true
+            .vias
+            .iter()
+            .any(|v| v.net == "NDEF" && def_sh.contains_pt(v.pos))
+    );
+    assert!(
+        b_true
+            .vias
+            .iter()
+            .filter(|v| v.net == "NFPOFF")
+            .all(|v| fp_off_sh.dist_to_circle(v.pos, v.diameter / 2) > 0.0)
+    );
+    assert!(
+        b_true
+            .vias
+            .iter()
+            .filter(|v| v.net == "NPLOFF")
+            .all(|v| pl_off_sh.dist_to_circle(v.pos, v.diameter / 2) > 0.0)
+    );
+
+    // RouteOptions via_at_smd=Some(false) disables unset pad (U_DEF) while honoring fp/placement opt-ins.
+    let mut pl_on = place_1pin("U_PL_ON", "FP_OFF", (5.0, 14.0), Side::Top, "NPLON");
+    pl_on.via_at_smd = Some(true);
+    let spec_false = BoardSpec {
+        name: "issue97_ro_false".into(),
+        outline: rect_pts(0.0, 0.0, 24.0, 18.0),
+        layers,
+        footprints: BTreeMap::from([
+            ("FP_ON".into(), rect_fp(400.0, 400.0, Some(true))),
+            ("FP_DEF".into(), rect_fp(600.0, 1000.0, None)),
+            ("FP_OFF".into(), rect_fp(400.0, 400.0, Some(false))),
+            ("BOT".into(), term_fp(um(600.0), &["B.Cu", "B.Mask"])),
+        ]),
+        placements: vec![
+            place_1pin("U_FP_ON", "FP_ON", (5.0, 4.0), Side::Top, "NFPON"),
+            place_1pin("B_FP_ON", "BOT", (18.0, 4.0), Side::Top, "NFPON"),
+            place_1pin("U_DEF", "FP_DEF", (5.0, 9.0), Side::Top, "NDEF"),
+            place_1pin("B_DEF", "BOT", (18.0, 9.0), Side::Top, "NDEF"),
+            pl_on,
+            place_1pin("B_PL_ON", "BOT", (18.0, 14.0), Side::Top, "NPLON"),
+        ],
+        keepouts: vec![
+            ko(KeepoutKind::Track, &["F.Cu"], (4.2, 3.2, 4.7, 4.8)),
+            ko(KeepoutKind::Track, &["F.Cu"], (5.3, 3.2, 5.8, 4.8)),
+            ko(KeepoutKind::Track, &["F.Cu"], (4.7, 3.2, 5.3, 3.7)),
+            ko(KeepoutKind::Track, &["F.Cu"], (4.7, 4.3, 5.3, 4.8)),
+            ko(KeepoutKind::Track, &["F.Cu"], (4.2, 13.2, 4.7, 14.8)),
+            ko(KeepoutKind::Track, &["F.Cu"], (5.3, 13.2, 5.8, 14.8)),
+            ko(KeepoutKind::Track, &["F.Cu"], (4.7, 13.2, 5.3, 13.7)),
+            ko(KeepoutKind::Track, &["F.Cu"], (4.7, 14.3, 5.3, 14.8)),
+            ko(KeepoutKind::Track, &["F.Cu"], (10.0, 0.0, 13.0, 18.0)),
+            ko(KeepoutKind::Via, &["F.Cu", "B.Cu"], (17.0, 2.0, 19.0, 16.0)),
+        ],
+        rules: DesignRules {
+            via_at_smd: true,
+            ..base_rules
+        },
+        ..Default::default()
+    };
+    let mut b_false = BoardIr::from_spec(&spec_false).unwrap();
+    let s_false = route_board_ir(
+        &mut b_false,
+        &RouteOptions {
+            via_at_smd: Some(false),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(s_false.unconnected_pairs, 0);
+    let fp_on_sh = pad_shape(&b_false, "U_FP_ON");
+    let def_off_sh = pad_shape(&b_false, "U_DEF");
+    let pl_on_sh = pad_shape(&b_false, "U_PL_ON");
+    assert!(
+        b_false
+            .vias
+            .iter()
+            .any(|v| v.net == "NFPON" && fp_on_sh.contains_pt(v.pos))
+    );
+    assert!(
+        b_false
+            .vias
+            .iter()
+            .any(|v| v.net == "NPLON" && pl_on_sh.contains_pt(v.pos))
+    );
+    assert!(
+        b_false
+            .vias
+            .iter()
+            .filter(|v| v.net == "NDEF")
+            .all(|v| def_off_sh.dist_to_circle(v.pos, v.diameter / 2) > 0.0)
     );
 }

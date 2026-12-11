@@ -219,6 +219,7 @@ impl BoardSpec {
                         models: fp.models,
                         height_nm: fp.height_nm,
                         cpl_offset_nm: fp.cpl_offset_nm,
+                        via_at_smd: fp.via_at_smd,
                         pin_types: fp.pin_types,
                         pin_names: BTreeMap::new(),
                     },

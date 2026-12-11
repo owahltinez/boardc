@@ -4,8 +4,8 @@ use viahop::Board as ViahopBoard;
 
 use crate::drc_mask::MaskIndex;
 use crate::drc_scene::{
-    BoardEdgeIndex, KeepoutItem, PadItem, PourItem, collect_keepouts, collect_pads, collect_pours,
-    cu_spans_overlap, via_ply_span,
+    BoardEdgeIndex, KeepoutItem, PadItem, PourItem, collect_keepouts, collect_pads_with_via_at_smd,
+    collect_pours, cu_spans_overlap, via_ply_span,
 };
 use crate::drc_voltage::VoltageCtx;
 use crate::electrical::{TraceThermalContext, ipc2152_min_trace_width_nm, resolve_thermal_context};
@@ -13,7 +13,7 @@ use crate::geom::{EPS_NM, GridQueryScratch, point_in_polygon, point_to_segment_d
 use crate::ir::{BoardIr, LayerKind, Nm, PadKind, Pt, ResolvedViaSpan, Via, same_named_net, um};
 use crate::poly_index::indexed_shape_edge_clearance;
 use crate::route_diff_geom::{via_clears_track, via_clears_via};
-use crate::shapes::{ResolvedShape, check_pofv_fit};
+use crate::shapes::ResolvedShape;
 
 pub(crate) struct SpanPhasePlan {
     pub groups: Vec<(Vec<usize>, Vec<String>)>,
@@ -201,7 +201,6 @@ pub(crate) fn plan_span_phases(
 struct SpanObstacleCtx<'a> {
     board: &'a BoardIr,
     cu_layers: &'a [String],
-    via_at_smd: bool,
     voltage: Option<VoltageCtx<'a>>,
     pads: &'a [PadItem],
     keepouts: Vec<KeepoutItem>,
@@ -297,18 +296,8 @@ fn span_clears_obstacles(
             continue;
         }
         if same_named_net(net, &pad.net) {
-            if pad.kind == PadKind::Smd
-                && let Some(layer) = pad
-                    .layers
-                    .iter()
-                    .find(|l| span_layers.iter().any(|cl| cl == *l))
-            {
-                let eff_margin = pad.effective_nsmd_margin(layer, board.rules.mask_expansion_nm);
-                if !check_pofv_fit(&pad.shape, pos, dia, drill, eff_margin)
-                    .is_router_allowed(ctx.via_at_smd, pad.min_dim_nm)
-                {
-                    return false;
-                }
+            if !pad.allows_same_net_via(span_layers, pos, dia, drill, v_tented, &board.rules) {
+                return false;
             }
             continue;
         }
@@ -564,7 +553,7 @@ pub(crate) fn apply_post_route_via_spans(
         .enumerate()
         .map(|(i, l)| (l.as_str(), i))
         .collect();
-    let pads = collect_pads(board, &cu_layers);
+    let pads = collect_pads_with_via_at_smd(board, &cu_layers, via_at_smd);
     let nc = collect_net_copper(board, &pads, &layer_idx);
     let (m2c_nm, top_mask, bot_mask) = MaskIndex::build_pair(board, &cu_layers, &pads, None);
     let filled_pours = if board.pours.is_empty() && !board.filled_pours.is_empty() {
@@ -575,7 +564,6 @@ pub(crate) fn apply_post_route_via_spans(
     let ctx = SpanObstacleCtx {
         board,
         cu_layers: &cu_layers,
-        via_at_smd,
         voltage: VoltageCtx::new(board, &cu_layers),
         pads: &pads,
         keepouts: collect_keepouts(board),
@@ -680,6 +668,7 @@ mod tests {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         };
         let smd_tight = PadShape::RoundRect {
             width: um(450.0),
@@ -721,6 +710,7 @@ mod tests {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         };
         let place = |r: &str, f: &str, x: f64, net: &str| Placement {
             refdes: r.into(),

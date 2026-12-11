@@ -557,6 +557,7 @@ fn asymmetric_fp_bottom_keepout_movable_bga_and_unresolvable_restore() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert(
@@ -597,6 +598,7 @@ fn asymmetric_fp_bottom_keepout_movable_bga_and_unresolvable_restore() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert(
@@ -611,6 +613,7 @@ fn asymmetric_fp_bottom_keepout_movable_bga_and_unresolvable_restore() {
             paste_margin_nm: None,
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
         },
@@ -621,6 +624,7 @@ fn asymmetric_fp_bottom_keepout_movable_bga_and_unresolvable_restore() {
             package: "0603".into(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
         },
@@ -709,6 +713,7 @@ fn asymmetric_fp_bottom_keepout_movable_bga_and_unresolvable_restore() {
                 pin_names: BTreeMap::new(),
                 height_nm: None,
                 cpl_offset_nm: None,
+                via_at_smd: None,
             },
         )]),
         placements: vec![boardc::ir::Placement {

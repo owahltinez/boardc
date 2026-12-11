@@ -52,6 +52,7 @@ fn single_pad_fp(
         pin_names: BTreeMap::new(),
         height_nm: None,
         cpl_offset_nm: None,
+        via_at_smd: None,
     }
 }
 
@@ -539,6 +540,7 @@ fn constraints_max_length_match_group_cap_proximity_min_vias_bga_shadow() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert(
@@ -555,6 +557,7 @@ fn constraints_max_length_match_group_cap_proximity_min_vias_bga_shadow() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert(
@@ -570,6 +573,7 @@ fn constraints_max_length_match_group_cap_proximity_min_vias_bga_shadow() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
 
@@ -933,6 +937,7 @@ fn regression_inner_via_paste_pad_cutout_edge_flush_pour_clr_and_drc_units() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
 
@@ -1078,6 +1083,7 @@ fn regression_inner_via_paste_pad_cutout_edge_flush_pour_clr_and_drc_units() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     let flush_spec = BoardSpec {
@@ -1203,6 +1209,7 @@ fn solder_mask_to_copper_bga_margin_via_pour_inner_bottom_and_zero_intrusion() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     let bga_nets = BTreeMap::from([("A1".into(), "DQ0".into()), ("A2".into(), "DQ1".into())]);
@@ -1509,6 +1516,7 @@ fn solder_mask_zero_clearance_sagitta_shapes_npth_and_mask_only_pads() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         }
         .resolve("OVAL_ROT")
         .unwrap(),
@@ -1540,6 +1548,7 @@ fn solder_mask_zero_clearance_sagitta_shapes_npth_and_mask_only_pads() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         }
         .resolve("ROUNDRECT_45")
         .unwrap(),
@@ -1581,6 +1590,7 @@ fn solder_mask_zero_clearance_sagitta_shapes_npth_and_mask_only_pads() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         }
         .resolve("NPTH_MASK")
         .unwrap(),
@@ -1628,6 +1638,7 @@ fn solder_mask_zero_clearance_sagitta_shapes_npth_and_mask_only_pads() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         }
         .resolve("MASK_WIN")
         .unwrap(),
@@ -1762,6 +1773,7 @@ fn solder_mask_zero_clearance_sagitta_shapes_npth_and_mask_only_pads() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         }
         .resolve("RECT_PAD")
         .unwrap(),
@@ -2046,6 +2058,7 @@ fn allow_edge_overhang_skips_component_to_edge_but_enforces_pads_courtyard_and_k
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert(
@@ -2197,6 +2210,7 @@ fn allow_edge_overhang_skips_component_to_edge_but_enforces_pads_courtyard_and_k
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     npth_spec.placements[0].footprint = "EDGE_NPTH".into();
@@ -2299,6 +2313,7 @@ fn smd_row_fp(pins: &[(&str, f64)], layers: &[&str]) -> FootprintSpec {
         pin_names: BTreeMap::new(),
         height_nm: None,
         cpl_offset_nm: None,
+        via_at_smd: None,
     }
 }
 
@@ -2803,6 +2818,7 @@ fn hotspot_handles_multipin_same_name_and_net_def_pins_fallback() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         }
         .resolve(name)
         .unwrap()
@@ -3207,6 +3223,7 @@ fn custom_fp(
         pin_names: BTreeMap::new(),
         height_nm: None,
         cpl_offset_nm: None,
+        via_at_smd: None,
     }
     .resolve(name)
     .unwrap()
@@ -4129,6 +4146,7 @@ fn flyby_match_group_detects_intermediate_target_skew_despite_matched_totals() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
 
@@ -4430,6 +4448,7 @@ fn flyby_multilayer_vias_continuous_pad_tjunction_target_and_discovery() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     spec.placements = vec![
@@ -4699,6 +4718,7 @@ fn flyby_short_segments_meander_risers_and_teardrops_preserve_exact_length() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
 
@@ -4918,6 +4938,7 @@ fn issue84_pofv_drill_breakout_and_dogbone_no_false_positive() {
         models: Vec::new(),
         height_nm: None,
         cpl_offset_nm: None,
+        via_at_smd: None,
         pin_types: Default::default(),
         pin_labels: Default::default(),
     };
@@ -5052,6 +5073,7 @@ fn issue84_pofv_nsmd_pad_copper_overhang_flagged_and_smd_defined_exempt() {
                 models: Vec::new(),
                 height_nm: None,
                 cpl_offset_nm: None,
+                via_at_smd: None,
                 pin_types: Default::default(),
                 pin_labels: Default::default(),
             },
@@ -5220,4 +5242,622 @@ fn courtyard_overlap_reports_depth_and_span_distinct_from_clearance_shortfall() 
     assert_eq!(negv[0].measured_nm, -200_000);
     assert_eq!(negv[0].required_nm, 0);
     assert_eq!(negv[0].message, expected_zero);
+}
+
+#[test]
+fn issue97_rim_clipping_and_external_mask_dam_flagged_for_tented_untented_and_thermal() {
+    let make_pad_fp = |name: &str, w_mm: f64, h_mm: f64, mask_margin: Option<Nm>| FootprintDef {
+        name: name.into(),
+        pads: vec![PadDef {
+            name: "1".into(),
+            kind: PadKind::Smd,
+            shape: PadShape::Rect {
+                width: mm(w_mm),
+                height: mm(h_mm),
+            },
+            pos: Pt::new(0, 0),
+            rot_deg: 0.0,
+            drill_nm: None,
+            drill_size_nm: None,
+            layers: vec!["F.Cu".into(), "F.Mask".into()],
+            mask_margin_nm: mask_margin,
+            paste_margin_nm: None,
+        }],
+        courtyard: Vec::new(),
+        graphics: Vec::new(),
+        keepouts: Vec::new(),
+        models: Vec::new(),
+        height_nm: None,
+        cpl_offset_nm: None,
+        via_at_smd: None,
+        pin_types: Default::default(),
+        pin_labels: Default::default(),
+    };
+
+    let run_sot = |via_x_mm: f64,
+                   via_at_smd: bool,
+                   tented: bool,
+                   min_bridge: Option<Nm>,
+                   mask_exp_um: f64| {
+        let mut board = base_board();
+        board.rules.via_at_smd = via_at_smd;
+        board.rules.track_width_nm = um(100.0);
+        board.rules.via_dia_nm = um(250.0);
+        board.rules.via_drill_nm = um(150.0);
+        board.rules.min_annular_ring_nm = um(50.0);
+        board.rules.mask_expansion_nm = um(mask_exp_um);
+        board.rules.min_mask_bridge_nm = min_bridge;
+        board
+            .footprints
+            .insert("SOT_PAD".into(), make_pad_fp("SOT_PAD", 0.60, 1.00, None));
+        board
+            .placements
+            .push(place_pin1("U1", "SOT_PAD", 29.85, 10.0, Side::Top, "SIG"));
+        board.placements.push(place_pin1(
+            "U2",
+            "SOT_PAD",
+            29.85,
+            16.0,
+            Side::Bottom,
+            "SIG",
+        ));
+        let vpos = Pt::new(mm(via_x_mm), mm(10.0));
+        board.vias.push(Via {
+            net: "SIG".into(),
+            pos: vpos,
+            diameter: um(250.0),
+            drill: um(150.0),
+            layers: ("F.Cu".into(), "B.Cu".into()),
+            locked: false,
+            tented,
+        });
+        board.tracks.push(Track {
+            net: "SIG".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(29.85), mm(10.0)),
+            b: vpos,
+            width: um(120.0),
+            locked: false,
+        });
+        board.tracks.push(Track {
+            net: "SIG".into(),
+            layer: "B.Cu".into(),
+            a: vpos,
+            b: Pt::new(mm(29.85), mm(16.0)),
+            width: um(120.0),
+            locked: false,
+        });
+        check_board_drc(&board)
+    };
+
+    // Exact #97 repro: pad edge x=30.150, mask x=30.175, 0.25/0.15 via at x=30.250 clips rim by 25 um.
+    for (via_at_smd, tented, min_bridge) in [
+        (true, true, None),
+        (false, true, None),
+        (true, false, None),
+        (true, true, Some(um(80.0))),
+        (true, false, Some(um(80.0))),
+    ] {
+        let rep = run_sot(30.25, via_at_smd, tented, min_bridge, 25.0);
+        assert!(
+            rep.violations
+                .iter()
+                .any(|v| v.kind == ViolationKind::ViaAtSmd && v.severity == Severity::Error),
+            "expected RimClip ViaAtSmd Error for via_at_smd={via_at_smd} tented={tented} min_bridge={min_bridge:?}: {:?}",
+            rep.violations
+        );
+    }
+
+    // Via at x=30.280 clears copper (+5 um) with 30 um mask dam: clean without bridge rule, Error with 80 um bridge.
+    let rep_no_mb = run_sot(30.28, true, true, None, 25.0);
+    assert!(
+        rep_no_mb
+            .violations
+            .iter()
+            .all(|v| v.kind != ViolationKind::ViaAtSmd),
+        "unexpected ViaAtSmd without min_mask_bridge_nm: {:?}",
+        rep_no_mb.violations
+    );
+    let rep_mb_fail = run_sot(30.28, true, true, Some(um(80.0)), 25.0);
+    let mb_v = rep_mb_fail
+        .violations
+        .iter()
+        .find(|v| v.kind == ViolationKind::ViaAtSmd && v.severity == Severity::Error)
+        .expect("expected tented solder-mask dam ViaAtSmd Error");
+    assert_eq!(mb_v.measured_nm, um(30.0));
+    assert_eq!(mb_v.required_nm, um(80.0));
+
+    // Tented via at x=30.330 meets 80 um dam; untented via at x=30.330 has 5 um dam -> Error; x=30.405 passes.
+    assert!(
+        run_sot(30.33, true, true, Some(um(80.0)), 25.0)
+            .violations
+            .iter()
+            .all(|v| v.kind != ViolationKind::ViaAtSmd)
+    );
+    assert!(
+        run_sot(30.33, true, false, Some(um(80.0)), 25.0)
+            .violations
+            .iter()
+            .any(|v| v.kind == ViolationKind::ViaAtSmd && v.severity == Severity::Error)
+    );
+    assert!(
+        run_sot(30.405, true, false, Some(um(80.0)), 25.0)
+            .violations
+            .iter()
+            .all(|v| v.kind != ViolationKind::ViaAtSmd)
+    );
+
+    // Even without min_mask_bridge_nm, drill entering expanded mask opening (60 um exp, drill +55 um) is Error.
+    assert!(
+        run_sot(30.28, true, true, None, 60.0)
+            .violations
+            .iter()
+            .any(|v| v.kind == ViolationKind::ViaAtSmd && v.severity == Severity::Error)
+    );
+
+    // Thermal pad (2.0 x 2.0 mm, via_at_smd=false): interior via passes, rim-clipping & mask-dam vias fail.
+    let mut th = base_board();
+    th.rules.via_at_smd = false;
+    th.rules.via_dia_nm = um(250.0);
+    th.rules.via_drill_nm = um(150.0);
+    th.rules.min_annular_ring_nm = um(50.0);
+    th.rules.mask_expansion_nm = um(25.0);
+    th.rules.min_mask_bridge_nm = Some(um(80.0));
+    th.footprints
+        .insert("TH".into(), make_pad_fp("TH", 2.0, 2.0, None));
+    th.placements
+        .push(place_pin1("U1", "TH", 10.0, 10.0, Side::Top, "GND"));
+    th.vias.push(Via {
+        net: "GND".into(),
+        pos: Pt::new(mm(10.0), mm(10.0)),
+        diameter: um(250.0),
+        drill: um(150.0),
+        layers: ("F.Cu".into(), "B.Cu".into()),
+        locked: false,
+        tented: true,
+    });
+    assert!(
+        check_board_drc(&th)
+            .violations
+            .iter()
+            .all(|v| v.kind != ViolationKind::ViaAtSmd)
+    );
+    th.vias[0].pos = Pt::new(mm(11.10), mm(10.0));
+    assert!(
+        check_board_drc(&th)
+            .violations
+            .iter()
+            .any(|v| v.kind == ViolationKind::ViaAtSmd && v.severity == Severity::Error)
+    );
+    th.vias[0].pos = Pt::new(mm(11.13), mm(10.0));
+    assert!(
+        check_board_drc(&th)
+            .violations
+            .iter()
+            .any(|v| v.kind == ViolationKind::ViaAtSmd && v.severity == Severity::Error)
+    );
+}
+
+#[test]
+fn issue97_per_footprint_and_placement_via_at_smd_precedence_and_roundtrip() {
+    let toml_src = r#"
+name = "scoped_pofv"
+size_nm = [30000000, 20000000]
+
+[rules]
+via_at_smd = false
+via_dia_nm = 250000
+via_drill_nm = 150000
+min_annular_ring_nm = 50000
+mask_expansion_nm = 25000
+
+[footprints.BGA_FP]
+kind = "bga"
+rows = 2
+cols = 2
+pitch_nm = 800000
+pad_dia_nm = 400000
+via_at_smd = true
+
+[footprints.SOT_FP]
+kind = "sot23"
+pin_count = 5
+
+[footprints.OPT_OUT_FP]
+kind = "sot23"
+pin_count = 5
+via_at_smd = false
+
+[subcircuits.SUB]
+ports = ["SIG"]
+[[subcircuits.SUB.placements]]
+refdes = "S1"
+footprint = "SOT_FP"
+pos = [0, 0]
+via_at_smd = true
+pin_nets = { "1" = "SIG" }
+
+[[placements]]
+refdes = "U_BGA"
+footprint = "BGA_FP"
+pos = [8000000, 10000000]
+pin_nets = { A1 = "N1" }
+
+[[placements]]
+refdes = "U_BGA_OFF"
+footprint = "BGA_FP"
+pos = [14000000, 10000000]
+via_at_smd = false
+pin_nets = { A1 = "N2" }
+
+[[placements]]
+refdes = "U_SOT"
+footprint = "SOT_FP"
+pos = [20000000, 10000000]
+pin_nets = { "1" = "N3" }
+
+[[placements]]
+refdes = "U_SOT_ON"
+footprint = "OPT_OUT_FP"
+pos = [25000000, 10000000]
+via_at_smd = true
+pin_nets = { "1" = "N4" }
+
+[[instances]]
+subcircuit = "SUB"
+prefix = "X1_"
+pos = [15000000, 15000000]
+ports = { SIG = "N5" }
+"#;
+    let spec: BoardSpec = toml::from_str(toml_src).unwrap();
+    let ir = BoardIr::from_spec(&spec).unwrap();
+    assert!(!ir.rules.via_at_smd);
+    assert!(ir.pofv_enabled());
+    assert_eq!(ir.footprints["BGA_FP"].via_at_smd, Some(true));
+    assert_eq!(ir.footprints["SOT_FP"].via_at_smd, None);
+    assert_eq!(ir.footprints["OPT_OUT_FP"].via_at_smd, Some(false));
+
+    let eff = |rd: &str| {
+        let pl = ir.placements.iter().find(|p| p.refdes == rd).unwrap();
+        ir.effective_placement_via_at_smd(pl)
+    };
+    assert!(eff("U_BGA"));
+    assert!(!eff("U_BGA_OFF"));
+    assert!(!eff("U_SOT"));
+    assert!(eff("U_SOT_ON"));
+    assert!(eff("X1_S1"));
+
+    // Round-trip through BoardSpec::from_ir -> TOML & JSON preserves overrides and rules.via_at_smd=false.
+    let spec_rt = BoardSpec::from_ir(ir.clone());
+    let toml_rt = boardc::spec::render_spec_toml(&spec_rt).unwrap();
+    let json_rt = serde_json::to_string(&spec_rt).unwrap();
+    for back in [
+        BoardIr::from_spec(&toml::from_str::<BoardSpec>(&toml_rt).unwrap()).unwrap(),
+        BoardIr::from_spec(&serde_json::from_str::<BoardSpec>(&json_rt).unwrap()).unwrap(),
+    ] {
+        assert!(!back.rules.via_at_smd);
+        assert!(back.pofv_enabled());
+        assert_eq!(back.footprints["BGA_FP"].via_at_smd, Some(true));
+        assert_eq!(back.footprints["SOT_FP"].via_at_smd, None);
+        assert_eq!(back.footprints["OPT_OUT_FP"].via_at_smd, Some(false));
+        for (rd, expected) in [
+            ("U_BGA", true),
+            ("U_BGA_OFF", false),
+            ("U_SOT", false),
+            ("U_SOT_ON", true),
+            ("X1_S1", true),
+        ] {
+            let pl = back.placements.iter().find(|p| p.refdes == rd).unwrap();
+            assert_eq!(back.effective_placement_via_at_smd(pl), expected, "{rd}");
+        }
+    }
+
+    // DRC enforces effective per-placement via_at_smd on centered vias.
+    let mut drc_board = ir;
+    for (rd, pin, net) in [
+        ("U_BGA", "A1", "N1"),
+        ("U_BGA_OFF", "A1", "N2"),
+        ("U_SOT", "1", "N3"),
+        ("U_SOT_ON", "1", "N4"),
+        ("X1_S1", "1", "N5"),
+    ] {
+        let pl = drc_board
+            .placements
+            .iter()
+            .find(|p| p.refdes == rd)
+            .unwrap();
+        let pad = drc_board.footprints[&pl.footprint]
+            .pads
+            .iter()
+            .find(|p| p.name == pin)
+            .unwrap();
+        let pos = boardc::geom::local_to_board(pad.pos, pl.pos.x, pl.pos.y, pl.rot_deg, pl.side);
+        drc_board.vias.push(Via {
+            net: net.into(),
+            pos,
+            diameter: um(250.0),
+            drill: um(150.0),
+            layers: ("F.Cu".into(), "B.Cu".into()),
+            locked: false,
+            tented: true,
+        });
+    }
+    let rep = check_board_drc(&drc_board);
+    let bad_nets: Vec<&str> = rep
+        .violations
+        .iter()
+        .filter(|v| v.kind == ViolationKind::ViaAtSmd && v.severity == Severity::Error)
+        .map(|v| v.net_a.as_str())
+        .collect();
+    assert_eq!(bad_nets, vec!["N2", "N3"], "viols={:?}", rep.violations);
+}
+
+#[test]
+fn issue97_stackup_pofv_with_scoped_footprint_does_not_leak_globally() {
+    let toml_scoped = r#"
+name = "stackup_pofv_scoped"
+size_nm = [30000000, 20000000]
+
+[stackup]
+pofv = true
+
+[rules]
+via_at_smd = false
+via_dia_nm = 250000
+via_drill_nm = 150000
+min_annular_ring_nm = 50000
+
+[footprints.BGA_FP]
+kind = "bga"
+rows = 2
+cols = 2
+pitch_nm = 800000
+pad_dia_nm = 400000
+via_at_smd = true
+
+[footprints.QFN_FP]
+kind = "qfn"
+pins_per_side = 4
+body_nm = 4000000
+pitch_nm = 500000
+
+[footprints.SOT_FP]
+kind = "sot23"
+pin_count = 5
+
+[[placements]]
+refdes = "U_BGA"
+footprint = "BGA_FP"
+pos = [5000000, 10000000]
+pin_nets = { A1 = "N1" }
+
+[[placements]]
+refdes = "U_QFN"
+footprint = "QFN_FP"
+pos = [12000000, 10000000]
+pin_nets = { "1" = "N2" }
+
+[[placements]]
+refdes = "U_SOT"
+footprint = "SOT_FP"
+pos = [20000000, 10000000]
+pin_nets = { "1" = "N3" }
+"#;
+    let ir = BoardIr::from_spec(&toml::from_str::<BoardSpec>(toml_scoped).unwrap()).unwrap();
+    assert!(!ir.rules.via_at_smd);
+    assert!(ir.stackup.pofv);
+    assert!(ir.pofv_enabled());
+    for (rd, expected) in [("U_BGA", true), ("U_QFN", false), ("U_SOT", false)] {
+        let pl = ir.placements.iter().find(|p| p.refdes == rd).unwrap();
+        assert_eq!(ir.effective_placement_via_at_smd(pl), expected, "{rd}");
+    }
+
+    let spec_rt = BoardSpec::from_ir(ir.clone());
+    let toml_rt = boardc::spec::render_spec_toml(&spec_rt).unwrap();
+    let back = BoardIr::from_spec(&toml::from_str::<BoardSpec>(&toml_rt).unwrap()).unwrap();
+    assert!(!back.rules.via_at_smd);
+    assert!(back.stackup.pofv);
+    for (rd, expected) in [("U_BGA", true), ("U_QFN", false), ("U_SOT", false)] {
+        let pl = back.placements.iter().find(|p| p.refdes == rd).unwrap();
+        assert_eq!(back.effective_placement_via_at_smd(pl), expected, "rt {rd}");
+    }
+
+    let mut drc_board = ir;
+    for (rd, pin, net) in [
+        ("U_BGA", "A1", "N1"),
+        ("U_QFN", "1", "N2"),
+        ("U_SOT", "1", "N3"),
+    ] {
+        let pl = drc_board
+            .placements
+            .iter()
+            .find(|p| p.refdes == rd)
+            .unwrap();
+        let pad = drc_board.footprints[&pl.footprint]
+            .pads
+            .iter()
+            .find(|p| p.name == pin)
+            .unwrap();
+        let pos = boardc::geom::local_to_board(pad.pos, pl.pos.x, pl.pos.y, pl.rot_deg, pl.side);
+        drc_board.vias.push(Via {
+            net: net.into(),
+            pos,
+            diameter: um(250.0),
+            drill: um(150.0),
+            layers: ("F.Cu".into(), "B.Cu".into()),
+            locked: false,
+            tented: true,
+        });
+    }
+    let rep = check_board_drc(&drc_board);
+    let bad_nets: Vec<&str> = rep
+        .violations
+        .iter()
+        .filter(|v| v.kind == ViolationKind::ViaAtSmd && v.severity == Severity::Error)
+        .map(|v| v.net_a.as_str())
+        .collect();
+    assert_eq!(bad_nets, vec!["N2", "N3"], "viols={:?}", rep.violations);
+
+    let toml_legacy = r#"
+name = "stackup_pofv_legacy"
+size_nm = [20000000, 20000000]
+
+[stackup]
+pofv = true
+
+[footprints.SOT_FP]
+kind = "sot23"
+pin_count = 5
+
+[[placements]]
+refdes = "U_SOT"
+footprint = "SOT_FP"
+pos = [10000000, 10000000]
+pin_nets = { "1" = "N1" }
+"#;
+    let legacy = BoardIr::from_spec(&toml::from_str::<BoardSpec>(toml_legacy).unwrap()).unwrap();
+    assert!(legacy.rules.via_at_smd);
+    assert!(legacy.effective_placement_via_at_smd(&legacy.placements[0]));
+}
+
+#[test]
+fn issue97_untented_mask_merge_zero_bridge_and_negative_pad_mask_margin() {
+    let run_case = |via_x_mm: f64,
+                    tented: bool,
+                    min_bridge: Option<Nm>,
+                    board_mask_exp_um: f64,
+                    pad_mask_margin: Option<Nm>| {
+        let mut board = base_board();
+        board.rules.via_at_smd = false;
+        board.rules.clearance_nm = um(100.0);
+        board.rules.track_width_nm = um(100.0);
+        board.rules.via_dia_nm = um(250.0);
+        board.rules.via_drill_nm = um(150.0);
+        board.rules.min_annular_ring_nm = um(50.0);
+        board.rules.mask_expansion_nm = um(board_mask_exp_um);
+        board.rules.min_mask_bridge_nm = min_bridge;
+        board.footprints.insert(
+            "SOT_PAD".into(),
+            FootprintDef {
+                name: "SOT_PAD".into(),
+                pads: vec![PadDef {
+                    name: "1".into(),
+                    kind: PadKind::Smd,
+                    shape: PadShape::Rect {
+                        width: mm(0.60),
+                        height: mm(1.00),
+                    },
+                    pos: Pt::new(0, 0),
+                    rot_deg: 0.0,
+                    drill_nm: None,
+                    drill_size_nm: None,
+                    layers: vec!["F.Cu".into(), "F.Mask".into()],
+                    mask_margin_nm: pad_mask_margin,
+                    paste_margin_nm: None,
+                }],
+                courtyard: Vec::new(),
+                graphics: Vec::new(),
+                keepouts: Vec::new(),
+                models: Vec::new(),
+                height_nm: None,
+                cpl_offset_nm: None,
+                via_at_smd: None,
+                pin_types: Default::default(),
+                pin_labels: Default::default(),
+            },
+        );
+        board
+            .placements
+            .push(place_pin1("U1", "SOT_PAD", 29.85, 10.0, Side::Top, "SIG"));
+        board.placements.push(place_pin1(
+            "U2",
+            "SOT_PAD",
+            29.85,
+            16.0,
+            Side::Bottom,
+            "SIG",
+        ));
+        let vpos = Pt::new(mm(via_x_mm), mm(10.0));
+        board.vias.push(Via {
+            net: "SIG".into(),
+            pos: vpos,
+            diameter: um(250.0),
+            drill: um(150.0),
+            layers: ("F.Cu".into(), "B.Cu".into()),
+            locked: false,
+            tented,
+        });
+        board.tracks.push(Track {
+            net: "SIG".into(),
+            layer: "F.Cu".into(),
+            a: Pt::new(mm(29.85), mm(10.0)),
+            b: vpos,
+            width: um(120.0),
+            locked: false,
+        });
+        board.tracks.push(Track {
+            net: "SIG".into(),
+            layer: "B.Cu".into(),
+            a: vpos,
+            b: Pt::new(mm(29.85), mm(16.0)),
+            width: um(120.0),
+            locked: false,
+        });
+        check_board_drc(&board)
+    };
+    let has_via_at_smd = |rep: &boardc::drc::DrcReport| {
+        rep.violations
+            .iter()
+            .any(|v| v.kind == ViolationKind::ViaAtSmd && v.severity == Severity::Error)
+    };
+
+    // Untented via under min_mask_bridge=None: mask edge 30.200, via mask r=175 um -> overlap at 30.350 and tangency at 30.375 fail, 30.380 passes.
+    assert!(has_via_at_smd(&run_case(30.350, false, None, 50.0, None)));
+    assert!(has_via_at_smd(&run_case(30.375, false, None, 50.0, None)));
+    assert!(!has_via_at_smd(&run_case(30.380, false, None, 50.0, None)));
+    assert!(!has_via_at_smd(&run_case(30.350, true, None, 50.0, None)));
+    // Large board mask expansion (> clearance_nm) must still be caught by spatial query under min_mask_bridge=None.
+    assert!(has_via_at_smd(&run_case(30.720, false, None, 250.0, None)));
+    assert!(!has_via_at_smd(&run_case(30.780, false, None, 250.0, None)));
+
+    // min_mask_bridge=Some(0): exact tangency passes, strict overlap fails (both tented and untented).
+    assert!(!has_via_at_smd(&run_case(
+        30.285,
+        true,
+        Some(0),
+        60.0,
+        None
+    )));
+    assert!(has_via_at_smd(&run_case(30.280, true, Some(0), 60.0, None)));
+    assert!(!has_via_at_smd(&run_case(
+        30.375,
+        false,
+        Some(0),
+        50.0,
+        None
+    )));
+    assert!(has_via_at_smd(&run_case(
+        30.370,
+        false,
+        Some(0),
+        50.0,
+        None
+    )));
+
+    // Negative pad.mask_margin_nm (solder-mask-defined): mask edge shrinks to 30.110 -> dam at 30.280 is 95 um.
+    assert!(!has_via_at_smd(&run_case(
+        30.280,
+        true,
+        Some(um(80.0)),
+        25.0,
+        Some(um(-40.0))
+    )));
+    let smd_fail = run_case(30.280, true, Some(um(120.0)), 25.0, Some(um(-40.0)));
+    let v = smd_fail
+        .violations
+        .iter()
+        .find(|v| v.kind == ViolationKind::ViaAtSmd && v.severity == Severity::Error)
+        .expect("expected ViaAtSmd on SMD-defined pad when dam 95 um < 120 um");
+    assert_eq!(v.measured_nm, um(95.0));
+    assert_eq!(v.required_nm, um(120.0));
 }

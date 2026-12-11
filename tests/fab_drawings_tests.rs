@@ -38,6 +38,7 @@ fn make_two_sided_4layer_board() -> BoardIr {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert(
@@ -53,6 +54,7 @@ fn make_two_sided_4layer_board() -> BoardIr {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert(
@@ -66,6 +68,7 @@ fn make_two_sided_4layer_board() -> BoardIr {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert(
@@ -97,6 +100,7 @@ fn make_two_sided_4layer_board() -> BoardIr {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
 
@@ -235,6 +239,7 @@ fn make_one_sided_smd_board() -> BoardIr {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     let spec = BoardSpec {
@@ -782,6 +787,7 @@ fn roast_regressions_tools_bounds_asymmetric_mirror_and_edge_cases() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert(
@@ -825,6 +831,7 @@ fn roast_regressions_tools_bounds_asymmetric_mirror_and_edge_cases() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert(
@@ -850,6 +857,7 @@ fn roast_regressions_tools_bounds_asymmetric_mirror_and_edge_cases() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
 

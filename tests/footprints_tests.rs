@@ -672,6 +672,7 @@ fn standalone_silk_to_mask_check_across_all_new_footprints() {
                 pin_names: BTreeMap::new(),
                 height_nm: None,
                 cpl_offset_nm: None,
+                via_at_smd: None,
             },
         );
     }
@@ -688,6 +689,7 @@ fn standalone_silk_to_mask_check_across_all_new_footprints() {
             ep_paste_ratio: None,
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
         },
@@ -705,6 +707,7 @@ fn standalone_silk_to_mask_check_across_all_new_footprints() {
             ep_paste_ratio: None,
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
         },
@@ -723,6 +726,7 @@ fn standalone_silk_to_mask_check_across_all_new_footprints() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert(
@@ -736,6 +740,7 @@ fn standalone_silk_to_mask_check_across_all_new_footprints() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
 
@@ -789,6 +794,7 @@ fn plated_mounting_hole_with_keepout_routes_pours_and_blocks_other_parts() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert(
@@ -799,6 +805,7 @@ fn plated_mounting_hole_with_keepout_routes_pours_and_blocks_other_parts() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
 
@@ -904,6 +911,7 @@ fn soic_lqfp_pin1_dots_and_flush_edge_silk_clearance() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert(
@@ -919,6 +927,7 @@ fn soic_lqfp_pin1_dots_and_flush_edge_silk_clearance() {
             ep_paste_ratio: None,
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
         },
@@ -937,6 +946,7 @@ fn soic_lqfp_pin1_dots_and_flush_edge_silk_clearance() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
 
@@ -1095,6 +1105,7 @@ fn fiducial_circumscribed_keepout_clears_pour_without_chord_sag() {
             mask_dia_nm: mm(2.0),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     let center = Pt::new(mm(10.0), mm(10.0));
@@ -1182,6 +1193,7 @@ fn distinct_adjacent_nets_bottom_side_and_kicad_roundtrip() {
             ep_paste_ratio: None,
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
         },
@@ -1200,6 +1212,7 @@ fn distinct_adjacent_nets_bottom_side_and_kicad_roundtrip() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert(
@@ -1213,6 +1226,7 @@ fn distinct_adjacent_nets_bottom_side_and_kicad_roundtrip() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert(
@@ -1225,6 +1239,7 @@ fn distinct_adjacent_nets_bottom_side_and_kicad_roundtrip() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert(
@@ -1234,6 +1249,7 @@ fn distinct_adjacent_nets_bottom_side_and_kicad_roundtrip() {
             mask_dia_nm: mm(2.0),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
 
@@ -1354,6 +1370,7 @@ fn qfn_pin1_dot_clears_pads_and_stays_inside_courtyard() {
                     ep_paste_ratio: None,
                     height_nm: None,
                     cpl_offset_nm: None,
+                    via_at_smd: None,
                     pin_types: BTreeMap::new(),
                     pin_names: BTreeMap::new(),
                 },
@@ -1483,6 +1500,7 @@ fn ep_paste_segmentation_validation_geometry_and_e2e() {
         ep_paste_ratio: None,
         height_nm: None,
         cpl_offset_nm: None,
+        via_at_smd: None,
         pin_types: BTreeMap::new(),
         pin_names: BTreeMap::new(),
     };
@@ -1499,6 +1517,7 @@ fn ep_paste_segmentation_validation_geometry_and_e2e() {
             ep_paste_ratio: Some(0.64),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
         },
@@ -1513,6 +1532,7 @@ fn ep_paste_segmentation_validation_geometry_and_e2e() {
             ep_paste_ratio: Some(0.6),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
         },
@@ -1526,6 +1546,7 @@ fn ep_paste_segmentation_validation_geometry_and_e2e() {
             ep_paste_ratio: None,
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
         },
@@ -1539,6 +1560,7 @@ fn ep_paste_segmentation_validation_geometry_and_e2e() {
             paste_margin_nm: Some(-um(5.0)),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
         },

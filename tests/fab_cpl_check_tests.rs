@@ -52,6 +52,7 @@ fn sot23_fp(pin_count: usize) -> FootprintSpec {
         pin_count,
         height_nm: None,
         cpl_offset_nm: None,
+        via_at_smd: None,
         pin_types: BTreeMap::new(),
         pin_names: BTreeMap::new(),
     }
@@ -66,6 +67,7 @@ fn custom_fp(pads: Vec<PadDef>, cpl_offset_nm: Option<Pt>) -> FootprintSpec {
         models: Vec::new(),
         height_nm: None,
         cpl_offset_nm,
+        via_at_smd: None,
         pin_types: BTreeMap::new(),
         pin_names: BTreeMap::new(),
     }
@@ -142,6 +144,7 @@ fn fab_cpl_check_sot23_bl_vs_br_sot23_3_preset_and_led_polarity() {
                 package: "0603".into(),
                 height_nm: None,
                 cpl_offset_nm: None,
+                via_at_smd: None,
                 pin_types: BTreeMap::new(),
                 pin_names: BTreeMap::new(),
             },
@@ -301,6 +304,7 @@ fn fab_cpl_check_usb4110_origin_offset_and_bga_tolerance_and_split_pads() {
                 paste_margin_nm: None,
                 height_nm: None,
                 cpl_offset_nm: None,
+                via_at_smd: None,
                 pin_types: BTreeMap::new(),
                 pin_names: BTreeMap::new(),
             },

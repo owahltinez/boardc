@@ -30,6 +30,7 @@ fn sample_routed_board(two_sided: bool, l_shaped: bool) -> BoardIr {
             package: "0603".into(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
             pin_types: BTreeMap::new(),
             pin_names: BTreeMap::new(),
         },

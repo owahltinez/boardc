@@ -50,6 +50,8 @@ pub enum FootprintSpec {
         height_nm: Option<Nm>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cpl_offset_nm: Option<Pt>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via_at_smd: Option<bool>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         pin_types: BTreeMap<String, PinType>,
         #[serde(
@@ -75,6 +77,8 @@ pub enum FootprintSpec {
         height_nm: Option<Nm>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cpl_offset_nm: Option<Pt>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via_at_smd: Option<bool>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         pin_types: BTreeMap<String, PinType>,
         #[serde(
@@ -98,6 +102,8 @@ pub enum FootprintSpec {
         height_nm: Option<Nm>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cpl_offset_nm: Option<Pt>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via_at_smd: Option<bool>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         pin_types: BTreeMap<String, PinType>,
         #[serde(
@@ -124,6 +130,8 @@ pub enum FootprintSpec {
         height_nm: Option<Nm>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cpl_offset_nm: Option<Pt>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via_at_smd: Option<bool>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         pin_types: BTreeMap<String, PinType>,
         #[serde(
@@ -148,6 +156,8 @@ pub enum FootprintSpec {
         height_nm: Option<Nm>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cpl_offset_nm: Option<Pt>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via_at_smd: Option<bool>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         pin_types: BTreeMap<String, PinType>,
         #[serde(
@@ -163,6 +173,8 @@ pub enum FootprintSpec {
         height_nm: Option<Nm>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cpl_offset_nm: Option<Pt>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via_at_smd: Option<bool>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         pin_types: BTreeMap<String, PinType>,
         #[serde(
@@ -183,6 +195,8 @@ pub enum FootprintSpec {
         height_nm: Option<Nm>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cpl_offset_nm: Option<Pt>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via_at_smd: Option<bool>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         pin_types: BTreeMap<String, PinType>,
         #[serde(
@@ -202,6 +216,8 @@ pub enum FootprintSpec {
         height_nm: Option<Nm>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cpl_offset_nm: Option<Pt>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via_at_smd: Option<bool>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         pin_types: BTreeMap<String, PinType>,
         #[serde(
@@ -220,6 +236,8 @@ pub enum FootprintSpec {
         height_nm: Option<Nm>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cpl_offset_nm: Option<Pt>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via_at_smd: Option<bool>,
     },
     Custom {
         pads: Vec<PadDef>,
@@ -235,6 +253,8 @@ pub enum FootprintSpec {
         height_nm: Option<Nm>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cpl_offset_nm: Option<Pt>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via_at_smd: Option<bool>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         pin_types: BTreeMap<String, PinType>,
         #[serde(
@@ -251,6 +271,7 @@ struct FootprintMeta<'a> {
     pin_names: &'a BTreeMap<String, Vec<String>>,
     height_nm: Option<Nm>,
     cpl_offset_nm: Option<Pt>,
+    via_at_smd: Option<bool>,
 }
 
 impl FootprintSpec {
@@ -261,6 +282,7 @@ impl FootprintSpec {
             Self::Chip2Pin {
                 height_nm,
                 cpl_offset_nm,
+                via_at_smd,
                 pin_types,
                 pin_names,
                 ..
@@ -268,6 +290,7 @@ impl FootprintSpec {
             | Self::Bga {
                 height_nm,
                 cpl_offset_nm,
+                via_at_smd,
                 pin_types,
                 pin_names,
                 ..
@@ -275,6 +298,7 @@ impl FootprintSpec {
             | Self::Qfn {
                 height_nm,
                 cpl_offset_nm,
+                via_at_smd,
                 pin_types,
                 pin_names,
                 ..
@@ -282,6 +306,7 @@ impl FootprintSpec {
             | Self::Soic {
                 height_nm,
                 cpl_offset_nm,
+                via_at_smd,
                 pin_types,
                 pin_names,
                 ..
@@ -289,6 +314,7 @@ impl FootprintSpec {
             | Self::Lqfp {
                 height_nm,
                 cpl_offset_nm,
+                via_at_smd,
                 pin_types,
                 pin_names,
                 ..
@@ -296,6 +322,7 @@ impl FootprintSpec {
             | Self::Sot23 {
                 height_nm,
                 cpl_offset_nm,
+                via_at_smd,
                 pin_types,
                 pin_names,
                 ..
@@ -303,6 +330,7 @@ impl FootprintSpec {
             | Self::PinHeader {
                 height_nm,
                 cpl_offset_nm,
+                via_at_smd,
                 pin_types,
                 pin_names,
                 ..
@@ -310,6 +338,7 @@ impl FootprintSpec {
             | Self::MountingHole {
                 height_nm,
                 cpl_offset_nm,
+                via_at_smd,
                 pin_types,
                 pin_names,
                 ..
@@ -317,6 +346,7 @@ impl FootprintSpec {
             | Self::Custom {
                 height_nm,
                 cpl_offset_nm,
+                via_at_smd,
                 pin_types,
                 pin_names,
                 ..
@@ -325,16 +355,19 @@ impl FootprintSpec {
                 pin_names,
                 height_nm: *height_nm,
                 cpl_offset_nm: *cpl_offset_nm,
+                via_at_smd: *via_at_smd,
             },
             Self::Fiducial {
                 height_nm,
                 cpl_offset_nm,
+                via_at_smd,
                 ..
             } => FootprintMeta {
                 pin_types: &EMPTY_PIN_TYPES,
                 pin_names: &EMPTY_PIN_NAMES,
                 height_nm: *height_nm,
                 cpl_offset_nm: *cpl_offset_nm,
+                via_at_smd: *via_at_smd,
             },
         }
     }
@@ -441,6 +474,7 @@ impl FootprintSpec {
                     models: models.clone(),
                     height_nm: None,
                     cpl_offset_nm: None,
+                    via_at_smd: None,
                     pin_types: BTreeMap::new(),
                     pin_labels: BTreeMap::new(),
                 }
@@ -473,6 +507,7 @@ impl FootprintSpec {
             validate_cpl_offset_nm(&format!("footprint '{name}'"), "cpl_offset_nm", off)?;
             fp.cpl_offset_nm = Some(off);
         }
+        fp.via_at_smd = meta.via_at_smd;
         fp.name = name.to_string();
         fp.pin_types = meta.pin_types.clone();
         finalize_footprint_pins(&mut fp, meta.pin_names)?;
@@ -705,9 +740,15 @@ impl BoardIr {
         spec.fab.validate()?;
         let mut rules = spec.rules.clone();
         let mut stackup = spec.stackup.clone();
-        // Keep stackup POFV and via-in-pad DRC/routing flags consistent across the pipeline and fab exports.
-        if stackup.pofv || rules.via_at_smd {
+        // Legacy `[stackup] pofv = true` enables global `via_at_smd` only when no footprint or placement scopes it.
+        let has_scoped_via_at_smd = footprints.values().any(|fp| fp.via_at_smd.is_some())
+            || placements.iter().any(|p| p.via_at_smd.is_some());
+        let any_scoped_pofv = footprints.values().any(|fp| fp.via_at_smd == Some(true))
+            || placements.iter().any(|p| p.via_at_smd == Some(true));
+        if stackup.pofv && !has_scoped_via_at_smd {
             rules.via_at_smd = true;
+        }
+        if rules.via_at_smd || any_scoped_pofv {
             stackup.pofv = true;
         }
         Ok(Self {

@@ -283,6 +283,7 @@ fn drc_slotted_drills_h2h_copper_annular_and_edge() {
             pin_labels: Default::default(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     board.footprints.insert(
@@ -309,6 +310,7 @@ fn drc_slotted_drills_h2h_copper_annular_and_edge() {
             pin_labels: Default::default(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     // Slot at x=10, spanning x=[8.0, 12.0]. Round hole at x=12.6 (edge dist 0.2 < 0.5).
@@ -385,6 +387,7 @@ fn drc_slotted_drills_h2h_copper_annular_and_edge() {
             pin_labels: Default::default(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     ring_board.footprints.insert(
@@ -410,6 +413,7 @@ fn drc_slotted_drills_h2h_copper_annular_and_edge() {
             pin_labels: Default::default(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     ring_board.placements.push(Placement {
@@ -464,6 +468,7 @@ fn drc_slotted_drills_h2h_copper_annular_and_edge() {
             pin_labels: Default::default(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     edge_board.placements.push(Placement {
@@ -508,6 +513,7 @@ fn zone_antipad_and_router_avoid_slotted_npth() {
             pin_labels: Default::default(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     board.footprints.insert(
@@ -534,6 +540,7 @@ fn zone_antipad_and_router_avoid_slotted_npth() {
             pin_labels: Default::default(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     // Vertical NPTH slot at (12, 8), spanning y=[6.0, 10.0], width 0.8 (x=[11.6, 12.4]).
@@ -678,6 +685,7 @@ fn export_fab_and_verify_g85_slots_and_plated_connectivity() {
             pin_labels: Default::default(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     board.footprints.insert(
@@ -704,6 +712,7 @@ fn export_fab_and_verify_g85_slots_and_plated_connectivity() {
             pin_labels: Default::default(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     board.footprints.insert(
@@ -730,6 +739,7 @@ fn export_fab_and_verify_g85_slots_and_plated_connectivity() {
             pin_labels: Default::default(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
 
@@ -916,6 +926,7 @@ fn smd_drill_rejected_and_ignored_and_nonpositive_drill_nm_rejected() {
                 pin_names: BTreeMap::new(),
                 height_nm: None,
                 cpl_offset_nm: None,
+                via_at_smd: None,
             },
         )]),
         ..Default::default()
@@ -950,6 +961,7 @@ fn smd_drill_rejected_and_ignored_and_nonpositive_drill_nm_rejected() {
                     pin_names: BTreeMap::new(),
                     height_nm: None,
                     cpl_offset_nm: None,
+                    via_at_smd: None,
                 },
             )]),
             ..Default::default()
@@ -970,6 +982,7 @@ fn smd_drill_rejected_and_ignored_and_nonpositive_drill_nm_rejected() {
                 pin_labels: Default::default(),
                 height_nm: None,
                 cpl_offset_nm: None,
+                via_at_smd: None,
             },
         );
         assert!(validate_board_ir_pins(&ir, &PathBuf::from("board.json")).is_err());
@@ -1031,6 +1044,7 @@ fn route_4layer_avoids_outer_only_tht_slot_barrel_and_connects_in1() {
             pin_labels: Default::default(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     board.footprints.insert(
@@ -1057,6 +1071,7 @@ fn route_4layer_avoids_outer_only_tht_slot_barrel_and_connects_in1() {
             pin_labels: Default::default(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     // J1.1 slot barrel sits at x=15, y=[9.0, 11.0] (outer copper F.Cu/B.Cu only).
@@ -1169,6 +1184,7 @@ fn route_around_npth_slot_respects_hole_clearance_nm() {
             pin_labels: Default::default(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     board.footprints.insert(
@@ -1195,6 +1211,7 @@ fn route_around_npth_slot_respects_hole_clearance_nm() {
             pin_labels: Default::default(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     board.placements.push(Placement {
@@ -1271,6 +1288,7 @@ fn degenerate_and_sub_100nm_slots_emit_round_hits() {
                 pin_labels: Default::default(),
                 height_nm: None,
                 cpl_offset_nm: None,
+                via_at_smd: None,
             },
         );
         board.placements.push(Placement {
@@ -1350,6 +1368,7 @@ fn verify_excellon_modal_g85_and_error_cases() {
             pin_labels: Default::default(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     board.placements.push(Placement {
@@ -1419,6 +1438,7 @@ fn diagonal_slot_kicad_precision_place_tune_and_auto_courtyard() {
             pin_labels: Default::default(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     diag_board.placements.push(Placement {
@@ -1474,6 +1494,7 @@ fn diagonal_slot_kicad_precision_place_tune_and_auto_courtyard() {
             pin_labels: Default::default(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     kicad_board.placements.push(Placement {
@@ -1518,6 +1539,7 @@ fn diagonal_slot_kicad_precision_place_tune_and_auto_courtyard() {
         pin_labels: Default::default(),
         height_nm: None,
         cpl_offset_nm: None,
+        via_at_smd: None,
     };
     let cy = courtyard_world_polygon(&zero_slot_fp, &Placement::default());
     let cy_bb = boardc::ir::BBoxNm::from_pts(&cy);
@@ -1549,6 +1571,7 @@ fn diagonal_slot_kicad_precision_place_tune_and_auto_courtyard() {
             pin_labels: Default::default(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     pt_board.footprints.insert(
@@ -1575,6 +1598,7 @@ fn diagonal_slot_kicad_precision_place_tune_and_auto_courtyard() {
             pin_labels: Default::default(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     pt_board.layers = vec![
@@ -1773,6 +1797,7 @@ layers = ["*.Cu", "*.Mask"]
                     models: Vec::new(),
                     height_nm: None,
                     cpl_offset_nm: None,
+                    via_at_smd: None,
                     pin_types: BTreeMap::new(),
                     pin_labels: BTreeMap::new(),
                 },

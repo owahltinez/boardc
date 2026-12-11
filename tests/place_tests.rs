@@ -79,6 +79,7 @@ fn overlapping_decoupling_caps_legalized_with_cap_proximity_and_zero_overlaps() 
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert(
@@ -94,6 +95,7 @@ fn overlapping_decoupling_caps_legalized_with_cap_proximity_and_zero_overlaps() 
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
 
@@ -224,6 +226,7 @@ fn movable_cap_pushed_out_of_bga_shadow_and_keepout() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert(
@@ -240,6 +243,7 @@ fn movable_cap_pushed_out_of_bga_shadow_and_keepout() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
 
@@ -352,6 +356,7 @@ fn power_via_solver_thermal_array_and_plane_drops_clean_drc_and_no_chokes() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert(
@@ -367,6 +372,7 @@ fn power_via_solver_thermal_array_and_plane_drops_clean_drc_and_no_chokes() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
 
@@ -525,6 +531,7 @@ fn power_via_solver_does_not_seal_adjacent_bga_pads_and_cli_place_works() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert(
@@ -541,6 +548,7 @@ fn power_via_solver_does_not_seal_adjacent_bga_pads_and_cli_place_works() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
 
@@ -700,6 +708,7 @@ fn legalize_placement_honors_allow_edge_overhang_while_enforcing_pads_and_courty
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
 
@@ -776,6 +785,7 @@ fn legalize_placement_overhang_enforces_courtyard_keepout_npth_cutout_and_stays_
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert(
@@ -818,6 +828,7 @@ fn legalize_placement_overhang_enforces_courtyard_keepout_npth_cutout_and_stays_
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert(
@@ -832,6 +843,7 @@ fn legalize_placement_overhang_enforces_courtyard_keepout_npth_cutout_and_stays_
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert(
@@ -842,6 +854,7 @@ fn legalize_placement_overhang_enforces_courtyard_keepout_npth_cutout_and_stays_
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
 
@@ -971,6 +984,7 @@ fn six_layer_04mm_bga_pofv_gnd_allows_advisory_narrow_neck_on_vddcore() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
 
@@ -999,6 +1013,7 @@ fn six_layer_04mm_bga_pofv_gnd_allows_advisory_narrow_neck_on_vddcore() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
 
@@ -1164,6 +1179,7 @@ fn bga_inner_pads_tied_via_multihop_locked_mesh_to_pofv_are_skipped() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
 
@@ -1329,6 +1345,7 @@ fn gnd_pad_fp() -> FootprintSpec {
         pin_names: BTreeMap::new(),
         height_nm: None,
         cpl_offset_nm: None,
+        via_at_smd: None,
     }
 }
 
@@ -1690,6 +1707,7 @@ fn locked_mesh_without_previas_resolves_blocked_pad_and_avoids_starvation() {
         pin_names: BTreeMap::new(),
         height_nm: None,
         cpl_offset_nm: None,
+        via_at_smd: None,
     };
 
     // Part A: C3 is alphabetically before F2 and blocked by keepout, tied via locked track to open F2.
@@ -1891,6 +1909,7 @@ fn outer_only_tht_pad_in_isolated_inner_pocket_does_not_skip_pads() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
 
@@ -2013,6 +2032,7 @@ fn issue84_power_via_rejects_oversized_drill_and_nsmd_overhang_pofv() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert(
@@ -2029,6 +2049,7 @@ fn issue84_power_via_rejects_oversized_drill_and_nsmd_overhang_pofv() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
 
@@ -2238,6 +2259,7 @@ fn issue84_power_via_rejects_oversized_drill_and_nsmd_overhang_pofv() {
         pin_names: BTreeMap::new(),
         height_nm: None,
         cpl_offset_nm: None,
+        via_at_smd: None,
     };
     let mut fps_d = footprints;
     fps_d.insert("TH_25".into(), make_circ_thermal(2.5, Some(0)));
@@ -2331,6 +2353,7 @@ fn issue90_tht_fp(layers: &[&str]) -> FootprintSpec {
         pin_names: BTreeMap::new(),
         height_nm: None,
         cpl_offset_nm: None,
+        via_at_smd: None,
     }
 }
 
@@ -2808,4 +2831,256 @@ fn issue90_locked_pours_and_phase4_cross_layer_resolution() {
         true,
     )];
     assert_issue90_clean(&p4_spec, 1, "phase4_cross_layer");
+}
+
+#[test]
+fn issue97_power_vias_honor_per_footprint_via_at_smd_and_mask_dam() {
+    let smd_fp = |w_um: f64, h_um: f64, via_at_smd: Option<bool>| FootprintSpec::Custom {
+        pads: vec![PadDef {
+            name: "1".into(),
+            kind: PadKind::Smd,
+            shape: PadShape::Rect {
+                width: um(w_um),
+                height: um(h_um),
+            },
+            pos: Pt::new(0, 0),
+            rot_deg: 0.0,
+            drill_nm: None,
+            drill_size_nm: None,
+            layers: vec!["F.Cu".into(), "F.Mask".into()],
+            mask_margin_nm: None,
+            paste_margin_nm: None,
+        }],
+        courtyard: Vec::new(),
+        graphics: Vec::new(),
+        keepouts: Vec::new(),
+        models: Vec::new(),
+        height_nm: None,
+        cpl_offset_nm: None,
+        via_at_smd,
+        pin_types: Default::default(),
+        pin_names: BTreeMap::new(),
+    };
+    let make_board = |rules_vas: bool, bga_vas: Option<bool>, sot_pl_vas: Option<bool>| {
+        let mut pl_sot = Placement {
+            refdes: "U_SOT".into(),
+            footprint: "SOT".into(),
+            pos: Pt::new(mm(14.0), mm(8.0)),
+            side: Side::Top,
+            locked: true,
+            pin_nets: BTreeMap::from([("1".into(), "GND".into())]),
+            ..Default::default()
+        };
+        pl_sot.via_at_smd = sot_pl_vas;
+        BoardIr::from_spec(&BoardSpec {
+            name: "issue97_power_via_scoped".into(),
+            size_nm: Some([mm(24.0), mm(16.0)]),
+            layers: vec![
+                layer_sig("F.Cu", Some(Side::Top)),
+                layer_plane("In1.Cu"),
+                layer_sig("B.Cu", Some(Side::Bottom)),
+            ],
+            footprints: BTreeMap::from([
+                ("BGA".into(), smd_fp(400.0, 400.0, bga_vas)),
+                ("SOT".into(), smd_fp(600.0, 1000.0, None)),
+            ]),
+            placements: vec![
+                Placement {
+                    refdes: "U_BGA".into(),
+                    footprint: "BGA".into(),
+                    pos: Pt::new(mm(6.0), mm(8.0)),
+                    side: Side::Top,
+                    locked: true,
+                    pin_nets: BTreeMap::from([("1".into(), "GND".into())]),
+                    ..Default::default()
+                },
+                pl_sot,
+            ],
+            pours: vec![PourSpec {
+                name: "GND_IN1".into(),
+                net: "GND".into(),
+                layer: "In1.Cu".into(),
+                outline: rect_pts(0.0, 0.0, 24.0, 16.0),
+                min_width_nm: um(100.0),
+                ..Default::default()
+            }],
+            rules: DesignRules {
+                via_at_smd: rules_vas,
+                via_dia_nm: um(250.0),
+                via_drill_nm: um(150.0),
+                min_annular_ring_nm: um(50.0),
+                clearance_nm: um(90.0),
+                mask_expansion_nm: um(25.0),
+                min_mask_bridge_nm: Some(um(120.0)),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap()
+    };
+
+    for (label, rules_vas, bga_vas, sot_vas) in [
+        ("opt-in", false, Some(true), None),
+        ("opt-out", true, None, Some(false)),
+    ] {
+        let mut board = make_board(rules_vas, bga_vas, sot_vas);
+        let rep = solve_power_vias(&mut board, &PowerViaOptions::default()).unwrap();
+        assert!(rep.ok, "{label}: {:?}", rep.unresolved);
+        assert_eq!(rep.pofv_count, 1, "{label}");
+        assert_eq!(rep.stubs_added, 1, "{label}");
+        assert!(
+            rep.drops
+                .iter()
+                .any(|d| d.pad_label == "U_BGA.1" && d.is_pofv),
+            "{label}"
+        );
+        assert!(
+            rep.drops
+                .iter()
+                .any(|d| d.pad_label == "U_SOT.1" && !d.is_pofv),
+            "{label}"
+        );
+        fill_zones(&mut board);
+        let drc = check_board_drc(&board);
+        assert!(
+            drc.passed
+                && drc
+                    .violations
+                    .iter()
+                    .all(|v| v.kind != ViolationKind::ViaAtSmd),
+            "{label} power vias failed DRC: {:?}",
+            drc.violations
+        );
+    }
+}
+
+#[test]
+fn issue97_elongated_pad_power_via_escapes_long_axis_with_large_mask_bridge() {
+    let pad_fp = |w_um: f64, h_um: f64| FootprintSpec::Custom {
+        pads: vec![PadDef {
+            name: "1".into(),
+            kind: PadKind::Smd,
+            shape: PadShape::Rect {
+                width: um(w_um),
+                height: um(h_um),
+            },
+            pos: Pt::new(0, 0),
+            rot_deg: 0.0,
+            drill_nm: None,
+            drill_size_nm: None,
+            layers: vec!["F.Cu".into(), "F.Mask".into()],
+            mask_margin_nm: None,
+            paste_margin_nm: None,
+        }],
+        courtyard: Vec::new(),
+        graphics: Vec::new(),
+        keepouts: Vec::new(),
+        models: Vec::new(),
+        height_nm: None,
+        cpl_offset_nm: None,
+        via_at_smd: None,
+        pin_types: Default::default(),
+        pin_names: BTreeMap::new(),
+    };
+    let mut board = BoardIr::from_spec(&BoardSpec {
+        name: "elongated_pad_large_bridge".into(),
+        size_nm: Some([mm(20.0), mm(20.0)]),
+        layers: vec![
+            layer_sig("F.Cu", Some(Side::Top)),
+            layer_plane("In1.Cu"),
+            layer_sig("B.Cu", Some(Side::Bottom)),
+        ],
+        footprints: BTreeMap::from([("QFN_LEAD".into(), pad_fp(300.0, 1400.0))]),
+        placements: vec![
+            Placement {
+                refdes: "U_PWR".into(),
+                footprint: "QFN_LEAD".into(),
+                pos: Pt::new(mm(10.0), mm(10.0)),
+                side: Side::Top,
+                locked: true,
+                pin_nets: BTreeMap::from([("1".into(), "GND".into())]),
+                ..Default::default()
+            },
+            Placement {
+                refdes: "U_BLK_L".into(),
+                footprint: "QFN_LEAD".into(),
+                pos: Pt::new(mm(9.0), mm(10.0)),
+                side: Side::Top,
+                locked: true,
+                pin_nets: BTreeMap::from([("1".into(), "SIG_L".into())]),
+                ..Default::default()
+            },
+            Placement {
+                refdes: "U_BLK_R".into(),
+                footprint: "QFN_LEAD".into(),
+                pos: Pt::new(mm(11.0), mm(10.0)),
+                side: Side::Top,
+                locked: true,
+                pin_nets: BTreeMap::from([("1".into(), "SIG_R".into())]),
+                ..Default::default()
+            },
+        ],
+        keepouts: vec![
+            // Block -X/+X short-axis escape channels so the via must clear the 450 um mask dam along the Y long axis.
+            Keepout {
+                kind: KeepoutKind::Via,
+                layers: vec!["F.Cu".into()],
+                poly: rect_pts(6.0, 8.5, 9.8, 11.5),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::Via,
+                layers: vec!["F.Cu".into()],
+                poly: rect_pts(10.2, 8.5, 14.0, 11.5),
+                max_height_nm: None,
+            },
+        ],
+        pours: vec![PourSpec {
+            name: "GND_IN1".into(),
+            net: "GND".into(),
+            layer: "In1.Cu".into(),
+            outline: rect_pts(0.0, 0.0, 20.0, 20.0),
+            min_width_nm: um(100.0),
+            ..Default::default()
+        }],
+        rules: DesignRules {
+            via_at_smd: false,
+            via_dia_nm: um(250.0),
+            via_drill_nm: um(150.0),
+            min_annular_ring_nm: um(50.0),
+            clearance_nm: um(90.0),
+            mask_expansion_nm: um(25.0),
+            min_mask_bridge_nm: Some(um(450.0)),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+
+    let rep = solve_power_vias(
+        &mut board,
+        &PowerViaOptions {
+            max_stub_len_nm: um(800.0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rep.ok, "elongated pad unresolved: {:?}", rep.unresolved);
+    assert_eq!(rep.stubs_added, 1);
+    assert!(
+        rep.drops
+            .iter()
+            .any(|d| d.pad_label == "U_PWR.1" && !d.is_pofv)
+    );
+    fill_zones(&mut board);
+    let drc = check_board_drc(&board);
+    assert!(
+        drc.passed
+            && drc
+                .violations
+                .iter()
+                .all(|v| v.kind != ViolationKind::ViaAtSmd),
+        "elongated pad power via failed DRC: {:?}",
+        drc.violations
+    );
 }

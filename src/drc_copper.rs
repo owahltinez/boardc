@@ -514,11 +514,14 @@ pub(crate) fn check_via_to_via_and_pad(
         }
     }
 
+    let mask_bridge_reach = board.rules.smd_mask_dam_reach_nm();
     for pad in pads {
         if pad.kind == PadKind::Npth || pad.layers.is_empty() {
             continue;
         }
-        let pad_exp = pad.bbox.expand(query_clr);
+        let pad_exp = pad
+            .via_query_bbox()
+            .expand(query_clr.max(mask_bridge_reach));
         grids
             .via_grid
             .query_with(pad_exp, &mut scratch, &mut candidates);
@@ -549,8 +552,45 @@ pub(crate) fn check_via_to_via_and_pad(
                     let detail = match check_pofv_fit(
                         &pad.shape, via.pos, via.dia, via.drill, eff_margin,
                     ) {
-                        PofvFit::NotInPad => None,
-                        _ if !board.rules.via_at_smd && pad.min_dim_nm < 1_500_000 => Some((
+                        PofvFit::NotInPad => pad
+                            .external_smd_mask_dam(
+                                layer,
+                                via.pos,
+                                via.dia,
+                                via.drill,
+                                via.tented,
+                                &board.rules,
+                            )
+                            .map(|(meas, req)| {
+                                let msg = if req == 0 {
+                                    format!(
+                                        "{} enters SMD pad {} solder-mask opening (0 nm solder-mask dam)",
+                                        via.label, pad.label
+                                    )
+                                } else {
+                                    format!(
+                                        "{} solder-mask dam to SMD pad {} is {meas} nm < {req} nm",
+                                        via.label, pad.label
+                                    )
+                                };
+                                (Severity::Error, meas, req, msg)
+                            }),
+                        PofvFit::RimClip {
+                            edge_clr_nm,
+                            overlap_nm,
+                        } => Some((
+                            Severity::Error,
+                            -edge_clr_nm,
+                            via.dia / 2,
+                            format!(
+                                "{} copper clips SMD pad {} edge by {overlap_nm} nm (center {} nm outside pad < {} nm via radius)",
+                                via.label,
+                                pad.label,
+                                -edge_clr_nm,
+                                via.dia / 2
+                            ),
+                        )),
+                        _ if !pad.via_at_smd && pad.min_dim_nm < 1_500_000 => Some((
                             Severity::Error,
                             0,
                             1,
@@ -578,7 +618,7 @@ pub(crate) fn check_via_to_via_and_pad(
                             overhang_nm,
                             mask_margin_nm,
                             breaches_mask,
-                        } if board.rules.via_at_smd => Some((
+                        } if pad.via_at_smd => Some((
                             if breaches_mask {
                                 Severity::Error
                             } else {

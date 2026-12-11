@@ -143,6 +143,7 @@ pub(crate) fn parse_footprint_node(
             models,
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
             pin_types: BTreeMap::new(),
             pin_labels: Default::default(),
         },

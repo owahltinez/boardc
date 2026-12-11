@@ -1,11 +1,14 @@
 use crate::drc::{Severity, Violation, ViolationKind};
+use crate::fab_gerber::pad_world_shape_with_margin;
 use crate::geom::{
-    SpatialGrid, local_to_board, pad_copper_layers, pad_drill_world_shape, pad_to_world_shape,
-    point_in_polygon, point_to_polygon_dist, remap_layer_for_side,
+    SpatialGrid, local_to_board, pad_copper_layers, pad_drill_world_shape, pad_query_bbox,
+    pad_to_world_shape, point_in_polygon, point_to_polygon_dist, remap_layer_for_side,
 };
-use crate::ir::{BBoxNm, BoardIr, KeepoutKind, LayerDef, Nm, PadKind, PadShape, PourPoly, Pt, Via};
+use crate::ir::{
+    BBoxNm, BoardIr, DesignRules, KeepoutKind, LayerDef, Nm, PadKind, PadShape, PourPoly, Pt, Via,
+};
 use crate::poly_index::{IndexedPour, IndexedRing};
-use crate::shapes::ResolvedShape;
+use crate::shapes::{PofvFit, ResolvedShape, check_external_smd_mask_dam, check_pofv_fit};
 use crate::zone_scene::match_pour_specs;
 
 #[inline]
@@ -140,21 +143,94 @@ pub(crate) struct PadItem {
     pub min_dim_nm: Nm,
     pub mask_margin_nm: Option<Nm>,
     pub mask_sides: u8,
+    pub smd_mask_shape: Option<ResolvedShape>,
+    pub via_at_smd: bool,
     pub clr: NetClearance,
 }
 
 impl PadItem {
-    /// Positive solder-mask expansion on `layer`'s side if the pad is NSMD there.
-    pub(crate) fn effective_nsmd_margin(&self, layer: &str, default_mask_exp: Nm) -> Option<Nm> {
-        let has_mask = match layer {
+    pub(crate) fn has_mask_on_layer(&self, layer: &str) -> bool {
+        match layer {
             "F.Cu" => (self.mask_sides & 0b01) != 0,
             "B.Cu" => (self.mask_sides & 0b10) != 0,
             _ => false,
-        };
-        if !has_mask {
+        }
+    }
+
+    /// Positive solder-mask expansion on `layer`'s side if the pad is NSMD there.
+    pub(crate) fn effective_nsmd_margin(&self, layer: &str, default_mask_exp: Nm) -> Option<Nm> {
+        if !self.has_mask_on_layer(layer) {
             return None;
         }
         Some(self.mask_margin_nm.unwrap_or(default_mask_exp)).filter(|&m| m > 0)
+    }
+
+    /// Expanded solder-mask opening shape for an SMD pad on `layer`'s side, if present.
+    pub(crate) fn mask_shape_for_layer(&self, layer: &str) -> Option<&ResolvedShape> {
+        self.has_mask_on_layer(layer)
+            .then_some(self.smd_mask_shape.as_ref())
+            .flatten()
+    }
+
+    pub(crate) fn via_query_bbox(&self) -> BBoxNm {
+        let bb = pad_query_bbox(self.bbox, self.drill_shape.as_ref());
+        self.smd_mask_shape
+            .as_ref()
+            .map_or(bb, |ms| bb.union(ms.bbox()))
+    }
+
+    pub(crate) fn external_smd_mask_dam(
+        &self,
+        layer: &str,
+        pos: Pt,
+        dia: Nm,
+        drill: Nm,
+        tented: bool,
+        rules: &DesignRules,
+    ) -> Option<(Nm, Nm)> {
+        self.mask_shape_for_layer(layer).and_then(|ms| {
+            check_external_smd_mask_dam(
+                ms,
+                pos,
+                dia,
+                drill,
+                tented,
+                rules.mask_expansion_nm,
+                rules.min_mask_bridge_nm,
+            )
+        })
+    }
+
+    pub(crate) fn allows_same_net_via(
+        &self,
+        span_layers: &[String],
+        pos: Pt,
+        dia: Nm,
+        drill: Nm,
+        tented: bool,
+        rules: &DesignRules,
+    ) -> bool {
+        if self.kind != PadKind::Smd {
+            return true;
+        }
+        for layer in &self.layers {
+            if !span_layers.iter().any(|cl| cl == layer) {
+                continue;
+            }
+            let eff_margin = self.effective_nsmd_margin(layer, rules.mask_expansion_nm);
+            let fit = check_pofv_fit(&self.shape, pos, dia, drill, eff_margin);
+            if !fit.is_router_allowed(self.via_at_smd, self.min_dim_nm) {
+                return false;
+            }
+            if fit == PofvFit::NotInPad
+                && self
+                    .external_smd_mask_dam(layer, pos, dia, drill, tented, rules)
+                    .is_some()
+            {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -370,12 +446,29 @@ pub(crate) fn pad_annular_ring_nm(
 }
 
 pub(crate) fn collect_pads(board: &BoardIr, cu_layers: &[String]) -> Vec<PadItem> {
-    collect_pads_for_nets(board, cu_layers, |_| true)
+    collect_pads_for_nets_with(board, cu_layers, board.rules.via_at_smd, |_| true)
+}
+
+pub(crate) fn collect_pads_with_via_at_smd(
+    board: &BoardIr,
+    cu_layers: &[String],
+    board_via_at_smd: bool,
+) -> Vec<PadItem> {
+    collect_pads_for_nets_with(board, cu_layers, board_via_at_smd, |_| true)
 }
 
 pub(crate) fn collect_pads_for_nets(
     board: &BoardIr,
     cu_layers: &[String],
+    pred: impl FnMut(&str) -> bool,
+) -> Vec<PadItem> {
+    collect_pads_for_nets_with(board, cu_layers, board.rules.via_at_smd, pred)
+}
+
+fn collect_pads_for_nets_with(
+    board: &BoardIr,
+    cu_layers: &[String],
+    board_via_at_smd: bool,
     mut pred: impl FnMut(&str) -> bool,
 ) -> Vec<PadItem> {
     let mut pads = Vec::new();
@@ -383,6 +476,7 @@ pub(crate) fn collect_pads_for_nets(
         let Some(fp) = board.footprints.get(&pl.footprint) else {
             continue;
         };
+        let via_at_smd = board.effective_placement_via_at_smd_with(pl, board_via_at_smd);
         for pad in &fp.pads {
             let net_str = pl.pin_nets.get(&pad.name).map_or("", String::as_str);
             if !pred(net_str) {
@@ -415,6 +509,15 @@ pub(crate) fn collect_pads_for_nets(
                     }
                 }
             }
+            let smd_mask_shape = (pad.kind == PadKind::Smd && mask_sides != 0)
+                .then(|| {
+                    pad_world_shape_with_margin(
+                        pad,
+                        pl,
+                        pad.mask_margin_nm.unwrap_or(board.rules.mask_expansion_nm),
+                    )
+                })
+                .flatten();
             let clr = NetClearance::of(board, &net);
             pads.push(PadItem {
                 label: format!("{}.{}", pl.refdes, pad.name),
@@ -432,6 +535,8 @@ pub(crate) fn collect_pads_for_nets(
                 min_dim_nm,
                 mask_margin_nm: pad.mask_margin_nm,
                 mask_sides,
+                smd_mask_shape,
+                via_at_smd,
                 clr,
             });
         }

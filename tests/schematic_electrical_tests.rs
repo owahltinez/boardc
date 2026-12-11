@@ -70,6 +70,7 @@ fn two_pad_fp(name: &str, kind: PadKind, mask: bool) -> FootprintDef {
         pin_labels: BTreeMap::new(),
         height_nm: None,
         cpl_offset_nm: None,
+        via_at_smd: None,
     }
 }
 

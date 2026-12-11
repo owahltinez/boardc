@@ -41,6 +41,7 @@ fn build_2layer_top_bottom_board() -> BoardIr {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     footprints.insert(
@@ -54,6 +55,7 @@ fn build_2layer_top_bottom_board() -> BoardIr {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
 
@@ -684,6 +686,7 @@ fn issue78_exact_asymmetric_poly_and_rect_gerber_bbox() {
                     pin_names: BTreeMap::new(),
                     height_nm: None,
                     cpl_offset_nm: None,
+                    via_at_smd: None,
                 },
             )]),
             placements: vec![Placement {

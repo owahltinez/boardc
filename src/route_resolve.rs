@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -9,12 +9,12 @@ use crate::drc::{RepairDrcStatic, Severity, Violation, ViolationKind, check_repa
 use crate::drc_scene::PadItem;
 use crate::drc_voltage::VoltageCtx;
 use crate::geom::{point_in_polygon, point_to_polygon_dist, point_to_polygon_edge_dist};
-use crate::ir::{BoardIr, FilledPour, LayerKind, Nm, PourPoly, Pt};
+use crate::ir::{BoardIr, FilledPour, LayerKind, Nm, PourPoly, Pt, um};
 use crate::route::{
     PhaseAccum, PrunePours, RouteOptions, expand_net_filter, net_is_eligible,
     prune_dead_end_stubs_on_board, run_viahop_phase,
 };
-use crate::route_bridge::{pad_via_keepout, to_viahop_board_with_layers};
+use crate::route_bridge::{pad_via_keepout, pad_via_keepout_shape, to_viahop_board_with_layers};
 use crate::route_resolve_pofv::{
     ConflictTarget, find_host_smd_pad, generate_pofv_containment_candidates,
     generate_pofv_relocation_candidates, shift_via_and_endpoints,
@@ -376,16 +376,16 @@ impl ResolveCtx<'_> {
     }
 }
 
-enum RerouteHint<'a> {
+enum RerouteHint<'a, 's> {
     PinVia(&'a str, Pt),
-    BlockPadVia(&'a PadItem),
+    BlockPadVias(&'a mut Vec<&'s PadItem>),
 }
 
-fn try_reroute_targets(
-    ctx: &ResolveCtx<'_>,
+fn try_reroute_targets<'s>(
+    ctx: &ResolveCtx<'s>,
     board: &mut BoardIr,
     targets: HashSet<String>,
-    hint: Option<RerouteHint<'_>>,
+    mut hint: Option<RerouteHint<'_, 's>>,
     cur_score: &mut ConflictScore,
     cur_viols: &mut Vec<Violation>,
     acc: &mut PhaseAccum,
@@ -397,10 +397,7 @@ fn try_reroute_targets(
         Some(RerouteHint::PinVia(n, p)) => Some((n, p)),
         _ => None,
     };
-    let block_pad = match hint {
-        Some(RerouteHint::BlockPadVia(p)) => Some(p),
-        _ => None,
-    };
+    let is_block_pad = matches!(hint, Some(RerouteHint::BlockPadVias(_)));
     let snap_tracks = board.tracks.clone();
     let snap_vias = board.vias.clone();
     let mut pinned_sigs: Vec<(Nm, Nm, (String, String))> = Vec::new();
@@ -446,18 +443,52 @@ fn try_reroute_targets(
         } else {
             (None, ctx.eff_ignored.clone())
         };
-        if let (Some(vb), Some(pad)) = (rebuilt.as_mut(), block_pad) {
-            let layers: Vec<usize> = pad
-                .layers
-                .iter()
-                .filter_map(|l| vb.layer_name_to_idx.get(l).copied())
-                .collect();
-            if !layers.is_empty() {
-                let ko = pad_via_keepout(&pad.shape, layers);
-                let bb = ko.bbox;
-                let kid = vb.keepouts.len();
-                vb.keepouts.push(ko);
-                vb.keepout_index.insert(kid, bb);
+        if let (Some(vb), Some(RerouteHint::BlockPadVias(block_pads))) =
+            (rebuilt.as_mut(), hint.as_mut())
+        {
+            for pad in block_pads.iter() {
+                let layers: Vec<usize> = pad
+                    .layers
+                    .iter()
+                    .filter_map(|l| vb.layer_name_to_idx.get(l).copied())
+                    .collect();
+                if !layers.is_empty() {
+                    let pad_mask_shape =
+                        pad.layers.iter().find_map(|l| pad.mask_shape_for_layer(l));
+                    let pad_mask_margin =
+                        pad.mask_margin_nm.unwrap_or(board.rules.mask_expansion_nm);
+                    let (base_dia, base_drill) = board.net_via_dims(&pad.net);
+                    let (vb_dia, vb_drill) = vb
+                        .net_name_to_id
+                        .get(&pad.net)
+                        .map(|&nid| {
+                            let r = &vb.nets[nid].rules;
+                            (um(r.via_radius * 2.0), um(r.via_drill))
+                        })
+                        .unwrap_or((base_dia, base_drill));
+                    let max_drill = board
+                        .resolved_via_spans_with(&pad.net, &vb.layer_names)
+                        .into_iter()
+                        .filter(|s| layers.iter().any(|&li| s.lo <= li && li <= s.hi))
+                        .map(|s| s.via_drill_nm)
+                        .max()
+                        .unwrap_or(vb_drill)
+                        .max(vb_drill);
+                    let ko_shape = pad_via_keepout_shape(
+                        &pad.shape,
+                        pad_mask_shape,
+                        pad_mask_margin,
+                        vb_dia,
+                        max_drill,
+                        board.rules.min_mask_bridge_nm,
+                        None,
+                    );
+                    let ko = pad_via_keepout(&ko_shape, layers);
+                    let bb = ko.bbox;
+                    let kid = vb.keepouts.len();
+                    vb.keepouts.push(ko);
+                    vb.keepout_index.insert(kid, bb);
+                }
             }
         }
         let phase_vboard = rebuilt.as_ref().unwrap_or(ctx.vboard);
@@ -469,7 +500,7 @@ fn try_reroute_targets(
             Some(sub_targets),
             ctx.length_constraints.clone(),
             phase_timeout,
-            block_pad.is_none(),
+            !is_block_pad,
             ctx.stop_flag.cloned(),
             ctx.saved_pours,
             acc,
@@ -502,6 +533,23 @@ fn try_reroute_targets(
         *cur_viols = cand_viols;
         Ok(true)
     } else {
+        if let Some(RerouteHint::BlockPadVias(blocked)) = hint {
+            for v in &cand_viols {
+                if v.kind != ViolationKind::ViaAtSmd {
+                    continue;
+                }
+                if let Some(RoutedRef::Via(bvi)) = parse_routed_ref(&v.item_a)
+                    && let Some(bvia) = board.vias.get(bvi)
+                    && !bvia.locked
+                    && targets.contains(&bvia.net)
+                    && let Some(bpad) =
+                        find_host_smd_pad(board, &ctx.static_ctx.pads, bvi, v.item_b.as_deref())
+                    && !blocked.iter().any(|p| p.label == bpad.label)
+                {
+                    blocked.push(bpad);
+                }
+            }
+        }
         board.tracks = snap_tracks;
         board.vias = snap_vias;
         Ok(false)
@@ -632,16 +680,16 @@ fn shift_via_and_prune(
     }
 }
 
-fn resolve_step0_pofv_conflicts(
-    ctx: &ResolveCtx<'_>,
+fn resolve_step0_pofv_conflicts<'s>(
+    ctx: &ResolveCtx<'s>,
     board: &mut BoardIr,
     grid_step_nm: Nm,
     cur_score: &mut ConflictScore,
     cur_viols: &mut Vec<Violation>,
     acc: &mut PhaseAccum,
 ) -> Result<(), String> {
-    let eff_via_at_smd = ctx.cfg.via_at_smd.unwrap_or(board.rules.via_at_smd);
     let mut tried_pofv: HashSet<(String, Pt)> = HashSet::new();
+    let mut blocked_pads: HashMap<String, Vec<&'s PadItem>> = HashMap::new();
     while !ctx.stopped() {
         let target = cur_viols.iter().find_map(|v| {
             if v.kind != ViolationKind::ViaAtSmd {
@@ -666,7 +714,7 @@ fn resolve_step0_pofv_conflicts(
         let via_net = board.vias[vi].net.clone();
         tried_pofv.insert((via_net.clone(), board.vias[vi].pos));
         let mut resolved = false;
-        if eff_via_at_smd || pad.min_dim_nm >= 1_500_000 {
+        if pad.via_at_smd || pad.min_dim_nm >= 1_500_000 {
             let cands = generate_pofv_containment_candidates(board, pad, vi, grid_step_nm);
             for cand_pos in cands {
                 if ctx.stopped() {
@@ -737,15 +785,26 @@ fn resolve_step0_pofv_conflicts(
             }
         }
         if !resolved && !ctx.stopped() {
-            let _ = try_reroute_targets(
-                ctx,
-                board,
-                HashSet::from([via_net]),
-                Some(RerouteHint::BlockPadVia(pad)),
-                cur_score,
-                cur_viols,
-                acc,
-            )?;
+            let entry = blocked_pads.entry(via_net.clone()).or_default();
+            if !entry.iter().any(|p| p.label == pad.label) {
+                entry.push(pad);
+            }
+            for _ in 0..4 {
+                let prev_len = entry.len();
+                if try_reroute_targets(
+                    ctx,
+                    board,
+                    HashSet::from([via_net.clone()]),
+                    Some(RerouteHint::BlockPadVias(entry)),
+                    cur_score,
+                    cur_viols,
+                    acc,
+                )? || entry.len() == prev_len
+                    || ctx.stopped()
+                {
+                    break;
+                }
+            }
         }
     }
     Ok(())
@@ -970,6 +1029,7 @@ fn resolve_step2_pofv_nudges(
                     && !tried_vias.contains(&(via.net.clone(), via.pos))
                     && net_is_eligible(board, ctx.eff_ignored, ctx.eff_reroute.as_ref(), &via.net)
                     && let Some(pad) = find_host_smd_pad(board, pads, vi, None)
+                    && (pad.via_at_smd || pad.min_dim_nm >= 1_500_000)
                 {
                     let other_net = if via.net == v.net_a {
                         &v.net_b

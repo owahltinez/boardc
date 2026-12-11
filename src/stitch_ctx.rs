@@ -6,7 +6,7 @@ use crate::drc_scene::{
 };
 use crate::drc_silk::collect_silk_shapes;
 use crate::drc_voltage::VoltageCtx;
-use crate::geom::{EPS_NM, GridQueryScratch, SpatialGrid, pad_query_bbox};
+use crate::geom::{EPS_NM, GridQueryScratch, SpatialGrid};
 use crate::ir::{
     BBoxNm, BoardIr, FilledPour, Nm, PadKind, Pt, Side, Via, ViaStitchSpec, same_named_net,
 };
@@ -132,11 +132,7 @@ impl<'a> StitchCtx<'a> {
                 Vec::new()
             };
         let pads = collect_pads(board, cu_layers);
-        let pad_grid = SpatialGrid::new(
-            pads.iter()
-                .map(|p| pad_query_bbox(p.bbox, p.drill_shape.as_ref())),
-            2_000_000,
-        );
+        let pad_grid = SpatialGrid::new(pads.iter().map(PadItem::via_query_bbox), 2_000_000);
         let tracks = collect_tracks(board, cu_layers);
         let track_grid = SpatialGrid::new(tracks.iter().map(|t| t.bbox), 2_000_000);
         let teardrops = collect_teardrops(board, cu_layers);
@@ -152,7 +148,8 @@ impl<'a> StitchCtx<'a> {
         let voltage = VoltageCtx::new(board, cu_layers);
         let query_clr = voltage
             .as_ref()
-            .map_or(max_clr, |v| max_clr.max(v.max_v_clr_nm));
+            .map_or(max_clr, |v| max_clr.max(v.max_v_clr_nm))
+            .max(board.rules.smd_mask_dam_reach_nm());
 
         let any_untented = specs.iter().any(|s| !s.tented);
         let m2c_nm = board.rules.mask_to_copper_nm.filter(|&v| v >= 0);

@@ -62,6 +62,7 @@ fn two_pin_hdr(pitch_nm: i64) -> FootprintSpec {
         pin_names: BTreeMap::new(),
         height_nm: None,
         cpl_offset_nm: None,
+        via_at_smd: None,
     }
 }
 
@@ -1100,6 +1101,7 @@ fn multilayer_tight_gap_large_via_to_track_and_tht_drill_passes_drc() {
             pin_names: BTreeMap::new(),
             height_nm: None,
             cpl_offset_nm: None,
+            via_at_smd: None,
         },
     );
     spec.placements.push(Placement {

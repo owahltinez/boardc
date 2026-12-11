@@ -13,7 +13,7 @@ use crate::drc_scene::{
 };
 use crate::geom::{
     EPS_NM, GridQueryScratch, SpatialGrid, closest_pt_on_segment, courtyard_world_polygon,
-    local_to_board, pad_copper_layers, pad_query_bbox, point_in_polygon,
+    local_to_board, pad_copper_layers, point_in_polygon,
 };
 use crate::ir::{
     BBoxNm, BoardIr, LayerKind, Nm, PadDef, PadKind, PadShape, Placement, Pt, ResolvedViaSpan,
@@ -283,7 +283,14 @@ fn thermal_grid_world_pts(
     pts
 }
 
-fn radial_candidates(pad: &PadItem, comp_center: Pt, via_dia: Nm, max_stub_len: Nm) -> Vec<Pt> {
+fn radial_candidates(
+    pad: &PadItem,
+    comp_center: Pt,
+    via_dia: Nm,
+    via_drill: Nm,
+    board: &BoardIr,
+    max_stub_len: Nm,
+) -> Vec<Pt> {
     let out_x = (pad.center.x - comp_center.x) as f64;
     let out_y = (pad.center.y - comp_center.y) as f64;
     let out_len = out_x.hypot(out_y);
@@ -311,8 +318,26 @@ fn radial_candidates(pad: &PadItem, comp_center: Pt, via_dia: Nm, max_stub_len: 
     });
 
     let half_max = pad.bbox.width().max(pad.bbox.height()) / 2;
-    let min_r = (pad.min_dim_nm / 2 + via_dia / 2 + 40_000).max(via_dia / 2 + 80_000);
-    let max_r = max_stub_len.max(half_max + via_dia / 2 + 100_000);
+    let dam_extra = if pad.mask_sides != 0 {
+        let pad_exp = pad
+            .mask_margin_nm
+            .unwrap_or(board.rules.mask_expansion_nm)
+            .max(0);
+        let bridge = board
+            .rules
+            .min_mask_bridge_nm
+            .filter(|&v| v >= 0)
+            .unwrap_or(0);
+        pad_exp + bridge + via_drill / 2 + 10_000
+    } else {
+        0
+    };
+    let min_r = (pad.min_dim_nm / 2 + via_dia / 2 + 40_000)
+        .max(via_dia / 2 + 80_000)
+        .max(pad.min_dim_nm / 2 + dam_extra);
+    let max_r = max_stub_len
+        .max(half_max + (via_dia / 2 + 100_000).max(dam_extra + 150_000))
+        .max(min_r);
     let mut cands = Vec::new();
     let mut r = min_r;
     while r <= max_r {
@@ -1076,7 +1101,13 @@ impl<'a> PowerViaSolver<'a> {
                 }
                 continue;
             }
-            if Some(pi) == ignore_pad_idx || same_named_net(net, &pad.net) {
+            if Some(pi) == ignore_pad_idx {
+                continue;
+            }
+            if same_named_net(net, &pad.net) {
+                if !pad.allows_same_net_via(span_layers, pos, dia, drill, true, &self.board.rules) {
+                    return false;
+                }
                 continue;
             }
             let shares_layer = pad
@@ -1549,10 +1580,24 @@ impl<'a> PowerViaSolver<'a> {
         batch_start: (usize, usize),
     ) -> bool {
         let (batch_via_start, batch_track_start) = batch_start;
-        self.pads[target.pad_idx]
-            .shape
-            .dist_to_circle(cand, max_dia / 2)
-            >= 10_000.0
+        let pad = &self.pads[target.pad_idx];
+        let pad_li = self.cu_layers.iter().position(|l| l == &target.pad_layer);
+        let clears_pad_dam = chain
+            .iter()
+            .filter(|s| pad_li.is_none_or(|li| li >= s.lo && li <= s.hi))
+            .all(|s| {
+                pad.external_smd_mask_dam(
+                    &target.pad_layer,
+                    cand,
+                    s.via_dia_nm,
+                    s.via_drill_nm,
+                    true,
+                    &self.board.rules,
+                )
+                .is_none()
+            });
+        pad.shape.dist_to_circle(cand, max_dia / 2) >= 10_000.0
+            && clears_pad_dam
             && self.point_inside_target_plane(
                 &target.net,
                 &target.pad_layer,
@@ -1717,15 +1762,19 @@ impl<'a> PowerViaSolver<'a> {
             .stub_width_nm
             .unwrap_or_else(|| self.board.net_track_width(&target.net));
 
-        if pofv_enabled && self.try_commit_pofv(target, &chains, false, batch_start, state) {
+        let target_pofv = pofv_enabled && self.pads[target.pad_idx].via_at_smd;
+        if target_pofv && self.try_commit_pofv(target, &chains, false, batch_start, state) {
             return;
         }
         for chain in &chains {
             let max_dia = chain.iter().map(|s| s.via_dia_nm).max().unwrap_or(0);
+            let max_drill = chain.iter().map(|s| s.via_drill_nm).max().unwrap_or(0);
             let cands = radial_candidates(
                 &self.pads[target.pad_idx],
                 target.comp_center,
                 max_dia,
+                max_drill,
+                self.board,
                 self.cfg.max_stub_len_nm,
             );
             for cand in cands {
@@ -1738,7 +1787,7 @@ impl<'a> PowerViaSolver<'a> {
                 }
             }
         }
-        if pofv_enabled && self.try_commit_pofv(target, &chains, true, batch_start, state) {
+        if target_pofv && self.try_commit_pofv(target, &chains, true, batch_start, state) {
             return;
         }
 
@@ -1770,7 +1819,8 @@ impl<'a> PowerViaSolver<'a> {
             };
             (vias, None, drop)
         };
-        if pofv_enabled {
+        let target_pofv = pofv_enabled && self.pads[target.pad_idx].via_at_smd;
+        if target_pofv {
             for chain in chains {
                 let max_dia = chain.iter().map(|s| s.via_dia_nm).max().unwrap_or(0);
                 if self.pofv_candidate_ok(target, chain, max_dia, vias_len, tracks_len, false) {
@@ -1780,10 +1830,13 @@ impl<'a> PowerViaSolver<'a> {
         }
         for chain in chains {
             let max_dia = chain.iter().map(|s| s.via_dia_nm).max().unwrap_or(0);
+            let max_drill = chain.iter().map(|s| s.via_drill_nm).max().unwrap_or(0);
             let cands = radial_candidates(
                 &self.pads[target.pad_idx],
                 target.comp_center,
                 max_dia,
+                max_drill,
+                self.board,
                 self.cfg.max_stub_len_nm,
             );
             for cand in cands {
@@ -1815,7 +1868,7 @@ impl<'a> PowerViaSolver<'a> {
                 }
             }
         }
-        if pofv_enabled {
+        if target_pofv {
             for chain in chains {
                 let max_dia = chain.iter().map(|s| s.via_dia_nm).max().unwrap_or(0);
                 if self.pofv_candidate_ok(target, chain, max_dia, vias_len, tracks_len, true) {
@@ -2152,15 +2205,12 @@ pub(crate) fn solve_power_vias(
     validate_via_spans(&board.rules, &board.net_classes, &cu_layers)?;
     let plane_nets = identify_plane_nets(board, cfg);
     let pads = collect_pads(board, &cu_layers);
-    let pad_bboxes: Vec<BBoxNm> = pads
-        .iter()
-        .map(|p| pad_query_bbox(p.bbox, p.drill_shape.as_ref()))
-        .collect();
+    let pad_bboxes: Vec<BBoxNm> = pads.iter().map(PadItem::via_query_bbox).collect();
     let pad_grid = SpatialGrid::new(pad_bboxes.iter().copied(), 2_000_000);
     let keepouts = collect_keepouts(board);
     let keepout_grid = SpatialGrid::new(keepouts.iter().map(|k| k.bbox), 2_000_000);
     let edge_idx = BoardEdgeIndex::new(board);
-    let max_clr = compute_max_clearance(board, &[]);
+    let max_clr = compute_max_clearance(board, &[]).max(board.rules.smd_mask_dam_reach_nm());
 
     let mut pads_by_pl: Vec<Vec<usize>> = vec![Vec::new(); board.placements.len()];
     for (pi, p) in pads.iter().enumerate() {
@@ -2307,8 +2357,7 @@ pub(crate) fn solve_power_vias(
         cands: Vec::new(),
     };
 
-    let pofv_enabled =
-        cfg.allow_pofv.unwrap_or(solver.board.rules.via_at_smd) && solver.board.rules.via_at_smd;
+    let pofv_enabled = cfg.allow_pofv != Some(false);
     let plane_start = targets.partition_point(|t| t.min_dim_nm >= cfg.thermal_pad_min_dim_nm);
 
     let mut drops = Vec::new();
@@ -2378,10 +2427,13 @@ pub(crate) fn solve_power_vias(
                     break;
                 }
                 let max_dia = chain.iter().map(|s| s.via_dia_nm).max().unwrap_or(0);
+                let max_drill = chain.iter().map(|s| s.via_drill_nm).max().unwrap_or(0);
                 let cands = radial_candidates(
                     &solver.pads[target.pad_idx],
                     target.comp_center,
                     max_dia,
+                    max_drill,
+                    solver.board,
                     cfg.max_stub_len_nm,
                 );
                 for cand in cands {
@@ -2538,6 +2590,7 @@ via_drill_nm = 200000
                 models: Vec::new(),
                 height_nm: None,
                 cpl_offset_nm: None,
+                via_at_smd: None,
                 pin_types: Default::default(),
                 pin_labels: Default::default(),
             },
@@ -2632,6 +2685,7 @@ via_drill_nm = 200000
                 models: Vec::new(),
                 height_nm: None,
                 cpl_offset_nm: None,
+                via_at_smd: None,
                 pin_types: Default::default(),
                 pin_labels: Default::default(),
             },
@@ -2902,6 +2956,7 @@ via_drill_nm = 200000
                 models: Vec::new(),
                 height_nm: None,
                 cpl_offset_nm: None,
+                via_at_smd: None,
                 pin_types: Default::default(),
                 pin_labels: Default::default(),
             },

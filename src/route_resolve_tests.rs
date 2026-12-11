@@ -81,6 +81,7 @@ fn custom_fp(pads: Vec<PadDef>) -> FootprintSpec {
         pin_names: BTreeMap::new(),
         height_nm: None,
         cpl_offset_nm: None,
+        via_at_smd: None,
     }
 }
 
@@ -1888,4 +1889,619 @@ fn issue92_step0_pass2_retries_warning_and_fixes_via_at_smd_error() {
             post.violations
         );
     }
+}
+
+#[test]
+fn issue97_step0_diff_and_spans_reject_rim_clip_mask_dam_and_honor_scoped_via_at_smd() {
+    use crate::drc_scene::collect_pads;
+    use crate::ir::ViaSpanSpec;
+    use crate::route_diff_geom::DiffScene;
+    use crate::route_spans::apply_post_route_via_spans;
+
+    let sot_fp = |via_at_smd: Option<bool>| FootprintSpec::Custom {
+        pads: vec![smd_pad(
+            "1",
+            PadShape::Rect {
+                width: um(600.0),
+                height: um(1000.0),
+            },
+            0.0,
+            &["F.Cu", "F.Mask"],
+            None,
+        )],
+        courtyard: Vec::new(),
+        graphics: Vec::new(),
+        keepouts: Vec::new(),
+        models: Vec::new(),
+        pin_types: Default::default(),
+        pin_names: BTreeMap::new(),
+        height_nm: None,
+        cpl_offset_nm: None,
+        via_at_smd,
+    };
+    let bot_fp = custom_fp(vec![smd_pad(
+        "1",
+        PadShape::Circle {
+            diameter: um(600.0),
+        },
+        0.0,
+        &["B.Cu", "B.Mask"],
+        None,
+    )]);
+
+    // 1. Seed #97 rim-clipping via (x=30.25) and mask-dam via (x=30.28, dam 30 um < 80 um) on SOT pad (edge x=30.15).
+    for (via_x_mm, fp_vas, rules_vas) in [
+        (30.25, None, true),
+        (30.25, Some(false), true),
+        (30.28, Some(false), true),
+        (30.28, None, false),
+    ] {
+        let spec = BoardSpec {
+            name: "issue97_step0".into(),
+            outline: rect_outline(40.0, 20.0),
+            layers: two_layers(),
+            footprints: BTreeMap::from([
+                ("SOT".into(), sot_fp(fp_vas)),
+                ("BOT".into(), bot_fp.clone()),
+            ]),
+            placements: vec![
+                place_mm("U1", "SOT", 29.85, 10.0, "SIG"),
+                place_mm("U2", "BOT", 35.0, 10.0, "SIG"),
+            ],
+            rules: DesignRules {
+                track_width_nm: um(100.0),
+                clearance_nm: um(90.0),
+                via_dia_nm: um(250.0),
+                via_drill_nm: um(150.0),
+                min_annular_ring_nm: um(50.0),
+                mask_expansion_nm: um(25.0),
+                min_mask_bridge_nm: Some(um(80.0)),
+                via_at_smd: rules_vas,
+                ..std_rules(rules_vas)
+            },
+            ..Default::default()
+        };
+        let mut board = BoardIr::from_spec(&spec).unwrap();
+        let vpos = Pt::new(mm(via_x_mm), mm(10.0));
+        board.tracks.push(mk_track(
+            "SIG",
+            "F.Cu",
+            Pt::new(mm(29.85), mm(10.0)),
+            vpos,
+            um(100.0),
+            false,
+        ));
+        board.tracks.push(mk_track(
+            "SIG",
+            "B.Cu",
+            vpos,
+            Pt::new(mm(35.0), mm(10.0)),
+            um(100.0),
+            false,
+        ));
+        board.vias.push(mk_via(
+            "SIG",
+            vpos,
+            um(250.0),
+            um(150.0),
+            "F.Cu",
+            "B.Cu",
+            false,
+        ));
+
+        let cu = board.copper_layer_names();
+        let pads = collect_pads(&board, &cu);
+        assert!(
+            find_host_smd_pad(&board, &pads, 0, Some("U1.1")).is_some(),
+            "find_host_smd_pad must match via at x={via_x_mm}"
+        );
+        assert!(
+            check_board_drc(&board)
+                .violations
+                .iter()
+                .any(|v| v.kind == ViolationKind::ViaAtSmd && v.severity == Severity::Error)
+        );
+        let cfg = RouteOptions::default();
+        run_resolve(&mut board, &cfg, &HashSet::new(), None);
+        let post = check_board_drc(&board);
+        assert!(
+            post.passed
+                && post
+                    .violations
+                    .iter()
+                    .all(|v| v.kind != ViolationKind::ViaAtSmd),
+            "Step 0 must resolve via_x={via_x_mm} fp_vas={fp_vas:?} rules_vas={rules_vas}: {:?}",
+            post.violations
+        );
+    }
+
+    // 2. DiffScene & apply_post_route_via_spans reject rim-clip/mask-dam and honor per-footprint opt-in/out.
+    let spec_gate = BoardSpec {
+        name: "issue97_gates".into(),
+        outline: rect_outline(40.0, 20.0),
+        layers: vec![
+            layer_def("F.Cu", LayerKind::Signal, Some(Side::Top), None),
+            layer_def("In1.Cu", LayerKind::Signal, None, None),
+            layer_def("B.Cu", LayerKind::Signal, Some(Side::Bottom), None),
+        ],
+        footprints: BTreeMap::from([
+            ("SOT_ON".into(), sot_fp(Some(true))),
+            ("SOT_OFF".into(), sot_fp(Some(false))),
+        ]),
+        placements: vec![
+            place_mm("U_ON", "SOT_ON", 29.85, 10.0, "SIG_ON"),
+            place_mm("U_OFF", "SOT_OFF", 10.0, 10.0, "SIG_OFF"),
+        ],
+        rules: DesignRules {
+            track_width_nm: um(100.0),
+            clearance_nm: um(90.0),
+            via_dia_nm: um(250.0),
+            via_drill_nm: um(150.0),
+            min_annular_ring_nm: um(50.0),
+            mask_expansion_nm: um(25.0),
+            min_mask_bridge_nm: Some(um(80.0)),
+            via_at_smd: false,
+            via_spans: vec![ViaSpanSpec {
+                name: "BIG".into(),
+                layers: ("F.Cu".into(), "B.Cu".into()),
+                via_dia_nm: Some(um(300.0)),
+                via_drill_nm: Some(um(180.0)),
+                microvia: false,
+            }],
+            ..std_rules(false)
+        },
+        ..Default::default()
+    };
+    let b_gate = BoardIr::from_spec(&spec_gate).unwrap();
+    let cu3 = b_gate.copper_layer_names();
+    let mut sc = DiffScene::new(&b_gate, &cu3, Vec::new(), Vec::new(), None);
+    // U_ON opts into via_at_smd=true (interior OK), rejects rim-clip (30.25) and mask-dam (30.28), allows 30.33.
+    assert!(sc.single_via_clean(
+        "SIG_ON",
+        Pt::new(mm(29.85), mm(10.0)),
+        um(250.0),
+        um(150.0),
+        (0, 2)
+    ));
+    assert!(!sc.single_via_clean(
+        "SIG_ON",
+        Pt::new(mm(30.25), mm(10.0)),
+        um(250.0),
+        um(150.0),
+        (0, 2)
+    ));
+    assert!(!sc.single_via_clean(
+        "SIG_ON",
+        Pt::new(mm(30.28), mm(10.0)),
+        um(250.0),
+        um(150.0),
+        (0, 2)
+    ));
+    assert!(sc.single_via_clean(
+        "SIG_ON",
+        Pt::new(mm(30.33), mm(10.0)),
+        um(250.0),
+        um(150.0),
+        (0, 2)
+    ));
+    // U_OFF forbids POFV inside pad.
+    assert!(!sc.single_via_clean(
+        "SIG_OFF",
+        Pt::new(mm(10.0), mm(10.0)),
+        um(250.0),
+        um(150.0),
+        (0, 2)
+    ));
+
+    // apply_post_route_via_spans refuses expanding 200/100 via to 300/180 when expansion causes rim-clip or violates opt-out.
+    let mut b_span = b_gate;
+    b_span.tracks.push(mk_track(
+        "SIG_ON",
+        "F.Cu",
+        Pt::new(mm(29.85), mm(10.0)),
+        Pt::new(mm(30.29), mm(10.0)),
+        um(100.0),
+        false,
+    ));
+    b_span.tracks.push(mk_track(
+        "SIG_ON",
+        "B.Cu",
+        Pt::new(mm(30.29), mm(10.0)),
+        Pt::new(mm(35.0), mm(10.0)),
+        um(100.0),
+        false,
+    ));
+    b_span.tracks.push(mk_track(
+        "SIG_OFF",
+        "F.Cu",
+        Pt::new(mm(10.0), mm(10.0)),
+        Pt::new(mm(10.0), mm(10.0)),
+        um(100.0),
+        false,
+    ));
+    b_span.tracks.push(mk_track(
+        "SIG_OFF",
+        "B.Cu",
+        Pt::new(mm(10.0), mm(10.0)),
+        Pt::new(mm(14.0), mm(10.0)),
+        um(100.0),
+        false,
+    ));
+    let v_on = mk_via(
+        "SIG_ON",
+        Pt::new(mm(30.29), mm(10.0)),
+        um(200.0),
+        um(100.0),
+        "F.Cu",
+        "B.Cu",
+        false,
+    );
+    let v_off = mk_via(
+        "SIG_OFF",
+        Pt::new(mm(10.0), mm(10.0)),
+        um(200.0),
+        um(100.0),
+        "F.Cu",
+        "B.Cu",
+        false,
+    );
+    apply_post_route_via_spans(
+        &mut b_span,
+        &HashSet::from(["SIG_ON".into(), "SIG_OFF".into()]),
+        vec![v_on, v_off],
+        false,
+    );
+    assert_eq!(b_span.vias.len(), 2);
+    assert_eq!(b_span.vias[0].diameter, um(200.0));
+    assert_eq!(b_span.vias[1].diameter, um(200.0));
+}
+
+#[test]
+fn issue97_step0_multi_pad_no_ping_pong_and_stale_via_dims() {
+    let sot_fp = |vas: Option<bool>| FootprintSpec::Custom {
+        pads: vec![smd_pad(
+            "1",
+            PadShape::Rect {
+                width: mm(0.60),
+                height: mm(1.00),
+            },
+            0.0,
+            &["F.Cu", "F.Mask"],
+            None,
+        )],
+        courtyard: Vec::new(),
+        graphics: Vec::new(),
+        keepouts: Vec::new(),
+        models: Vec::new(),
+        pin_types: Default::default(),
+        pin_names: BTreeMap::new(),
+        height_nm: None,
+        cpl_offset_nm: None,
+        via_at_smd: vas,
+    };
+    let bot_fp = custom_fp(vec![smd_pad(
+        "1",
+        PadShape::Circle { diameter: mm(0.60) },
+        0.0,
+        &["B.Cu", "B.Mask"],
+        None,
+    )]);
+
+    // Part A: Mixed-via board (no upfront keepout on pad_allows_pofv narrow pads) with two violating pads on BIG converges without ping-pong.
+    let narrow_fp = custom_fp(vec![smd_pad(
+        "1",
+        PadShape::Rect {
+            width: um(480.0),
+            height: um(800.0),
+        },
+        0.0,
+        &["F.Cu", "F.Mask"],
+        None,
+    )]);
+    let spec_multi = BoardSpec {
+        name: "issue97_step0_multipad".into(),
+        outline: rect_outline(40.0, 20.0),
+        layers: two_layers(),
+        footprints: BTreeMap::from([
+            ("PAD480".into(), narrow_fp),
+            ("PAD300".into(), sot_fp(None)),
+            ("BOT".into(), bot_fp.clone()),
+        ]),
+        placements: vec![
+            place_mm("U1", "PAD480", 8.0, 10.0, "BIG"),
+            place_mm("U2", "PAD480", 22.0, 10.0, "BIG"),
+            place_mm("U3", "BOT", 15.0, 10.0, "BIG"),
+            place_mm("S1", "PAD300", 8.0, 4.0, "SMALL"),
+            place_mm("S2", "BOT", 22.0, 4.0, "SMALL"),
+        ],
+        keepouts: vec![
+            Keepout {
+                kind: KeepoutKind::Track,
+                layers: vec!["F.Cu".into()],
+                poly: rect_poly(12.0, 7.0, 18.0, 14.0),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::Via,
+                layers: vec!["F.Cu".into(), "B.Cu".into()],
+                poly: rect_poly(13.5, 8.0, 16.5, 12.0),
+                max_height_nm: None,
+            },
+        ],
+        net_classes: BTreeMap::from([(
+            "BigClass".into(),
+            crate::ir::NetClass {
+                name: "BigClass".into(),
+                track_width_nm: um(120.0),
+                clearance_nm: um(90.0),
+                via_dia_nm: um(500.0),
+                via_drill_nm: um(250.0),
+                diff_pair_width_nm: None,
+                diff_pair_gap_nm: None,
+                via_layers: None,
+                max_current_ma: None,
+                max_temp_rise_c: None,
+                voltage_v: None,
+                min_voltage_v: None,
+            },
+        )]),
+        nets: BTreeMap::from([(
+            "BIG".into(),
+            NetDef {
+                class: "BigClass".into(),
+                ..Default::default()
+            },
+        )]),
+        rules: DesignRules {
+            track_width_nm: um(100.0),
+            clearance_nm: um(90.0),
+            via_dia_nm: um(200.0),
+            via_drill_nm: um(100.0),
+            min_annular_ring_nm: um(50.0),
+            mask_expansion_nm: um(25.0),
+            via_at_smd: true,
+            ..std_rules(true)
+        },
+        ..Default::default()
+    };
+    let mut b_multi = BoardIr::from_spec(&spec_multi).unwrap();
+    // Seed POFV vias inside both U1 and U2 (500 um dia overhangs 480 um NSMD pad by 10 um, causing 2 ViaAtSmd violations on BIG).
+    let v1 = Pt::new(mm(8.0), mm(10.0));
+    let v2 = Pt::new(mm(22.0), mm(10.0));
+    b_multi.tracks.push(mk_track(
+        "BIG",
+        "B.Cu",
+        v1,
+        Pt::new(mm(15.0), mm(10.0)),
+        um(120.0),
+        false,
+    ));
+    b_multi.tracks.push(mk_track(
+        "BIG",
+        "B.Cu",
+        v2,
+        Pt::new(mm(15.0), mm(10.0)),
+        um(120.0),
+        false,
+    ));
+    b_multi.tracks.push(mk_track(
+        "SMALL",
+        "F.Cu",
+        Pt::new(mm(8.0), mm(4.0)),
+        Pt::new(mm(15.0), mm(4.0)),
+        um(100.0),
+        true,
+    ));
+    b_multi.tracks.push(mk_track(
+        "SMALL",
+        "B.Cu",
+        Pt::new(mm(15.0), mm(4.0)),
+        Pt::new(mm(22.0), mm(4.0)),
+        um(100.0),
+        true,
+    ));
+    b_multi.vias.push(mk_via(
+        "SMALL",
+        Pt::new(mm(15.0), mm(4.0)),
+        um(200.0),
+        um(100.0),
+        "F.Cu",
+        "B.Cu",
+        true,
+    ));
+    b_multi.vias.push(mk_via(
+        "BIG",
+        v1,
+        um(500.0),
+        um(250.0),
+        "F.Cu",
+        "B.Cu",
+        false,
+    ));
+    b_multi.vias.push(mk_via(
+        "BIG",
+        v2,
+        um(500.0),
+        um(250.0),
+        "F.Cu",
+        "B.Cu",
+        false,
+    ));
+    let pre_multi = check_board_drc(&b_multi);
+    assert_eq!(
+        pre_multi
+            .violations
+            .iter()
+            .filter(|v| v.kind == ViolationKind::ViaAtSmd)
+            .count(),
+        2
+    );
+    let cfg = RouteOptions::default();
+    run_resolve(&mut b_multi, &cfg, &HashSet::new(), None);
+    let post_multi = check_board_drc(&b_multi);
+    assert!(
+        post_multi.passed
+            && post_multi
+                .violations
+                .iter()
+                .all(|v| v.kind != ViolationKind::ViaAtSmd),
+        "multi-pad Step 0 must resolve both pads without ping-pong: {:?}",
+        post_multi.violations
+    );
+
+    // Part B: Stale oversized 500/200 via on narrow 240 um pad (no upfront keepout on mixed-via board) sizes BlockPadVias for routed 250/150.
+    let narrow240_fp = custom_fp(vec![smd_pad(
+        "1",
+        PadShape::Rect {
+            width: um(240.0),
+            height: um(1000.0),
+        },
+        0.0,
+        &["F.Cu", "F.Mask"],
+        None,
+    )]);
+    let spec_stale = BoardSpec {
+        name: "issue97_step0_stale_dims".into(),
+        outline: rect_outline(40.0, 20.0),
+        layers: two_layers(),
+        footprints: BTreeMap::from([
+            ("NARROW240".into(), narrow240_fp),
+            ("SOT".into(), sot_fp(None)),
+            ("BOT".into(), bot_fp),
+        ]),
+        placements: vec![
+            place_mm("U1", "NARROW240", 10.0, 10.0, "SIG"),
+            place_mm("U2", "BOT", 18.0, 10.0, "SIG"),
+            place_mm("B1", "SOT", 10.0, 4.0, "BIG"),
+            place_mm("B2", "BOT", 18.0, 4.0, "BIG"),
+        ],
+        keepouts: vec![
+            Keepout {
+                kind: KeepoutKind::Track,
+                layers: vec!["F.Cu".into()],
+                poly: rect_poly(12.0, 7.0, 15.0, 13.0),
+                max_height_nm: None,
+            },
+            Keepout {
+                kind: KeepoutKind::Via,
+                layers: vec!["F.Cu".into(), "B.Cu".into()],
+                poly: rect_poly(11.1, 7.0, 19.0, 13.0),
+                max_height_nm: None,
+            },
+        ],
+        net_classes: BTreeMap::from([(
+            "BigClass".into(),
+            crate::ir::NetClass {
+                name: "BigClass".into(),
+                track_width_nm: um(120.0),
+                clearance_nm: um(90.0),
+                via_dia_nm: um(600.0),
+                via_drill_nm: um(300.0),
+                diff_pair_width_nm: None,
+                diff_pair_gap_nm: None,
+                via_layers: None,
+                max_current_ma: None,
+                max_temp_rise_c: None,
+                voltage_v: None,
+                min_voltage_v: None,
+            },
+        )]),
+        nets: BTreeMap::from([(
+            "BIG".into(),
+            NetDef {
+                class: "BigClass".into(),
+                ..Default::default()
+            },
+        )]),
+        rules: DesignRules {
+            track_width_nm: um(100.0),
+            clearance_nm: um(90.0),
+            via_dia_nm: um(250.0),
+            via_drill_nm: um(150.0),
+            min_annular_ring_nm: um(50.0),
+            mask_expansion_nm: um(25.0),
+            min_mask_bridge_nm: Some(um(160.0)),
+            via_at_smd: true,
+            ..std_rules(true)
+        },
+        ..Default::default()
+    };
+    let mut b_stale = BoardIr::from_spec(&spec_stale).unwrap();
+    // Stale 500/200 via at x=10.38 clears 240 um pad copper (edge 10.12, +10 um) but dam is 135 um < 160 um.
+    let v_stale = Pt::new(mm(10.38), mm(10.0));
+    b_stale.tracks.push(mk_track(
+        "SIG",
+        "F.Cu",
+        Pt::new(mm(10.0), mm(10.0)),
+        v_stale,
+        um(100.0),
+        false,
+    ));
+    b_stale.tracks.push(mk_track(
+        "SIG",
+        "B.Cu",
+        v_stale,
+        Pt::new(mm(18.0), mm(10.0)),
+        um(100.0),
+        false,
+    ));
+    b_stale.tracks.push(mk_track(
+        "BIG",
+        "F.Cu",
+        Pt::new(mm(10.0), mm(4.0)),
+        Pt::new(mm(14.0), mm(4.0)),
+        um(120.0),
+        true,
+    ));
+    b_stale.tracks.push(mk_track(
+        "BIG",
+        "B.Cu",
+        Pt::new(mm(14.0), mm(4.0)),
+        Pt::new(mm(18.0), mm(4.0)),
+        um(120.0),
+        true,
+    ));
+    b_stale.vias.push(mk_via(
+        "BIG",
+        Pt::new(mm(14.0), mm(4.0)),
+        um(600.0),
+        um(300.0),
+        "F.Cu",
+        "B.Cu",
+        true,
+    ));
+    b_stale.vias.push(mk_via(
+        "SIG",
+        v_stale,
+        um(500.0),
+        um(200.0),
+        "F.Cu",
+        "B.Cu",
+        false,
+    ));
+    assert!(
+        check_board_drc(&b_stale)
+            .violations
+            .iter()
+            .any(|v| v.kind == ViolationKind::ViaAtSmd && v.severity == Severity::Error)
+    );
+    run_resolve(&mut b_stale, &cfg, &HashSet::new(), None);
+    let post_stale = check_board_drc(&b_stale);
+    assert!(
+        post_stale.passed
+            && post_stale
+                .violations
+                .iter()
+                .all(|v| v.kind != ViolationKind::ViaAtSmd),
+        "stale oversized via Step 0 must converge to DRC-clean routed via: {:?}",
+        post_stale.violations
+    );
+    assert!(
+        b_stale
+            .vias
+            .iter()
+            .any(|v| v.net == "SIG" && v.diameter == um(250.0) && v.drill == um(150.0)),
+        "expected rerouted 250/150 via on SIG: {:?}",
+        b_stale.vias
+    );
 }

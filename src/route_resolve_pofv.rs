@@ -28,15 +28,25 @@ pub(crate) fn find_host_smd_pad<'a>(
     preferred_label: Option<&str>,
 ) -> Option<&'a PadItem> {
     let via = board.vias.get(via_idx)?;
-    let drill_r = via.drill / 2;
+    let via_r = via.diameter / 2;
     let matches_via = |pad: &&PadItem| {
         pad.kind == PadKind::Smd
             && same_named_net(&pad.net, &via.net)
-            && pad
-                .layers
-                .iter()
-                .any(|l| via.touches_layer(l, &board.layers))
-            && (pad.shape.contains_pt(via.pos) || pad.shape.dist_to_circle(via.pos, drill_r) <= 1.0)
+            && pad.layers.iter().any(|l| {
+                via.touches_layer(l, &board.layers)
+                    && (pad.shape.contains_pt(via.pos)
+                        || pad.shape.dist_to_circle(via.pos, via_r) <= 1.0
+                        || pad
+                            .external_smd_mask_dam(
+                                l,
+                                via.pos,
+                                via.diameter,
+                                via.drill,
+                                via.tented,
+                                &board.rules,
+                            )
+                            .is_some())
+            })
     };
     if let Some(lbl) = preferred_label
         && let Some(pad) = pads.iter().find(|p| p.label == lbl && matches_via(p))
