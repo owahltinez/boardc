@@ -395,6 +395,7 @@ fn unrouted_non_target_nets(
 #[derive(Serialize)]
 struct SilkFabKey {
     auto_refdes: AutoRefdes,
+    refdes_height_nm: Nm,
     refdes_stroke_nm: Nm,
 }
 
@@ -839,6 +840,7 @@ pub fn compile_board(mut board: BoardIr, cfg: &BuildOptions) -> Result<BuildRepo
         filled_teardrops: &board.filled_teardrops,
         fab: stitch_needs_fab.then_some(SilkFabKey {
             auto_refdes: board.fab.auto_refdes,
+            refdes_height_nm: board.fab.refdes_height_nm,
             refdes_stroke_nm: board.fab.refdes_stroke_nm,
         }),
         graphics: stitch_needs_graphics.then_some(board.graphics.as_slice()),
@@ -918,7 +920,9 @@ pub fn compile_board(mut board: BoardIr, cfg: &BuildOptions) -> Result<BuildRepo
     // 6. DRC (exact continuous DRC + spatial hotspot clustering).
     let fab_drc_active = board.rules.silk_to_mask_nm.is_some()
         || board.rules.silk_to_edge_nm.is_some()
-        || board.rules.silk_to_silk_nm.is_some();
+        || board.rules.silk_to_silk_nm.is_some()
+        || board.rules.min_silk_text_height_nm.is_some()
+        || board.rules.min_silk_stroke_nm.is_some();
     let graphics_drc_active = fab_drc_active || board.rules.min_mask_bridge_nm.is_some();
     let drc_key = content_hash_hex(&DrcKeyInput {
         schema: CACHE_SCHEMA,
@@ -928,6 +932,7 @@ pub fn compile_board(mut board: BoardIr, cfg: &BuildOptions) -> Result<BuildRepo
         stackup: &board.stackup,
         fab: fab_drc_active.then_some(SilkFabKey {
             auto_refdes: board.fab.auto_refdes,
+            refdes_height_nm: board.fab.refdes_height_nm,
             refdes_stroke_nm: board.fab.refdes_stroke_nm,
         }),
         graphics: graphics_drc_active.then_some(board.graphics.as_slice()),

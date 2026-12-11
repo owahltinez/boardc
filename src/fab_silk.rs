@@ -39,6 +39,8 @@ pub(crate) enum SilkElement<'a> {
         pl_idx: usize,
         refdes: &'a str,
         segs: Vec<(Pt, Pt)>,
+        center: Pt,
+        height_nm: Nm,
         stroke_nm: Nm,
     },
 }
@@ -81,12 +83,20 @@ pub(crate) fn for_each_silk_element<'a>(
                     radius: PIN1_DOT_RADIUS_NM,
                 });
             }
-            let segs = refdes_world_segments(fp, pl, fab.auto_refdes, fab.refdes_stroke_nm);
+            let (segs, center) = refdes_world_geometry(
+                fp,
+                pl,
+                fab.auto_refdes,
+                fab.refdes_height_nm,
+                fab.refdes_stroke_nm,
+            );
             if !segs.is_empty() {
                 visit(SilkElement::Refdes {
                     pl_idx,
                     refdes: &pl.refdes,
                     segs,
+                    center,
+                    height_nm: fab.refdes_height_nm,
                     stroke_nm: fab.refdes_stroke_nm,
                 });
             }
@@ -257,14 +267,15 @@ fn needs_upright_flip(rot_deg: f64, side: Side) -> bool {
     view_rot > 90.0 + 1e-6 && view_rot <= 270.0 + 1e-6
 }
 
-pub(crate) fn refdes_world_segments(
+fn refdes_world_geometry(
     fp: &FootprintDef,
     pl: &Placement,
     mode: AutoRefdes,
+    height_nm: Nm,
     stroke_nm: Nm,
-) -> Vec<(Pt, Pt)> {
+) -> (Vec<(Pt, Pt)>, Pt) {
     if mode == AutoRefdes::Off || pl.refdes.is_empty() {
-        return Vec::new();
+        return (Vec::new(), pl.pos);
     }
     let b = placement_local_bbox(fp);
     let mut silk_shapes = Vec::new();
@@ -274,8 +285,8 @@ pub(crate) fn refdes_world_segments(
         }
     }
     let own_silk_max_y = silk_shapes.iter().map(|s| s.bbox().max_y).max();
-    let center_y = (b.max_y + 450_000).max(own_silk_max_y.map_or(i64::MIN, |sy| {
-        sy + 200_000 + 350_000 + stroke_nm.max(10_000) / 2
+    let center_y = (b.max_y + 100_000 + height_nm / 2).max(own_silk_max_y.map_or(i64::MIN, |sy| {
+        sy + 200_000 + height_nm / 2 + stroke_nm.max(10_000) / 2
     }));
     let local_center = Pt::new((b.min_x + b.max_x) / 2, center_y);
     let world_center = local_to_board(local_center, pl.pos.x, pl.pos.y, pl.rot_deg, pl.side);
@@ -284,7 +295,7 @@ pub(crate) fn refdes_world_segments(
     } else {
         pl.rot_deg
     };
-    text_stroke_segments(&pl.refdes, Pt::new(0, 0), 700_000, 0.0, false)
+    let segs = text_stroke_segments(&pl.refdes, Pt::new(0, 0), height_nm, 0.0, false)
         .into_iter()
         .map(|(a, b)| {
             (
@@ -292,7 +303,18 @@ pub(crate) fn refdes_world_segments(
                 local_to_board(b, world_center.x, world_center.y, eff_rot, pl.side),
             )
         })
-        .collect()
+        .collect();
+    (segs, world_center)
+}
+
+pub(crate) fn refdes_world_segments(
+    fp: &FootprintDef,
+    pl: &Placement,
+    mode: AutoRefdes,
+    height_nm: Nm,
+    stroke_nm: Nm,
+) -> Vec<(Pt, Pt)> {
+    refdes_world_geometry(fp, pl, mode, height_nm, stroke_nm).0
 }
 
 fn point_hits_mask(

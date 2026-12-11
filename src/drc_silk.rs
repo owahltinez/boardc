@@ -4,8 +4,8 @@ use crate::drc::{Severity, Violation, ViolationKind};
 use crate::drc_mask::{MaskOpening, MaskOwner};
 use crate::drc_scene::{BoardEdgeIndex, ClearanceHit, push_clearance_violation};
 use crate::fab_silk::{SilkElement, for_each_silk_element, push_graphic_mask_shapes};
-use crate::geom::{EPS_NM, GridQueryScratch, SpatialGrid};
-use crate::ir::{BBoxNm, BoardIr, Graphic, Nm, Pt, Side};
+use crate::geom::{EPS_NM, GridQueryScratch, SpatialGrid, local_to_board};
+use crate::ir::{BBoxNm, BoardIr, Graphic, Nm, Placement, Pt, Side};
 use crate::poly_index::{IndexedRing, indexed_shape_edge_clearance};
 use crate::shapes::ResolvedShape;
 
@@ -43,32 +43,27 @@ fn push_silk_item(
     });
 }
 
-fn collect_silk_items(board: &BoardIr, side: Side) -> Vec<SilkItem> {
-    let mut items = Vec::new();
-    for_each_silk_element(board, side, &board.fab, |elem| match elem {
+fn silk_graphic_label(pl: Option<(usize, &Placement)>, idx: usize) -> String {
+    match pl {
+        Some((_, pl)) => format!("{}.silk#{idx}", pl.refdes),
+        None => format!("silk#{idx}"),
+    }
+}
+
+fn push_silk_element(items: &mut Vec<SilkItem>, elem: SilkElement<'_>) {
+    match elem {
         SilkElement::Graphic { pl, idx, graphic } => {
             let mut shapes = Vec::new();
             push_graphic_mask_shapes(graphic, pl.map(|(_, p)| p), &mut shapes);
             let is_text = matches!(graphic, Graphic::Text { .. });
-            let (label, owner) = match pl {
-                Some((pi, pl)) => (
-                    format!("{}.silk#{idx}", pl.refdes),
-                    if is_text {
-                        SilkOwner::FootprintText(pi, idx)
-                    } else {
-                        SilkOwner::FootprintArt(pi)
-                    },
-                ),
-                None => (
-                    format!("silk#{idx}"),
-                    if is_text {
-                        SilkOwner::BoardText(idx)
-                    } else {
-                        SilkOwner::BoardArt
-                    },
-                ),
+            let label = silk_graphic_label(pl, idx);
+            let owner = match pl {
+                Some((pi, _)) if is_text => SilkOwner::FootprintText(pi, idx),
+                Some((pi, _)) => SilkOwner::FootprintArt(pi),
+                None if is_text => SilkOwner::BoardText(idx),
+                None => SilkOwner::BoardArt,
             };
-            push_silk_item(&mut items, label, owner, shapes);
+            push_silk_item(items, label, owner, shapes);
         }
         SilkElement::Pin1Dot {
             pl_idx,
@@ -77,7 +72,7 @@ fn collect_silk_items(board: &BoardIr, side: Side) -> Vec<SilkItem> {
             radius,
         } => {
             push_silk_item(
-                &mut items,
+                items,
                 format!("{refdes}.pin1_dot"),
                 SilkOwner::Pin1Dot(pl_idx),
                 vec![ResolvedShape::Circle { center, radius }],
@@ -88,6 +83,7 @@ fn collect_silk_items(board: &BoardIr, side: Side) -> Vec<SilkItem> {
             refdes,
             segs,
             stroke_nm,
+            ..
         } => {
             let ref_r = stroke_nm.max(10_000) / 2;
             let shapes = segs
@@ -99,18 +95,98 @@ fn collect_silk_items(board: &BoardIr, side: Side) -> Vec<SilkItem> {
                 })
                 .collect();
             push_silk_item(
-                &mut items,
+                items,
                 format!("{refdes}.refdes"),
                 SilkOwner::Refdes(pl_idx),
                 shapes,
             );
         }
-    });
-    items
+    }
+}
+
+fn check_silk_element_size(
+    elem: &SilkElement<'_>,
+    silk_layer: &str,
+    text_h_req: Option<Nm>,
+    stroke_req: Option<Nm>,
+    out: &mut Vec<Violation>,
+) {
+    let (height_nm, stroke_nm) = match elem {
+        SilkElement::Graphic {
+            graphic:
+                Graphic::Text {
+                    text,
+                    height_nm,
+                    stroke_nm,
+                    ..
+                },
+            ..
+        } if !text.trim().is_empty() => (*height_nm, *stroke_nm),
+        SilkElement::Refdes {
+            height_nm,
+            stroke_nm,
+            ..
+        } => (*height_nm, *stroke_nm),
+        _ => return,
+    };
+    let fail_h = text_h_req.filter(|&req| height_nm < req);
+    let fail_s = stroke_req.filter(|&req| stroke_nm < req);
+    if fail_h.is_none() && fail_s.is_none() {
+        return;
+    }
+    let (label, pos_nm) = match elem {
+        SilkElement::Graphic {
+            pl,
+            idx,
+            graphic: Graphic::Text { pos, .. },
+        } => {
+            let world_pos = match pl {
+                Some((_, p)) => local_to_board(*pos, p.pos.x, p.pos.y, p.rot_deg, p.side),
+                None => *pos,
+            };
+            (silk_graphic_label(*pl, *idx), world_pos)
+        }
+        SilkElement::Refdes { refdes, center, .. } => (format!("{refdes}.refdes"), *center),
+        _ => return,
+    };
+    for (kind, what, measured_nm, req) in [
+        (
+            ViolationKind::SilkTextHeight,
+            "silk text height",
+            height_nm,
+            fail_h,
+        ),
+        (
+            ViolationKind::SilkStrokeWidth,
+            "silk text stroke width",
+            stroke_nm,
+            fail_s,
+        ),
+    ] {
+        if let Some(required_nm) = req {
+            out.push(Violation {
+                kind,
+                severity: Severity::Error,
+                layer: silk_layer.to_string(),
+                pos_nm,
+                measured_nm,
+                required_nm,
+                message: format!("{label} {what} {measured_nm} nm < min {required_nm} nm"),
+                item_a: label.clone(),
+                item_b: None,
+                net_a: String::new(),
+                net_b: String::new(),
+            });
+        }
+    }
 }
 
 pub(crate) fn collect_silk_shapes(board: &BoardIr, side: Side) -> Vec<(ResolvedShape, BBoxNm)> {
-    collect_silk_items(board, side)
+    let mut items = Vec::new();
+    for_each_silk_element(board, side, &board.fab, |elem| {
+        push_silk_element(&mut items, elem);
+    });
+    items
         .into_iter()
         .flat_map(|item| {
             item.shapes.into_iter().map(|s| {
@@ -292,19 +368,29 @@ pub(crate) fn check_silkscreen(
     let mask_req = board.rules.silk_to_mask_nm.filter(|&v| v >= 0);
     let edge_req = board.rules.silk_to_edge_nm.filter(|&v| v >= 0);
     let silk_req = board.rules.silk_to_silk_nm.filter(|&v| v >= 0);
-    if (mask_req.is_none() || shared_openings.is_none())
-        && (edge_req.is_none() || edge_idx.is_none())
-        && silk_req.is_none()
-    {
+    let text_h_req = board.rules.min_silk_text_height_nm.filter(|&v| v >= 0);
+    let stroke_req = board.rules.min_silk_stroke_nm.filter(|&v| v >= 0);
+    let needs_geom = (mask_req.is_some() && shared_openings.is_some())
+        || (edge_req.is_some() && edge_idx.is_some())
+        || silk_req.is_some();
+    if !needs_geom && text_h_req.is_none() && stroke_req.is_none() {
         return;
     }
 
     for side in [Side::Top, Side::Bottom] {
-        let silk_items = collect_silk_items(board, side);
-        if silk_items.is_empty() {
+        let silk_layer = side.silk_layer();
+        let mut silk_items = Vec::new();
+        for_each_silk_element(board, side, &board.fab, |elem| {
+            if text_h_req.is_some() || stroke_req.is_some() {
+                check_silk_element_size(&elem, silk_layer, text_h_req, stroke_req, out);
+            }
+            if needs_geom {
+                push_silk_element(&mut silk_items, elem);
+            }
+        });
+        if !needs_geom || silk_items.is_empty() {
             continue;
         }
-        let silk_layer = side.silk_layer();
         if let (Some(req), Some((top, bot))) = (mask_req, shared_openings) {
             let openings = match side {
                 Side::Top => top,

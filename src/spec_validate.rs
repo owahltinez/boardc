@@ -435,6 +435,8 @@ pub(crate) fn validate_optional_rule_clearances(rules: &DesignRules) -> Result<(
         ("silk_to_mask_nm", rules.silk_to_mask_nm),
         ("silk_to_edge_nm", rules.silk_to_edge_nm),
         ("silk_to_silk_nm", rules.silk_to_silk_nm),
+        ("min_silk_text_height_nm", rules.min_silk_text_height_nm),
+        ("min_silk_stroke_nm", rules.min_silk_stroke_nm),
     ] {
         if val.is_some_and(|v| v < 0) {
             return Err(format!("design rules {name} must be >= 0"));

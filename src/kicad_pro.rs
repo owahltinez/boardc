@@ -11,8 +11,13 @@ fn json_mm(val: &Value, key: &str) -> Option<Nm> {
         .map(mm)
 }
 
-fn json_opt_mm_under_sev(val: &Value, key: &str, sev: Option<&str>) -> Option<Nm> {
-    if sev == Some("ignore") {
+fn json_opt_mm_under_sev(
+    val: &Value,
+    key: &str,
+    sev: Option<&str>,
+    error_only: bool,
+) -> Option<Nm> {
+    if (error_only && sev != Some("error")) || sev == Some("ignore") {
         return None;
     }
     let v = val.get(key).and_then(Value::as_f64)?;
@@ -35,24 +40,13 @@ pub(crate) fn parse_kicad_pro(
         serde_json::from_str(src).map_err(|e| format!("failed to parse .kicad_pro JSON: {e}"))?;
     let mut has_min_via_dia = false;
     let mut has_min_via_drill = false;
-    let rule_sevs = root
-        .get("board")
-        .and_then(|b| b.get("design_settings"))
-        .and_then(|d| d.get("rule_severities"));
-    let mask_bridge_sev = rule_sevs
-        .and_then(|s| s.get("solder_mask_bridge"))
-        .and_then(Value::as_str);
-    let silk_overlap_sev = rule_sevs
-        .and_then(|s| s.get("silk_overlap"))
-        .and_then(Value::as_str);
-    if matches!(silk_overlap_sev, Some("error" | "warning")) {
+    let design_settings = root.get("board").and_then(|b| b.get("design_settings"));
+    let rule_sevs = design_settings.and_then(|d| d.get("rule_severities"));
+    let sev = |key: &str| rule_sevs.and_then(|s| s.get(key)).and_then(Value::as_str);
+    if matches!(sev("silk_overlap"), Some("error" | "warning")) {
         rules.silk_to_silk_nm = Some(0);
     }
-    if let Some(r) = root
-        .get("board")
-        .and_then(|b| b.get("design_settings"))
-        .and_then(|d| d.get("rules"))
-    {
+    if let Some(r) = design_settings.and_then(|d| d.get("rules")) {
         for (key, dst) in [
             ("min_track_width", &mut rules.track_width_nm),
             ("min_clearance", &mut rules.clearance_nm),
@@ -76,13 +70,35 @@ pub(crate) fn parse_kicad_pro(
         if let Some(v) = json_mm(r, "min_hole_clearance") {
             rules.hole_clearance_nm = Some(v);
         }
-        if let Some(v) =
-            json_opt_mm_under_sev(r, "solder_mask_to_copper_clearance", mask_bridge_sev)
-        {
-            rules.mask_to_copper_nm = Some(v);
-        }
-        if let Some(v) = json_opt_mm_under_sev(r, "solder_mask_min_width", mask_bridge_sev) {
-            rules.min_mask_bridge_nm = Some(v);
+        for (key, sev_key, error_only, dst) in [
+            (
+                "solder_mask_to_copper_clearance",
+                "solder_mask_bridge",
+                false,
+                &mut rules.mask_to_copper_nm,
+            ),
+            (
+                "solder_mask_min_width",
+                "solder_mask_bridge",
+                false,
+                &mut rules.min_mask_bridge_nm,
+            ),
+            (
+                "min_text_height",
+                "text_height",
+                true,
+                &mut rules.min_silk_text_height_nm,
+            ),
+            (
+                "min_text_thickness",
+                "text_thickness",
+                true,
+                &mut rules.min_silk_stroke_nm,
+            ),
+        ] {
+            if let Some(v) = json_opt_mm_under_sev(r, key, sev(sev_key), error_only) {
+                *dst = Some(v);
+            }
         }
     }
     if let Some(ns) = root.get("net_settings") {

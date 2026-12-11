@@ -693,12 +693,17 @@ pub fn render_kicad_pro(board: &BoardIr) -> String {
             );
         }
     }
-    if let Some(v) = r.min_mask_bridge_nm {
-        rules_obj.insert("solder_mask_min_width".into(), json!(nm_to_mm(v)));
+    for (key, val) in [
+        ("solder_mask_min_width", r.min_mask_bridge_nm),
+        ("solder_mask_to_copper_clearance", r.mask_to_copper_nm),
+        ("min_text_height", r.min_silk_text_height_nm),
+        ("min_text_thickness", r.min_silk_stroke_nm),
+    ] {
+        if let Some(v) = val {
+            rules_obj.insert(key.into(), json!(nm_to_mm(v)));
+        }
     }
-    if let Some(v) = r.mask_to_copper_nm {
-        rules_obj.insert("solder_mask_to_copper_clearance".into(), json!(nm_to_mm(v)));
-    }
+    let sev = |on: bool| if on { "error" } else { "ignore" };
     let doc = json!({
         "meta": { "filename": format!("{}.kicad_pro", board.name), "version": 1 },
         "board": {
@@ -715,8 +720,10 @@ pub fn render_kicad_pro(board: &BoardIr) -> String {
                     "keepout": "error",
                     "rule_area": "error",
                     "shorting_items": "error",
-                    "silk_overlap": if r.silk_to_silk_nm.is_some() { "error" } else { "ignore" },
-                    "solder_mask_bridge": if r.mask_to_copper_nm.is_some() || r.min_mask_bridge_nm.is_some() { "error" } else { "ignore" },
+                    "silk_overlap": sev(r.silk_to_silk_nm.is_some()),
+                    "solder_mask_bridge": sev(r.mask_to_copper_nm.is_some() || r.min_mask_bridge_nm.is_some()),
+                    "text_height": sev(r.min_silk_text_height_nm.is_some()),
+                    "text_thickness": sev(r.min_silk_stroke_nm.is_some()),
                     "track_dangling": "error",
                     "track_width": "error",
                     "tracks_crossing": "error",

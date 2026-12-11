@@ -46,6 +46,8 @@ pub enum ViolationKind {
     SilkOverCopper,
     SilkEdgeClearance,
     SilkOverlap,
+    SilkTextHeight,
+    SilkStrokeWidth,
     Keepout,
     HeightClearance,
     ViaAtSmd,

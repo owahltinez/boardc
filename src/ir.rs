@@ -315,6 +315,16 @@ impl Stackup {
 
 pub const MIN_REFDES_STROKE_NM: Nm = 10_000;
 pub const DEFAULT_REFDES_STROKE_NM: Nm = 120_000;
+pub const MIN_REFDES_HEIGHT_NM: Nm = 100_000;
+pub const DEFAULT_REFDES_HEIGHT_NM: Nm = 700_000;
+
+fn default_refdes_height_nm() -> Nm {
+    DEFAULT_REFDES_HEIGHT_NM
+}
+
+fn is_default_refdes_height(v: &Nm) -> bool {
+    *v == DEFAULT_REFDES_HEIGHT_NM
+}
 
 /// Mode controlling auto-generated component refdes text in silkscreen output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
@@ -443,6 +453,11 @@ pub struct CplColumnSpec {
 pub struct FabConfig {
     pub auto_refdes: AutoRefdes,
     pub refdes_stroke_nm: Nm,
+    #[serde(
+        default = "default_refdes_height_nm",
+        skip_serializing_if = "is_default_refdes_height"
+    )]
+    pub refdes_height_nm: Nm,
     #[serde(default, skip_serializing_if = "AssemblyPreset::is_default")]
     pub bom_preset: AssemblyPreset,
     #[serde(default, skip_serializing_if = "AssemblyPreset::is_default")]
@@ -464,6 +479,7 @@ impl Default for FabConfig {
         Self {
             auto_refdes: AutoRefdes::default(),
             refdes_stroke_nm: DEFAULT_REFDES_STROKE_NM,
+            refdes_height_nm: DEFAULT_REFDES_HEIGHT_NM,
             bom_preset: AssemblyPreset::default(),
             cpl_preset: AssemblyPreset::default(),
             bom_columns: Vec::new(),
@@ -485,6 +501,12 @@ impl FabConfig {
             return Err(format!(
                 "fab.refdes_stroke_nm ({}) must be >= {MIN_REFDES_STROKE_NM}",
                 self.refdes_stroke_nm
+            ));
+        }
+        if self.refdes_height_nm < MIN_REFDES_HEIGHT_NM {
+            return Err(format!(
+                "fab.refdes_height_nm ({}) must be >= {MIN_REFDES_HEIGHT_NM}",
+                self.refdes_height_nm
             ));
         }
         for (idx, col) in self.bom_columns.iter().enumerate() {
@@ -1204,6 +1226,10 @@ pub struct DesignRules {
     pub silk_to_edge_nm: Option<Nm>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub silk_to_silk_nm: Option<Nm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_silk_text_height_nm: Option<Nm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_silk_stroke_nm: Option<Nm>,
     pub paste_margin_nm: Nm,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_top_height_nm: Option<Nm>,
@@ -1237,6 +1263,8 @@ impl Default for DesignRules {
             silk_to_mask_nm: None,
             silk_to_edge_nm: None,
             silk_to_silk_nm: None,
+            min_silk_text_height_nm: None,
+            min_silk_stroke_nm: None,
             paste_margin_nm: 0,
             max_top_height_nm: None,
             max_bottom_height_nm: None,

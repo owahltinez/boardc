@@ -159,6 +159,7 @@ pub(crate) fn resolve_fab_config(board: &BoardIr, cfg: &FabOptions) -> FabConfig
     FabConfig {
         auto_refdes: cfg.auto_refdes.unwrap_or(board.fab.auto_refdes),
         refdes_stroke_nm: cfg.refdes_stroke_nm.unwrap_or(board.fab.refdes_stroke_nm),
+        refdes_height_nm: board.fab.refdes_height_nm,
         bom_preset: cfg.bom_preset.unwrap_or(board.fab.bom_preset),
         cpl_preset: cfg.cpl_preset.unwrap_or(board.fab.cpl_preset),
         bom_columns,

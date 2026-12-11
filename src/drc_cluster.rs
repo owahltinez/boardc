@@ -114,6 +114,24 @@ fn build_action_hint(
         ViolationKind::SilkEdgeClearance => {
             format!("Move silkscreen {root_item} inward from board/cutout edge")
         }
+        ViolationKind::SilkTextHeight => {
+            if root_item.ends_with(".refdes") {
+                format!(
+                    "Increase fab.refdes_height_nm for {root_item} (or disable auto_refdes) to meet minimum silkscreen text height"
+                )
+            } else {
+                format!("Increase silkscreen text height on {root_item} to meet minimum")
+            }
+        }
+        ViolationKind::SilkStrokeWidth => {
+            if root_item.ends_with(".refdes") {
+                format!(
+                    "Increase fab.refdes_stroke_nm for {root_item} (or disable auto_refdes) to meet minimum silkscreen stroke width"
+                )
+            } else {
+                format!("Increase silkscreen stroke width on {root_item} to meet minimum")
+            }
+        }
         ViolationKind::Keepout => format!("Move {root_item}{net_suffix} outside keepout area"),
         ViolationKind::HeightClearance => {
             format!("Move {root_item} outside Z-height limit or use a lower-profile package")

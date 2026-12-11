@@ -8,8 +8,9 @@ use crate::fab_drills::render_drill_map_svg;
 use crate::fab_silk::{is_silk_layer, refdes_world_segments};
 use crate::geom::{local_to_board, pad_copper_layers, remap_layer_for_side};
 use crate::ir::{
-    BBoxNm, BoardIr, DEFAULT_REFDES_STROKE_NM, Graphic, MIN_REFDES_STROKE_NM, PadKind, Pt, Side,
-    VSCORE_LAYER, mm, nm_to_mm, safe_slug,
+    BBoxNm, BoardIr, DEFAULT_REFDES_HEIGHT_NM, DEFAULT_REFDES_STROKE_NM, Graphic,
+    MIN_REFDES_HEIGHT_NM, MIN_REFDES_STROKE_NM, PadKind, Pt, Side, VSCORE_LAYER, mm, nm_to_mm,
+    safe_slug,
 };
 use crate::panel::PANEL_FP_PREFIX;
 use crate::schematic::render_schematic_svg;
@@ -562,6 +563,13 @@ fn render_board_svg_with_pads(
             } else {
                 DEFAULT_REFDES_STROKE_NM
             };
+            let height_nm = if board.fab.refdes_height_nm >= MIN_REFDES_HEIGHT_NM {
+                board.fab.refdes_height_nm
+            } else if board.fab.refdes_height_nm > 0 {
+                MIN_REFDES_HEIGHT_NM
+            } else {
+                DEFAULT_REFDES_HEIGHT_NM
+            };
             let stroke_mm = nm_to_mm(stroke_nm);
             out.push_str("  <g id=\"silkscreen\">\n");
             for pl in &board.placements {
@@ -574,7 +582,8 @@ fn render_board_svg_with_pads(
                     }
                 }
                 if pl.side == side && !pl.dnp && !pl.footprint.starts_with(PANEL_FP_PREFIX) {
-                    for (wa, wb) in refdes_world_segments(fp, pl, board.fab.auto_refdes, stroke_nm)
+                    for (wa, wb) in
+                        refdes_world_segments(fp, pl, board.fab.auto_refdes, height_nm, stroke_nm)
                     {
                         let (ax, ay) = svg_pt(wa, mirror_x);
                         let (bx, by) = svg_pt(wb, mirror_x);
